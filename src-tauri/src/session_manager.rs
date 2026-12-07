@@ -4416,6 +4416,14 @@ struct ActiveSessionSlot {
   committed: bool,
 }
 
+#[cfg(desktop)]
+#[derive(PartialEq, Eq, Hash)]
+enum KeepAliveProxy {
+  Pool(String),
+  AccountProxy(String),
+  System,
+}
+
 #[cfg_attr(not(desktop), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct AccountQuotaEval {
@@ -5922,26 +5930,28 @@ impl SessionManager {
   }
 
   #[cfg(desktop)]
-  fn normalized_proxy_group(account: &AccountRecord) -> (ProviderId, String) {
-    let proxy = account
-      .proxy_url
-      .as_deref()
-      .map(str::trim)
-      .filter(|s| !s.is_empty())
-      .unwrap_or("")
-      .to_ascii_lowercase();
+  fn normalized_proxy_group(account: &AccountRecord) -> (ProviderId, KeepAliveProxy) {
+    let pool_id = account.proxy_pool_id.as_deref().filter(|id| !id.trim().is_empty());
+    let proxy_url = account.proxy_url.as_deref().map(str::trim).filter(|url| !url.is_empty());
+    let proxy = if let Some(pool_id) = pool_id {
+      KeepAliveProxy::Pool(pool_id.to_owned())
+    } else if let Some(url) = proxy_url {
+      KeepAliveProxy::AccountProxy(url.to_ascii_lowercase())
+    } else {
+      KeepAliveProxy::System
+    };
     (account.provider_id.clone(), proxy)
   }
 
   #[cfg(desktop)]
-  fn proxy_group_for_key(locked: &InnerState, key: &AccountKey) -> (ProviderId, String) {
+  fn proxy_group_for_key(locked: &InnerState, key: &AccountKey) -> (ProviderId, KeepAliveProxy) {
     locked
       .store
       .accounts
       .iter()
       .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
       .map(Self::normalized_proxy_group)
-      .unwrap_or_else(|| (key.provider_id.clone(), String::new()))
+      .unwrap_or_else(|| (key.provider_id.clone(), KeepAliveProxy::System))
   }
 
   #[cfg(desktop)]
@@ -6046,7 +6056,7 @@ impl SessionManager {
       let mut closed_any = false;
       if isolate_same_proxy {
         let mut duplicate_victims: Vec<AccountKey> = Vec::new();
-        let mut group_counts: HashMap<(ProviderId, String), usize> = HashMap::new();
+        let mut group_counts: HashMap<_, usize> = HashMap::new();
         for k in locked.warm_pool.keys() {
           *group_counts
             .entry(Self::proxy_group_for_key(&locked, k))
@@ -14104,7 +14114,7 @@ impl SessionManager {
         if let Some(active_key) = locked.active_slot.as_ref().map(|s| s.account_key.clone()) {
           Self::evict_same_proxy_group_warm_entries(app, &mut locked, &active_key);
         } else {
-          let mut seen_groups: HashSet<(ProviderId, String)> = HashSet::new();
+          let mut seen_groups = HashSet::new();
           let needs_auth_members = Self::group_needs_auth_members(&locked);
           let mut entries: Vec<(AccountKey, u64)> = locked
             .warm_pool
@@ -18459,8 +18469,8 @@ impl SessionManager {
           None
         } else {
           let isolate_same_proxy = locked.store.settings.isolate_same_proxy_keep_alive;
-          let occupied_proxy_groups: HashSet<(ProviderId, String)> = if isolate_same_proxy {
-            let mut set: HashSet<(ProviderId, String)> = locked
+          let occupied_proxy_groups = if isolate_same_proxy {
+            let mut set: HashSet<_> = locked
               .warm_pool
               .keys()
               .map(|k| Self::proxy_group_for_key(&locked, k))
@@ -25036,6 +25046,37 @@ struct DesktopProbeResult {
 mod tests {
   use super::*;
   use crate::storage::save_store_atomic;
+
+  #[cfg(desktop)]
+  #[tokio::test]
+  async fn warm_proxy_conflicts_distinguish_subscription_pools() {
+    let temp_dir = std::env::temp_dir().join(format!("diehao-proxy-groups-{}", Uuid::new_v4()));
+    let manager = SessionManager::new(temp_dir.clone());
+    let mut locked = manager.inner.lock().await;
+    let mut account = |pool: Option<&str>| {
+      let uuid = Uuid::new_v4().to_string();
+      let mut record = make_test_account(ProviderId::muse(), &uuid, "Muse");
+      record.proxy_pool_id = pool.map(str::to_owned);
+      locked.store.accounts.push(record);
+      AccountKey { provider_id: ProviderId::muse(), uuid }
+    };
+    let singapore = account(Some("singapore"));
+    let oregon = account(Some("oregon"));
+    let same_pool = account(Some("singapore"));
+    let system = account(None);
+    locked.active_slot = Some(ActiveSessionSlot {
+      account_key: singapore,
+      view_instance_id: 1,
+      switch_seq: 1,
+      committed: true,
+    });
+
+    assert!(!SessionManager::has_warm_proxy_conflict(&locked, &oregon));
+    assert!(!SessionManager::has_warm_proxy_conflict(&locked, &system));
+    assert!(SessionManager::has_warm_proxy_conflict(&locked, &same_pool));
+    drop(locked);
+    let _ = std::fs::remove_dir_all(temp_dir);
+  }
 
   fn make_test_account(provider_id: ProviderId, uuid: &str, alias: &str) -> AccountRecord {
     AccountRecord {
