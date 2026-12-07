@@ -1011,17 +1011,24 @@ fn is_virtual_tun_iface(name: &str) -> bool {
 #[cfg(any(all(desktop, target_os = "macos"), test))]
 pub fn parse_macos_bypass_interface(netstat_output: &str) -> Option<String> {
   let mut default_routes: Vec<(&str, &str)> = Vec::new();
+  let mut has_tun_half_default = false;
   for line in netstat_output.lines() {
     let cols: Vec<&str> = line.split_whitespace().collect();
-    if cols.len() >= 4 && cols[0] == "default" {
-      default_routes.push((cols[1], cols[3]));
+    if let [destination, gateway, _, iface, ..] = cols.as_slice() {
+      if *destination == "default" {
+        default_routes.push((gateway, iface));
+      } else if destination.ends_with("/1") && is_virtual_tun_iface(iface) {
+        // Clash can cover public IPv4 space with more specific routes while leaving the
+        // physical default in place. A /1 through TUN overrides half the default route.
+        has_tun_half_default = true;
+      }
     }
   }
   let (_, primary_if) = *default_routes.first()?;
-  if !is_virtual_tun_iface(primary_if) {
+  if !has_tun_half_default && !is_virtual_tun_iface(primary_if) {
     return None;
   }
-  for (gw, iface) in default_routes.into_iter().skip(1) {
+  for (gw, iface) in default_routes {
     if is_virtual_tun_iface(iface) {
       continue;
     }
@@ -2246,6 +2253,40 @@ Destination        Gateway            Flags               Netif Expire
 default            192.168.1.1        UGScIg                en0
 ";
     assert_eq!(parse_macos_bypass_interface(without_tun), None);
+  }
+
+  #[test]
+  fn parse_macos_bypass_interface_detects_clash_split_default_routes() {
+    let routes = "\
+Internet:
+Destination        Gateway            Flags               Netif Expire
+default            192.168.1.1        UGScg                 en1
+1                  198.18.0.1         UGSc                utun4
+2/7                198.18.0.1         UGSc                utun4
+4/6                198.18.0.1         UGSc                utun4
+8/5                198.18.0.1         UGSc                utun4
+16/4               198.18.0.1         UGSc                utun4
+32/3               198.18.0.1         UGSc                utun4
+64/2               198.18.0.1         UGSc                utun4
+128.0/1            198.18.0.1         UGSc                utun4
+";
+    let iface = parse_macos_bypass_interface(routes);
+    let nodes = parse_subscription_content("ss://YWVzLTEyOC1nY206cGFzcw@hk.example.com:8388#HK").unwrap();
+    let test_config = build_singbox_test_config(&[&nodes[0]], 19879, iface.as_deref());
+    let pool_config = build_singbox_config(&[(19880, &nodes[0], true)], iface.as_deref());
+    assert_eq!(test_config["outbounds"][0]["bind_interface"], json!("en1"));
+    assert_eq!(pool_config["outbounds"][0]["bind_interface"], json!("en1"));
+  }
+
+  #[test]
+  fn parse_macos_bypass_interface_ignores_narrow_vpn_routes() {
+    let routes = "\
+Internet:
+Destination        Gateway            Flags               Netif Expire
+default            192.168.1.1        UGScg                 en0
+10/8               link#27            UCS                 utun7
+";
+    assert_eq!(parse_macos_bypass_interface(routes), None);
   }
 
   #[test]
