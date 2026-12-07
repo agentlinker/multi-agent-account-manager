@@ -1,4 +1,6 @@
 mod group_transport;
+#[cfg(any(desktop, test))]
+mod muse_web_diagnostics;
 mod platform;
 mod protocol_client;
 mod protocol_cue;

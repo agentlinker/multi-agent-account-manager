@@ -1,5 +1,7 @@
 use crate::group_transport;
 use crate::group_transport::ResolvedMemberTransport;
+#[cfg(desktop)]
+use crate::muse_web_diagnostics;
 use crate::platform::{self, current_platform_name, ProxyTestResult};
 use crate::providers::{
   all_provider_infos, classify_top_level_url, resolve_provider, NavigationDecision, ProviderId,
@@ -1624,6 +1626,10 @@ const IDENTITY_PROBE_JS: &str = r#"(() => {
     const makePageError = (msg) => {
       let pageDiag = '';
       try {
+        // Muse uses a metadata-only collector instead of the legacy page diagnostics.
+        if (host === 'muse.ai' || host.endsWith('.muse.ai')) {
+          return JSON.stringify({ auth: false, loggedOut: false, pageError: String(msg || ''), pendingHotkey });
+        }
         const net = (window.__maamNet && Array.isArray(window.__maamNet.entries))
           ? window.__maamNet.entries.slice(-18).map((e) => ({
               m: e.method,
@@ -4385,6 +4391,7 @@ struct PendingExternalAuth {
 
 #[cfg(desktop)]
 struct WarmDesktopEntry {
+  muse_route: Option<muse_web_diagnostics::Route>,
   account_key: AccountKey,
   view_instance_id: u64,
   webview_label: String,
@@ -5547,8 +5554,15 @@ impl SessionManager {
     store: &AccountsStoreFile,
     account: &AccountRecord,
   ) -> Result<Option<Url>, String> {
+    Self::resolve_account_effective_proxy_with_pool(store, account).map(|(proxy, _)| proxy)
+  }
+
+  fn resolve_account_effective_proxy_with_pool(
+    store: &AccountsStoreFile,
+    account: &AccountRecord,
+  ) -> Result<(Option<Url>, Option<String>), String> {
     if let Some(pool_id) = account.proxy_pool_id.as_deref() {
-      if let Some((_, candidates, active_idx, pinned)) = Self::resolve_account_pool_route_candidates(
+      if let Some((name, candidates, active_idx, pinned)) = Self::resolve_account_pool_route_candidates(
         store,
         pool_id,
         &account.uuid,
@@ -5560,7 +5574,7 @@ impl SessionManager {
         let preferred_idx = if pinned { Some(active_idx) } else { None };
         let local_url =
           crate::proxy_bridge::resolve_pool_http_proxy(&account.uuid, pool_id, urls, preferred_idx)?;
-        return Ok(Some(local_url));
+        return Ok((Some(local_url), Some(name)));
       }
     }
     let resolved_single = platform::resolve_proxy_url_template(
@@ -5575,10 +5589,10 @@ impl SessionManager {
       && store.settings.relay_proxy.enabled
     {
       if let Some(chained) = crate::singbox_sidecar::get_chained_account_proxy(&account.uuid) {
-        return Ok(Some(chained));
+        return Ok((Some(chained), None));
       }
     }
-    platform::parse_account_proxy(&resolved_single)
+    Ok((platform::parse_account_proxy(&resolved_single)?, None))
   }
 
   fn expand_proxy_pool_entries(raw_lines: &[String]) -> Result<Vec<String>, String> {
@@ -13750,6 +13764,18 @@ impl SessionManager {
 
     #[cfg(desktop)]
     {
+      if provider_id.is_muse() {
+        let view = {
+          let locked = self.inner.lock().await;
+          locked.warm_pool.get(&key)
+            .map(|entry| (entry.webview_label.clone(), entry.view_instance_id))
+        };
+        if let Some((label, view_instance_id)) = view {
+          if let Some(webview) = app.get_webview(&label) {
+            self.flush_muse_web_errors(&webview, &key, view_instance_id).await;
+          }
+        }
+      }
       let next_seq = self.current_seq.fetch_add(1, Ordering::SeqCst) + 1;
       let action = {
         let mut locked = self.inner.lock().await;
@@ -17294,11 +17320,15 @@ impl SessionManager {
       } else {
         "false"
       }
-    ))
-    .initialization_script(LOGIN_CAPTURE_INIT_JS)
-    .initialization_script(BACKGROUND_RAF_INIT_JS)
-    .initialization_script(crate::site_adapters::NET_HOOK_INIT_JS)
-    .initialization_script(PROTOCOL_CAPTURE_INIT_JS);
+    ));
+    if key_for_load.provider_id.is_muse() {
+      builder = builder.initialization_script(muse_web_diagnostics::INIT_JS);
+    }
+    builder = builder
+      .initialization_script(LOGIN_CAPTURE_INIT_JS)
+      .initialization_script(BACKGROUND_RAF_INIT_JS)
+      .initialization_script(crate::site_adapters::NET_HOOK_INIT_JS)
+      .initialization_script(PROTOCOL_CAPTURE_INIT_JS);
 
     if key_for_load.provider_id.is_hark() {
       builder = builder
@@ -17765,10 +17795,21 @@ impl SessionManager {
         .iter()
         .find(|account| account.provider_id == key.provider_id && account.uuid == key.uuid)
         .ok_or_else(|| "账号不存在，已阻止加载".to_string())?;
-      let proxy_url = Self::resolve_account_effective_proxy(&locked.store, account)?;
+      let (proxy_url, pool_name) =
+        Self::resolve_account_effective_proxy_with_pool(&locked.store, account)?;
       let timezone = account.timezone.clone();
       let uuid = Uuid::parse_str(&key.uuid).map_err(|err| format!("非法 UUID: {err}"))?;
       let profile_dir = locked.app_data_dir.join("profiles").join(&key.uuid);
+      if key.provider_id.is_muse() {
+        let route = match pool_name {
+          Some(name) => muse_web_diagnostics::Route::pool(name),
+          None if proxy_url.is_some() => muse_web_diagnostics::Route::AccountProxy,
+          None => muse_web_diagnostics::Route::System,
+        };
+        if let Some(entry) = locked.warm_pool.get_mut(key) {
+          entry.muse_route = Some(route);
+        }
+      }
       (proxy_url, timezone, uuid, profile_dir, pending_url.unwrap_or(spec.info.entry_url))
     };
     let uses_proxy = proxy_url.is_some();
@@ -17947,6 +17988,7 @@ impl SessionManager {
       locked.warm_pool.insert(
         key.clone(),
         WarmDesktopEntry {
+          muse_route: None,
           account_key: key.clone(),
           view_instance_id,
           webview_label: webview_label.clone(),
@@ -18358,6 +18400,7 @@ impl SessionManager {
       locked.warm_pool.insert(
         key.clone(),
         WarmDesktopEntry {
+          muse_route: None,
           account_key: key.clone(),
           view_instance_id,
           webview_label: webview_label.clone(),
@@ -19483,6 +19526,9 @@ impl SessionManager {
           }
           break;
         };
+        if key.provider_id.is_muse() {
+          mgr.flush_muse_web_errors(&main_wv, &key, view_instance_id).await;
+        }
         let Some(probe) = Self::eval_identity_probe(&main_wv).await else {
           next_delay_ms = Some(if tick_count < 6 { 800 } else { 6500 });
           continue;
@@ -19640,9 +19686,11 @@ impl SessionManager {
           consecutive_logged_out = 0;
           consecutive_page_error = consecutive_page_error.saturating_add(1);
           if consecutive_page_error >= 2 {
-            mgr
-              .record_page_error_diag(&key, &probe.page_error, &probe.page_diag)
-              .await;
+            if !key.provider_id.is_muse() {
+              mgr
+                .record_page_error_diag(&key, &probe.page_error, &probe.page_diag)
+                .await;
+            }
             mgr
               .apply_page_error_state(&app, key.clone(), view_instance_id, probe.page_error)
               .await;
@@ -19658,6 +19706,30 @@ impl SessionManager {
         }
       }
     });
+  }
+
+  #[cfg(desktop)]
+  async fn flush_muse_web_errors(
+    &self,
+    webview: &tauri::Webview,
+    key: &AccountKey,
+    view_instance_id: u64,
+  ) {
+    let Some(events) = Self::eval_json_callback(webview, muse_web_diagnostics::READ_JS).await
+      .filter(|events| events.as_array().is_some_and(|entries| !entries.is_empty()))
+    else {
+      return;
+    };
+    let target = {
+      let locked = self.inner.lock().await;
+      locked.warm_pool.get(key)
+        .filter(|entry| entry.view_instance_id == view_instance_id)
+        .and_then(|entry| entry.muse_route.clone())
+        .map(|route| (locked.app_data_dir.clone(), route))
+    };
+    if let Some((dir, route)) = target {
+      let _ = muse_web_diagnostics::append(&dir, &route, events);
+    }
   }
 
   #[cfg(desktop)]
@@ -25996,6 +26068,7 @@ mod tests {
     locked.warm_pool.insert(
       k1.clone(),
       WarmDesktopEntry {
+        muse_route: None,
         account_key: k1.clone(),
         view_instance_id: vid,
         webview_label: "wv-err-test".to_string(),
@@ -26135,6 +26208,7 @@ mod tests {
     locked.warm_pool.insert(
       key.clone(),
       WarmDesktopEntry {
+        muse_route: None,
         account_key: key.clone(),
         view_instance_id: vid,
         webview_label: "wv-soft-test".to_string(),
@@ -26343,6 +26417,7 @@ mod tests {
     locked.warm_pool.insert(
       key.clone(),
       WarmDesktopEntry {
+        muse_route: None,
         account_key: key.clone(),
         view_instance_id: vid,
         webview_label: "wv-pingpong".to_string(),
