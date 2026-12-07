@@ -6518,6 +6518,7 @@ impl SessionManager {
         proxy_pool_id: clean_pool_id.clone(),
         proxy_pool_node_id: clean_pool_node_id.clone(),
         timezone,
+        browser_user_agent: None,
         avatar_url: None,
         quota_text: None,
         quota_percent: None,
@@ -6732,12 +6733,14 @@ impl SessionManager {
     raw_proxy_pool_id: Option<&str>,
     raw_proxy_pool_node_id: Option<&str>,
     proxy_via_relay: Option<bool>,
+    raw_browser_user_agent: Option<&str>,
   ) -> Result<ManagerSnapshot, String> {
     let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
     let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
     let alias = raw_alias.trim();
     if alias.is_empty()
       && raw_timezone.is_none()
+      && raw_browser_user_agent.is_none()
       && raw_proxy_pool_id.is_none()
       && (raw_proxy_url.is_none() || !platform::SUPPORTS_ACCOUNT_PROXY)
     {
@@ -6745,6 +6748,11 @@ impl SessionManager {
     }
     let proxy_update = raw_proxy_url.map(platform::parse_account_proxy).transpose()?;
     let timezone_update = raw_timezone.map(platform::parse_account_timezone).transpose()?;
+    let browser_user_agent_update = if cfg!(target_os = "macos") && provider_id.is_muse() {
+      raw_browser_user_agent.map(platform::parse_account_user_agent).transpose()?
+    } else {
+      None
+    };
 
     let mut locked = self.inner.lock().await;
     let spec = resolve_provider(&provider_id)
@@ -6810,13 +6818,23 @@ impl SessionManager {
     if let Some(tz) = timezone_update {
       updated.timezone = tz;
     }
+    if let Some(ua) = browser_user_agent_update {
+      updated.browser_user_agent = ua;
+    }
     let proxy_changed = updated.proxy_url != locked.store.accounts[index].proxy_url
       || updated.proxy_via_relay != locked.store.accounts[index].proxy_via_relay
       || updated.proxy_pool_id != locked.store.accounts[index].proxy_pool_id
       || updated.proxy_pool_node_id != locked.store.accounts[index].proxy_pool_node_id;
     let timezone_changed = updated.timezone != locked.store.accounts[index].timezone;
-    if (proxy_changed || timezone_changed) && !locked.conflicts.is_empty() {
-      return Err("请先处理 UUID 归属冲突后再修改代理或时区".to_string());
+    let user_agent_changed =
+      updated.browser_user_agent != locked.store.accounts[index].browser_user_agent;
+    let webview_settings_changed = proxy_changed || timezone_changed || user_agent_changed;
+    if webview_settings_changed && !locked.conflicts.is_empty() {
+      return Err(if proxy_changed || timezone_changed {
+        "请先处理 UUID 归属冲突后再修改代理或时区"
+      } else {
+        "请先处理 UUID 归属冲突后再修改 User-Agent"
+      }.to_string());
     }
     if updated == locked.store.accounts[index] {
       return Ok(Self::snapshot_from_locked(&locked));
@@ -6828,7 +6846,7 @@ impl SessionManager {
     }
 
     #[cfg(desktop)]
-    if proxy_changed || timezone_changed {
+    if webview_settings_changed {
       let key = AccountKey {
         provider_id: provider_id.clone(),
         uuid: uuid.clone(),
@@ -6847,7 +6865,9 @@ impl SessionManager {
         let app_data_dir = locked.app_data_dir.clone();
         let view_instance_id = self.view_counter.fetch_add(1, Ordering::SeqCst);
         drop(locked);
-        let _ = self.sync_singbox_runtime(app).await;
+        if proxy_changed || timezone_changed {
+          let _ = self.sync_singbox_runtime(app).await;
+        }
         return self
           .open_desktop_session(app, account, app_data_dir, next_seq, view_instance_id, false)
           .await;
@@ -14286,6 +14306,7 @@ impl SessionManager {
           }
         })
         .map(|mut cloned| {
+          cloned.browser_user_agent = None;
           if !include_proxy {
             cloned.proxy_url = None;
             cloned.proxy_pool_id = None;
@@ -14630,6 +14651,7 @@ impl SessionManager {
             rec.proxy_pool_id = None;
           }
           rec.timezone = tz_valid;
+          rec.browser_user_agent = None;
           rec.auth_state = AuthState::Unknown;
           rec.cookie_expires_at_ms = None;
           rec.cookie_session_only = false;
@@ -17271,6 +17293,7 @@ impl SessionManager {
     profile_dir: &std::path::Path,
     proxy_url: Option<&Url>,
     timezone: Option<&str>,
+    browser_user_agent: Option<&str>,
     webview_label: &str,
     view_instance_id: u64,
     allow_blank: Arc<AtomicBool>,
@@ -17290,6 +17313,10 @@ impl SessionManager {
     let app_for_popup = app.clone();
     let spec_for_popup = provider_spec.clone();
     let key_for_popup = key.clone();
+    #[cfg(target_os = "macos")]
+    let popup_user_agent = browser_user_agent.map(str::to_owned);
+    #[cfg(not(target_os = "macos"))]
+    let _ = browser_user_agent;
     let popup_counter = Arc::new(AtomicU64::new(1));
 
     let alive_load = Arc::clone(&alive_flag);
@@ -17495,6 +17522,12 @@ impl SessionManager {
       } else {
         popup_builder
       };
+      #[cfg(target_os = "macos")]
+      let popup_builder = if let Some(ref ua) = popup_user_agent {
+        popup_builder.user_agent(ua)
+      } else {
+        popup_builder
+      };
       let popup_builder = popup_builder
       .title(&popup_title)
       .on_download(move |_wv, event| {
@@ -17634,7 +17667,7 @@ impl SessionManager {
       let _ = profile_dir;
       builder = builder
         .data_store_identifier(*parsed_uuid.as_bytes())
-        .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15");
+        .user_agent(browser_user_agent.unwrap_or(platform::MACOS_ACCOUNT_USER_AGENT));
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -17708,7 +17741,7 @@ impl SessionManager {
     let retry_until = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
 
     loop {
-      let (proxy_url, timezone, provider_spec) = {
+      let (proxy_url, timezone, browser_user_agent, provider_spec) = {
         let locked = self.inner.lock().await;
         if !Self::is_view_instance_valid(&locked, key, view_instance_id) {
           return Ok(());
@@ -17724,6 +17757,7 @@ impl SessionManager {
         (
           Self::resolve_account_effective_proxy(&locked.store, account)?,
           account.timezone.clone(),
+          account.browser_user_agent.clone(),
           spec,
         )
       };
@@ -17735,6 +17769,7 @@ impl SessionManager {
         profile_dir,
         proxy_url.as_ref(),
         timezone.as_deref(),
+        browser_user_agent.as_deref(),
         webview_label,
         view_instance_id,
         Arc::new(AtomicBool::new(true)),
@@ -19281,7 +19316,7 @@ impl SessionManager {
       return;
     };
 
-    let (proxy_raw, profile_dir) = {
+    let (proxy_raw, profile_dir, browser_user_agent) = {
       let locked = self.inner.lock().await;
       if !Self::is_view_instance_valid(&locked, &key, view_instance_id) {
         return;
@@ -19301,7 +19336,7 @@ impl SessionManager {
         .or_else(|| acc.proxy_url.clone())
         .unwrap_or_default();
       let p_dir = locked.app_data_dir.join("profiles").join(&key.uuid);
-      (proxy_str, p_dir)
+      (proxy_str, p_dir, acc.browser_user_agent.clone())
     };
 
     #[cfg(windows)]
@@ -19366,10 +19401,11 @@ impl SessionManager {
       let _ = &proxy;
       builder = builder
         .data_store_identifier(*parsed_uuid.as_bytes())
-        .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15");
+        .user_agent(browser_user_agent.as_deref().unwrap_or(platform::MACOS_ACCOUNT_USER_AGENT));
     }
     #[cfg(not(target_os = "macos"))]
     {
+      let _ = browser_user_agent;
       builder = builder.data_directory(profile_dir.clone());
     }
     #[cfg(windows)]
@@ -25090,6 +25126,7 @@ mod tests {
       proxy_pool_id: None,
       proxy_pool_node_id: None,
       timezone: None,
+      browser_user_agent: None,
       avatar_url: None,
       quota_text: None,
       quota_percent: None,

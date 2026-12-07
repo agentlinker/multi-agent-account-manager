@@ -101,6 +101,7 @@ async fn rename_account(
   proxy_pool_id: Option<String>,
   proxy_pool_node_id: Option<String>,
   proxy_via_relay: Option<bool>,
+  browser_user_agent: Option<String>,
 ) -> Result<ManagerSnapshot, String> {
   mgr
     .update_account_settings(
@@ -113,6 +114,7 @@ async fn rename_account(
       proxy_pool_id.as_deref(),
       proxy_pool_node_id.as_deref(),
       proxy_via_relay,
+      browser_user_agent.as_deref(),
     )
     .await
 }

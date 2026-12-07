@@ -66,6 +66,7 @@ type AccountDraft = {
   proxyPoolIdDraft: string;
   proxyPoolNodeIdDraft: string;
   timezoneDraft: string;
+  browserUserAgentDraft?: string;
   cookieDraft?: string;
   cookieImporting?: boolean;
   error?: string;
@@ -5071,6 +5072,11 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             ).join("")}
           </div>
           <div class="modal-hint">${platform === "windows" ? t("通过 WebView2 原生接口按账号独立生效，留空则使用系统时区。") : t("文档加载前注入该账号独立页面，支持夏令时，留空则使用系统时区。")}</div>
+          ${!creating && platform === "macos" && currentAcc?.providerId === "muse" ? `
+            <label class="modal-desc" for="modal-browser-user-agent-input">${tHtml("固定 User-Agent（留空使用默认值）")}</label>
+            <input id="modal-browser-user-agent-input" class="modal-input" maxlength="512" value="${escapeHtml(modal.browserUserAgentDraft ?? "")}" autocomplete="off" spellcheck="false" ${saving ? "disabled" : ""} />
+            <div class="modal-hint">${tHtml("仅用于本机此账号的内嵌 Muse 网页，修改后会重新加载网页。")}</div>
+          ` : ""}
           ${!creating && (currentAcc?.providerId === "hark" || currentAcc?.providerId === "muse") ? `
             <label class="modal-check-row">
               <input id="modal-lightweight-toggle" class="setting-checkbox" type="checkbox" ${modal.lightweightChat ? "checked" : ""} ${saving ? "disabled" : ""} />
@@ -13284,6 +13290,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           proxyPoolIdDraft: acc.proxyPoolId ?? "",
           proxyPoolNodeIdDraft: acc.proxyPoolNodeId ?? "",
           timezoneDraft: acc.timezone ?? "",
+          browserUserAgentDraft: acc.browserUserAgent ?? "",
           cookieDraft: "",
           lightweightChat: Boolean(acc.lightweightChat),
         });
@@ -14313,7 +14320,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
   document
     .querySelectorAll<HTMLInputElement>(
-      "#modal-alias-input, #modal-proxy-input, #modal-timezone-input, #modal-shortcut-input, #modal-group-name-input"
+      "#modal-alias-input, #modal-proxy-input, #modal-timezone-input, #modal-browser-user-agent-input, #modal-shortcut-input, #modal-group-name-input"
     )
     .forEach((input) => {
       input.addEventListener("input", () => {
@@ -14324,6 +14331,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             document.querySelector("#proxy-test-result")?.remove();
           } else if (input.id === "modal-timezone-input") {
             modal.timezoneDraft = input.value;
+          } else if (input.id === "modal-browser-user-agent-input") {
+            modal.browserUserAgentDraft = input.value;
           } else {
             modal.draft = input.value;
           }
@@ -14431,6 +14440,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             proxyPoolId: supportsProxy ? proxyPoolId ?? "" : undefined,
             proxyPoolNodeId: supportsProxy ? proxyPoolNodeId ?? "" : undefined,
             proxyViaRelay,
+            browserUserAgent: state.platform === "macos" && currentModal.account.providerId === "muse"
+              ? currentModal.browserUserAgentDraft
+              : undefined,
           });
         if (
           saved &&

@@ -182,6 +182,7 @@ export interface AccountRecord {
   proxyPoolId?: string | null;
   proxyPoolNodeId?: string | null;
   timezone: string | null;
+  browserUserAgent?: string;
   avatarUrl: string | null;
   quotaText: string | null;
   quotaPercent: number | null;

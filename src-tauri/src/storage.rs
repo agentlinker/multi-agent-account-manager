@@ -353,6 +353,8 @@ pub struct AccountRecord {
   pub proxy_pool_node_id: Option<String>,
   #[serde(default)]
   pub timezone: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub browser_user_agent: Option<String>,
   #[serde(default)]
   pub avatar_url: Option<String>,
   #[serde(default)]
@@ -928,6 +930,15 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         .and_then(|v| v.as_str())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+      let browser_user_agent = if provider_id.is_muse() {
+        item_obj
+          .get("browserUserAgent")
+          .or_else(|| item_obj.get("browser_user_agent"))
+          .and_then(Value::as_str)
+          .and_then(|ua| crate::platform::parse_account_user_agent(ua).ok().flatten())
+      } else {
+        None
+      };
       let avatar_url = item_obj
         .get("avatarUrl")
         .or_else(|| item_obj.get("avatar_url"))
@@ -1040,6 +1051,7 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         proxy_pool_id,
         proxy_pool_node_id,
         timezone,
+        browser_user_agent,
         avatar_url,
         quota_text,
         quota_percent,
@@ -1973,6 +1985,47 @@ pub fn load_or_migrate_store(path: &Path) -> LoadedAccountsStore {
 mod tests {
   use super::migrate_from_value;
   use serde_json::json;
+
+  #[test]
+  fn muse_user_agent_round_trips_without_changing_profile_or_proxy() {
+    let raw = json!({
+      "version": 2,
+      "accounts": [
+        {
+          "providerId": "muse",
+          "uuid": "00000000-0000-4000-8000-000000000001",
+          "alias": "default"
+        },
+        {
+          "providerId": "muse",
+          "uuid": "00000000-0000-4000-8000-000000000002",
+          "alias": "override",
+          "browserUserAgent": " TestBrowser/1.0 ",
+          "proxyPoolId": "test-pool",
+          "timezone": "Asia/Singapore",
+          "authState": "authenticated"
+        },
+        {
+          "providerId": "muse",
+          "uuid": "00000000-0000-4000-8000-000000000003",
+          "alias": "invalid",
+          "browserUserAgent": "TestBrowser/1.0\r\nInvalid: value"
+        }
+      ]
+    });
+    let (store, _) = migrate_from_value(raw).unwrap();
+    assert_eq!(store.accounts[0].browser_user_agent, None);
+    assert_eq!(store.accounts[2].browser_user_agent, None);
+    let serialized = serde_json::to_value(&store).unwrap();
+    assert!(serialized["accounts"][0].get("browserUserAgent").is_none());
+    let (reloaded, _) = migrate_from_value(serialized).unwrap();
+    let account = &reloaded.accounts[1];
+    assert_eq!(account.browser_user_agent.as_deref(), Some("TestBrowser/1.0"));
+    assert_eq!(account.uuid, "00000000-0000-4000-8000-000000000002");
+    assert_eq!(account.proxy_pool_id.as_deref(), Some("test-pool"));
+    assert_eq!(account.timezone.as_deref(), Some("Asia/Singapore"));
+    assert_eq!(account.auth_state, super::AuthState::Authenticated);
+  }
 
   #[test]
   fn migrate_proxy_url_accepts_camel_snake_and_malformed_types() {

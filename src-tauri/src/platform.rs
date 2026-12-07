@@ -75,6 +75,18 @@ pub fn open_external_browser(url: &str) -> Result<(), String> {
 
 pub const SUPPORTS_ACCOUNT_PROXY: bool = true;
 
+#[cfg(target_os = "macos")]
+pub const MACOS_ACCOUNT_USER_AGENT: &str =
+  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15";
+
+pub fn parse_account_user_agent(raw: &str) -> Result<Option<String>, String> {
+  if raw.len() > 512 || !raw.bytes().all(|byte| (b' '..=b'~').contains(&byte)) {
+    return Err("User-Agent 必须是 512 字符以内的可打印 ASCII 文本".to_string());
+  }
+  let trimmed = raw.trim();
+  Ok((!trimmed.is_empty()).then(|| trimmed.to_owned()))
+}
+
 pub fn parse_account_timezone(raw: &str) -> Result<Option<String>, String> {
   let trimmed = raw.trim();
   if trimmed.is_empty() {
