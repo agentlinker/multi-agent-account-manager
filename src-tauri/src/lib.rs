@@ -1,6 +1,12 @@
+#[cfg(desktop)]
+mod browser_bridge;
+mod group_orchestrator;
 mod group_transport;
+#[cfg(desktop)]
+mod im_channel;
 #[cfg(any(desktop, test))]
 mod muse_web_diagnostics;
+mod note_agent;
 mod platform;
 mod protocol_client;
 mod protocol_cue;
@@ -10,6 +16,7 @@ mod protocol_muse;
 mod protocol_xiaodou;
 mod providers;
 mod proxy_bridge;
+mod self_hosted_sync;
 mod session_manager;
 mod singbox_sidecar;
 mod site_adapters;
@@ -19,12 +26,14 @@ mod updater;
 
 use platform::ProxyTestResult;
 use session_manager::{
-  ImportSyncBundleResponse, ManagerSnapshot, ScanQrResult, SessionManager, APP_TITLE,
+  CachedMediaPayload, ImportSyncBundleResponse, ManagerSnapshot, ScanQrResult, SessionManager,
+  APP_TITLE,
 };
 use site_adapters::SiteAdaptersSnapshot;
 use storage::{
-  AccountKey, ExternalAgentKind, GroupMemberRole, GroupSharedSkill, GroupWorkflowMode,
-  SubscriptionNode,
+  AccountKey, BrowserBridgeStatus, ExternalAgentKind, GroupMemberRole, GroupSharedSkill,
+  GroupWorkflowMode, ImChannelConfig, ImChannelRuntimeStatus, ImWechatQrPollResult,
+  ImWechatQrStartResult, SubscriptionNode,
 };
 use sync_bundle::{
   CloudSyncConfigQrResult, CloudSyncPushResult, CloudSyncRequestConfig, CloudSyncTestResult,
@@ -476,6 +485,33 @@ async fn set_account_lightweight_chat(
 }
 
 #[tauri::command]
+async fn prewarm_account(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  provider_id: String,
+  uuid: String,
+) -> Result<(), String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以预热账号".to_string());
+  }
+  mgr.prewarm_account(&app, &provider_id, &uuid).await
+}
+
+#[tauri::command]
+async fn batch_set_lightweight_chat(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  enabled: bool,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以批量切换轻量模式".to_string());
+  }
+  mgr.batch_set_lightweight_chat(&app, enabled).await
+}
+
+#[tauri::command]
 async fn send_direct_message(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
@@ -855,6 +891,7 @@ async fn save_proxy_pool(
   node_filter: Option<String>,
   subscription_nodes: Option<Vec<SubscriptionNode>>,
   bypass_tun: Option<bool>,
+  dynamic_rotating: Option<bool>,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
     return Err("仅账号管理页可以配置代理池".to_string());
@@ -871,7 +908,24 @@ async fn save_proxy_pool(
       node_filter.as_deref(),
       subscription_nodes,
       bypass_tun.unwrap_or(true),
+      dynamic_rotating.unwrap_or(false),
     )
+    .await
+}
+
+#[tauri::command]
+async fn rotate_account_proxy_session(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  provider_id: String,
+  uuid: String,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以刷新代理会话".to_string());
+  }
+  mgr
+    .rotate_account_proxy_session(&app, &provider_id, &uuid)
     .await
 }
 
@@ -961,6 +1015,8 @@ async fn update_app_settings(
   global_shortcut: String,
   auto_approve: Option<bool>,
   isolate_same_proxy_keep_alive: Option<bool>,
+  max_warm_desktop_views: Option<u8>,
+  idle_reclaim_mins: Option<u16>,
   silent_sync_interval_mins: Option<u16>,
   enable_protocol_transport: Option<bool>,
   ui_zoom_percent: Option<u16>,
@@ -983,6 +1039,8 @@ async fn update_app_settings(
       &global_shortcut,
       auto_approve,
       isolate_same_proxy_keep_alive,
+      max_warm_desktop_views,
+      idle_reclaim_mins,
       silent_sync_interval_mins,
       enable_protocol_transport,
       ui_zoom_percent,
@@ -1078,6 +1136,112 @@ async fn delete_prompt_template(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn upsert_note(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  id: Option<String>,
+  title: String,
+  content: String,
+  tags: Vec<String>,
+  pinned: bool,
+  source_label: Option<String>,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以保存笔记".to_string());
+  }
+  mgr
+    .upsert_note(
+      &app,
+      id.as_deref(),
+      &title,
+      &content,
+      tags,
+      pinned,
+      source_label.as_deref(),
+    )
+    .await
+}
+
+#[tauri::command]
+async fn delete_note(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  note_id: String,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以删除笔记".to_string());
+  }
+  mgr.delete_note(&app, &note_id).await
+}
+
+#[tauri::command]
+async fn set_ai_note_access(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  enabled: bool,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以切换 AI 笔记本权限".to_string());
+  }
+  mgr.set_ai_note_access(&app, enabled).await
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn resolve_ai_note_action(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  scope: String,
+  target_id: String,
+  msg_id: String,
+  action_id: String,
+  approve: bool,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以处理 AI 笔记请求".to_string());
+  }
+  mgr
+    .resolve_ai_note_action(&app, &scope, &target_id, &msg_id, &action_id, approve)
+    .await
+}
+
+#[tauri::command]
+async fn undo_ai_note_action(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  scope: String,
+  target_id: String,
+  msg_id: String,
+  action_id: String,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以撤销 AI 笔记操作".to_string());
+  }
+  mgr
+    .undo_ai_note_action(&app, &scope, &target_id, &msg_id, &action_id)
+    .await
+}
+
+#[tauri::command]
+async fn export_note_markdown(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  note_id: String,
+) -> Result<session_manager::ExportChatMarkdownResponse, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以导出笔记".to_string());
+  }
+  mgr.export_note_markdown(&app, &note_id).await
+}
+
+#[tauri::command]
 async fn add_custom_provider(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
@@ -1112,6 +1276,214 @@ async fn delete_custom_provider(
     return Err("仅账号管理页可以删除自定义站点".to_string());
   }
   mgr.delete_custom_provider(&app, &provider_id).await
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BrowserBridgeUpdateResponse {
+  snapshot: ManagerSnapshot,
+  status: BrowserBridgeStatus,
+}
+
+#[tauri::command]
+async fn get_browser_bridge_status(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+) -> Result<BrowserBridgeStatus, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以查看浏览器伴侣状态".to_string());
+  }
+  #[cfg(desktop)]
+  {
+    Ok(mgr.get_browser_bridge_status().await)
+  }
+  #[cfg(not(desktop))]
+  {
+    let _ = mgr;
+    Ok(BrowserBridgeStatus {
+      supported: false,
+      enabled: false,
+      running: false,
+      port: storage::DEFAULT_BROWSER_BRIDGE_PORT,
+      connected_clients: 0,
+      last_error: None,
+      extension_dir: None,
+    })
+  }
+}
+
+#[tauri::command]
+async fn update_browser_bridge_config(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  enabled: bool,
+  port: u16,
+  max_agent_steps: u8,
+  require_approval_for_sensitive: bool,
+  regenerate_token: Option<bool>,
+) -> Result<BrowserBridgeUpdateResponse, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以配置浏览器伴侣".to_string());
+  }
+  #[cfg(desktop)]
+  {
+    let (snapshot, status) = mgr
+      .update_browser_bridge_config(
+        &app,
+        enabled,
+        port,
+        max_agent_steps,
+        require_approval_for_sensitive,
+        regenerate_token.unwrap_or(false),
+      )
+      .await?;
+    Ok(BrowserBridgeUpdateResponse { snapshot, status })
+  }
+  #[cfg(not(desktop))]
+  {
+    let _ = (app, mgr, enabled, port, max_agent_steps, require_approval_for_sensitive, regenerate_token);
+    Err("浏览器伴侣仅支持桌面端".to_string())
+  }
+}
+
+#[tauri::command]
+async fn open_browser_extension_dir(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+) -> Result<String, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以打开浏览器扩展目录".to_string());
+  }
+  #[cfg(desktop)]
+  {
+    mgr.open_browser_extension_dir().await
+  }
+  #[cfg(not(desktop))]
+  {
+    let _ = mgr;
+    Err("浏览器伴侣仅支持桌面端".to_string())
+  }
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ImChannelSaveResponse {
+  snapshot: ManagerSnapshot,
+  statuses: Vec<ImChannelRuntimeStatus>,
+}
+
+#[tauri::command]
+async fn get_im_channel_statuses(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+) -> Result<Vec<ImChannelRuntimeStatus>, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以查看消息通道状态".to_string());
+  }
+  #[cfg(desktop)]
+  {
+    Ok(mgr.get_im_channel_statuses().await)
+  }
+  #[cfg(not(desktop))]
+  {
+    let _ = mgr;
+    Ok(Vec::new())
+  }
+}
+
+#[tauri::command]
+async fn save_im_channel(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  channel: ImChannelConfig,
+) -> Result<ImChannelSaveResponse, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以保存消息通道配置".to_string());
+  }
+  #[cfg(desktop)]
+  {
+    let (snapshot, statuses) = mgr.save_im_channel(&app, channel).await?;
+    Ok(ImChannelSaveResponse { snapshot, statuses })
+  }
+  #[cfg(not(desktop))]
+  {
+    let _ = (app, mgr, channel);
+    Err("外部消息通道仅支持桌面端".to_string())
+  }
+}
+
+#[tauri::command]
+async fn delete_im_channel(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  channel_id: String,
+) -> Result<ImChannelSaveResponse, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以删除消息通道".to_string());
+  }
+  #[cfg(desktop)]
+  {
+    let (snapshot, statuses) = mgr.delete_im_channel(&app, channel_id).await?;
+    Ok(ImChannelSaveResponse { snapshot, statuses })
+  }
+  #[cfg(not(desktop))]
+  {
+    let _ = (app, mgr, channel_id);
+    Err("外部消息通道仅支持桌面端".to_string())
+  }
+}
+
+#[tauri::command]
+async fn start_wechat_ilink_qr_login(
+  webview: tauri::Webview,
+  base_url: Option<String>,
+) -> Result<ImWechatQrStartResult, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以发起微信扫码绑定".to_string());
+  }
+  #[cfg(desktop)]
+  {
+    crate::im_channel::start_wechat_qr_login(
+      base_url
+        .as_deref()
+        .unwrap_or(storage::DEFAULT_WECHAT_ILINK_BASE_URL),
+    )
+    .await
+  }
+  #[cfg(not(desktop))]
+  {
+    let _ = base_url;
+    Err("微信 iLink 通道仅支持桌面端".to_string())
+  }
+}
+
+#[tauri::command]
+async fn poll_wechat_ilink_qr_login(
+  webview: tauri::Webview,
+  base_url: Option<String>,
+  qrcode: String,
+) -> Result<ImWechatQrPollResult, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以轮询微信扫码状态".to_string());
+  }
+  #[cfg(desktop)]
+  {
+    crate::im_channel::poll_wechat_qr_login(
+      base_url
+        .as_deref()
+        .unwrap_or(storage::DEFAULT_WECHAT_ILINK_BASE_URL),
+      &qrcode,
+    )
+    .await
+  }
+  #[cfg(not(desktop))]
+  {
+    let _ = (base_url, qrcode);
+    Err("微信 iLink 通道仅支持桌面端".to_string())
+  }
 }
 
 #[tauri::command]
@@ -1408,6 +1780,86 @@ async fn pull_cloud_sync(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn self_hosted_sync_auth(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  url: String,
+  username: String,
+  password: String,
+  invite_code: Option<String>,
+  sync_passphrase: String,
+  is_register: bool,
+  sync_realtime_enabled: Option<bool>,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以登录自建同步服务".to_string());
+  }
+  mgr
+    .self_hosted_sync_auth(
+      &app,
+      url,
+      username,
+      password,
+      invite_code,
+      sync_passphrase,
+      is_register,
+      sync_realtime_enabled.unwrap_or(true),
+    )
+    .await
+}
+
+#[tauri::command]
+async fn self_hosted_sync_list_devices(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+) -> Result<Vec<self_hosted_sync::SelfHostedDeviceInfo>, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以查看已登录设备".to_string());
+  }
+  mgr.self_hosted_sync_list_devices(&app).await
+}
+
+#[tauri::command]
+async fn self_hosted_sync_revoke_device(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  device_id: String,
+) -> Result<Vec<self_hosted_sync::SelfHostedDeviceInfo>, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以踢出同步设备".to_string());
+  }
+  mgr.self_hosted_sync_revoke_device(&app, &device_id).await
+}
+
+#[tauri::command]
+async fn self_hosted_sync_logout(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以退出自建同步登录".to_string());
+  }
+  mgr.self_hosted_sync_logout(&app).await
+}
+
+#[tauri::command]
+async fn self_hosted_sync_pull_events_now(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以拉取实时消息".to_string());
+  }
+  mgr.self_hosted_sync_pull_events_now(&app).await
+}
+
+#[tauri::command]
 async fn test_webdav_sync(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
@@ -1547,12 +1999,13 @@ async fn send_group_message(
   content: String,
   target_members: Option<Vec<AccountKey>>,
   auto_channels: Option<Vec<String>>,
+  attachments: Option<Vec<crate::protocol_client::DirectUploadAttachment>>,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
     return Err("仅账号管理页可以发送群聊消息".to_string());
   }
   mgr
-    .send_group_message(&app, group_id, content, target_members, auto_channels)
+    .send_group_message(&app, group_id, content, target_members, auto_channels, attachments)
     .await
 }
 
@@ -1568,6 +2021,53 @@ async fn retry_group_message(
     return Err("仅账号管理页可以重试群聊消息".to_string());
   }
   mgr.retry_group_message(&app, group_id, msg_id).await
+}
+
+#[tauri::command]
+async fn resolve_group_approval(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  group_id: String,
+  msg_id: String,
+  decision: String,
+  input_text: Option<String>,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以处理群聊授权".to_string());
+  }
+  mgr
+    .resolve_group_approval(&app, group_id, msg_id, decision, input_text)
+    .await
+}
+
+#[tauri::command]
+async fn load_cached_media(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  cache_file: String,
+) -> Result<CachedMediaPayload, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以读取媒体缓存".to_string());
+  }
+  mgr.load_cached_media(&app, cache_file).await
+}
+
+#[tauri::command]
+async fn save_cached_media_to_downloads(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  cache_file: String,
+  suggested_name: Option<String>,
+) -> Result<String, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以保存附件".to_string());
+  }
+  mgr
+    .save_cached_media_to_downloads(&app, cache_file, suggested_name)
+    .await
 }
 
 #[tauri::command]
@@ -1611,6 +2111,7 @@ async fn start_group_new_topic(
 
 #[tauri::command]
 async fn update_group_knowledge(
+  app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
   webview: tauri::Webview,
   group_id: String,
@@ -1621,13 +2122,16 @@ async fn update_group_knowledge(
   if webview.label() != "manager" {
     return Err("仅账号管理页可以保存群聊知识配置".to_string());
   }
-  mgr
-    .update_group_knowledge(group_id, shared_context, shared_skills, member_roles)
-    .await
+  let snap = mgr
+    .update_group_knowledge(group_id.clone(), shared_context, shared_skills, member_roles)
+    .await?;
+  mgr.enqueue_group_upsert_by_id(&app, &group_id).await;
+  Ok(snap)
 }
 
 #[tauri::command]
 async fn append_group_shared_context(
+  app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
   webview: tauri::Webview,
   group_id: String,
@@ -1636,7 +2140,11 @@ async fn append_group_shared_context(
   if webview.label() != "manager" {
     return Err("仅账号管理页可以沉淀群聊上下文".to_string());
   }
-  mgr.append_group_shared_context(group_id, snippet).await
+  let snap = mgr
+    .append_group_shared_context(group_id.clone(), snippet)
+    .await?;
+  mgr.enqueue_group_upsert_by_id(&app, &group_id).await;
+  Ok(snap)
 }
 
 #[tauri::command]
@@ -1681,12 +2189,13 @@ async fn update_group_workflow(
   group_id: String,
   workflow_mode: GroupWorkflowMode,
   max_relay_hops: u8,
+  commander: Option<AccountKey>,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
     return Err("仅账号管理页可以修改协作模式".to_string());
   }
   mgr
-    .update_group_workflow(group_id, workflow_mode, max_relay_hops)
+    .update_group_workflow(group_id, workflow_mode, max_relay_hops, commander)
     .await
 }
 
@@ -2070,6 +2579,7 @@ pub fn run() {
       update_relay_proxy_settings,
       fetch_subscription_nodes,
       save_proxy_pool,
+      rotate_account_proxy_session,
       delete_proxy_pool,
       test_proxy_pool,
       check_accounts_proxy_health,
@@ -2100,6 +2610,8 @@ pub fn run() {
       send_cue_direct_message,
       clear_cue_direct_chat,
       set_account_lightweight_chat,
+      prewarm_account,
+      batch_set_lightweight_chat,
       send_direct_message,
       resolve_direct_approval,
       clear_direct_chat,
@@ -2130,6 +2642,12 @@ pub fn run() {
       delete_direct_chat_topic,
       save_prompt_template,
       delete_prompt_template,
+      upsert_note,
+      delete_note,
+      export_note_markdown,
+      set_ai_note_access,
+      resolve_ai_note_action,
+      undo_ai_note_action,
       add_custom_provider,
       delete_custom_provider,
       update_webdav_auto_sync,
@@ -2142,6 +2660,9 @@ pub fn run() {
       delete_group_chat,
       send_group_message,
       retry_group_message,
+      resolve_group_approval,
+      load_cached_media,
+      save_cached_media_to_downloads,
       sync_group_message_reply,
       clear_group_messages,
       start_group_new_topic,
@@ -2172,6 +2693,19 @@ pub fn run() {
       test_cloud_sync,
       push_cloud_sync,
       pull_cloud_sync,
+      self_hosted_sync_auth,
+      self_hosted_sync_list_devices,
+      self_hosted_sync_revoke_device,
+      self_hosted_sync_logout,
+      self_hosted_sync_pull_events_now,
+      get_browser_bridge_status,
+      update_browser_bridge_config,
+      open_browser_extension_dir,
+      get_im_channel_statuses,
+      save_im_channel,
+      delete_im_channel,
+      start_wechat_ilink_qr_login,
+      poll_wechat_ilink_qr_login,
     ])
     .build(tauri::generate_context!())
     .expect("error while building tauri application")

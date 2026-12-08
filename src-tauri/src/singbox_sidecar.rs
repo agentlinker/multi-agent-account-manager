@@ -2347,6 +2347,8 @@ default            192.168.1.1        UGScg                 en0
       subscription_nodes: nodes.clone(),
       subscription_updated_at_ms: None,
       bypass_tun: true,
+      dynamic_rotating: false,
+      updated_at_ms: 0,
     };
     let relay_cfg = crate::storage::RelayProxyConfig {
       enabled: true,

@@ -176,6 +176,19 @@ pub async fn execute_openai_api_turn<F>(
   agent: &ExternalAgentRecord,
   system_prompt: &str,
   user_prompt: &str,
+  on_progress: F,
+) -> Result<String, String>
+where
+  F: FnMut(String),
+{
+  execute_openai_api_turn_with_attachments(agent, system_prompt, user_prompt, &[], on_progress).await
+}
+
+pub async fn execute_openai_api_turn_with_attachments<F>(
+  agent: &ExternalAgentRecord,
+  system_prompt: &str,
+  user_prompt: &str,
+  attachments: &[crate::protocol_client::DirectUploadAttachment],
   mut on_progress: F,
 ) -> Result<String, String>
 where
@@ -195,10 +208,49 @@ where
       "content": system_prompt.trim()
     }));
   }
-  messages.push(serde_json::json!({
-    "role": "user",
-    "content": user_prompt
-  }));
+  let mut image_parts: Vec<Value> = Vec::new();
+  let mut non_image_notes: Vec<String> = Vec::new();
+  for att in attachments {
+    let mime = att.mime_type.trim();
+    if mime.to_ascii_lowercase().starts_with("image/") && !att.data_base64.trim().is_empty() {
+      let data_url = format!("data:{mime};base64,{}", att.data_base64.trim());
+      image_parts.push(serde_json::json!({
+        "type": "image_url",
+        "image_url": { "url": data_url }
+      }));
+    } else {
+      non_image_notes.push(format!(
+        "[用户附件: {} ({}, {} bytes)]",
+        att.name,
+        if mime.is_empty() { "application/octet-stream" } else { mime },
+        att.size
+      ));
+    }
+  }
+  let effective_user_prompt = if non_image_notes.is_empty() {
+    user_prompt.to_string()
+  } else if user_prompt.trim().is_empty() {
+    non_image_notes.join("\n")
+  } else {
+    format!("{}\n\n{}", user_prompt.trim(), non_image_notes.join("\n"))
+  };
+  if image_parts.is_empty() {
+    messages.push(serde_json::json!({
+      "role": "user",
+      "content": effective_user_prompt
+    }));
+  } else {
+    let mut parts = Vec::with_capacity(image_parts.len() + 1);
+    parts.push(serde_json::json!({
+      "type": "text",
+      "text": effective_user_prompt
+    }));
+    parts.extend(image_parts);
+    messages.push(serde_json::json!({
+      "role": "user",
+      "content": parts
+    }));
+  }
 
   let body = serde_json::json!({
     "model": agent.model,
@@ -264,7 +316,9 @@ where
   let mut accumulated = String::new();
   let mut line_buf: Vec<u8> = Vec::new();
   let mut raw_fallback: Vec<u8> = Vec::new();
-  let mut last_emit = Instant::now() - Duration::from_secs(1);
+  let mut last_emit = Instant::now()
+    .checked_sub(Duration::from_secs(1))
+    .unwrap_or_else(Instant::now);
 
   while let Some(chunk) = resp
     .chunk()
@@ -354,6 +408,44 @@ fn build_augmented_path() -> Option<String> {
 }
 
 #[cfg(desktop)]
+fn drain_valid_utf8_prefix(buf: &mut Vec<u8>, flush_all: bool) -> String {
+  if buf.is_empty() {
+    return String::new();
+  }
+  let mut out = String::new();
+  loop {
+    match std::str::from_utf8(buf) {
+      Ok(s) => {
+        out.push_str(s);
+        buf.clear();
+        break;
+      }
+      Err(err) => {
+        let valid_up_to = err.valid_up_to();
+        if valid_up_to > 0 {
+          if let Ok(prefix) = std::str::from_utf8(&buf[..valid_up_to]) {
+            out.push_str(prefix);
+          }
+          buf.drain(..valid_up_to);
+        }
+        if let Some(err_len) = err.error_len() {
+          out.push('\u{FFFD}');
+          let drop_n = err_len.min(buf.len());
+          buf.drain(..drop_n);
+        } else {
+          if flush_all && !buf.is_empty() {
+            out.push('\u{FFFD}');
+            buf.clear();
+          }
+          break;
+        }
+      }
+    }
+  }
+  out
+}
+
+#[cfg(desktop)]
 enum CliStreamEvent {
   Stdout(String),
   Stderr(String),
@@ -410,12 +502,20 @@ where
     let tx_out = tx.clone();
     std::thread::spawn(move || {
       let mut buf = [0u8; 4096];
+      let mut pending: Vec<u8> = Vec::new();
       while let Ok(n) = stdout.read(&mut buf) {
         if n == 0 {
           break;
         }
-        let s = String::from_utf8_lossy(&buf[..n]).to_string();
-        let _ = tx_out.send(CliStreamEvent::Stdout(s));
+        pending.extend_from_slice(&buf[..n]);
+        let s = drain_valid_utf8_prefix(&mut pending, false);
+        if !s.is_empty() {
+          let _ = tx_out.send(CliStreamEvent::Stdout(s));
+        }
+      }
+      let tail = drain_valid_utf8_prefix(&mut pending, true);
+      if !tail.is_empty() {
+        let _ = tx_out.send(CliStreamEvent::Stdout(tail));
       }
     });
   }
@@ -424,12 +524,20 @@ where
     let tx_err = tx.clone();
     std::thread::spawn(move || {
       let mut buf = [0u8; 2048];
+      let mut pending: Vec<u8> = Vec::new();
       while let Ok(n) = stderr.read(&mut buf) {
         if n == 0 {
           break;
         }
-        let s = String::from_utf8_lossy(&buf[..n]).to_string();
-        let _ = tx_err.send(CliStreamEvent::Stderr(s));
+        pending.extend_from_slice(&buf[..n]);
+        let s = drain_valid_utf8_prefix(&mut pending, false);
+        if !s.is_empty() {
+          let _ = tx_err.send(CliStreamEvent::Stderr(s));
+        }
+      }
+      let tail = drain_valid_utf8_prefix(&mut pending, true);
+      if !tail.is_empty() {
+        let _ = tx_err.send(CliStreamEvent::Stderr(tail));
       }
     });
   }
@@ -468,7 +576,9 @@ where
   let mut stdout_acc = String::new();
   let mut stderr_acc = String::new();
   let mut exit_result: Option<Result<Option<i32>, String>> = None;
-  let mut last_emit = Instant::now() - Duration::from_secs(1);
+  let mut last_emit = Instant::now()
+    .checked_sub(Duration::from_secs(1))
+    .unwrap_or_else(Instant::now);
   let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
 
   loop {

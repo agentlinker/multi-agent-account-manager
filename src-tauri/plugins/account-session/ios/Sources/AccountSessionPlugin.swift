@@ -162,53 +162,159 @@ func initPlugin() -> Plugin {
 
 public class AccountSessionPlugin: Plugin {
   private weak var hostWebView: WKWebView?
+  private weak var hostWebViewSuperview: UIView?
+  private var hostWebViewConstraints: [NSLayoutConstraint] = []
   private var orientationObserver: NSObjectProtocol?
+  private var activeObserver: NSObjectProtocol?
 
   deinit {
     if let observer = orientationObserver {
       NotificationCenter.default.removeObserver(observer)
     }
+    if let observer = activeObserver {
+      NotificationCenter.default.removeObserver(observer)
+    }
   }
 
-  private func relayoutHostWebView() {
-    DispatchQueue.main.async { [weak self] in
-      guard let wv = self?.hostWebView else { return }
-      wv.scrollView.contentInsetAdjustmentBehavior = .never
-      wv.scrollView.bounces = false
-      if let superview = wv.superview, wv.frame != superview.bounds {
-        wv.frame = superview.bounds
+  private static func shellBackgroundColor(themeOverride: String? = nil) -> UIColor {
+    if themeOverride == "dark" {
+      return UIColor(red: 17.0 / 255.0, green: 17.0 / 255.0, blue: 17.0 / 255.0, alpha: 1.0)
+    }
+    if themeOverride == "light" {
+      return UIColor(red: 237.0 / 255.0, green: 237.0 / 255.0, blue: 237.0 / 255.0, alpha: 1.0)
+    }
+    return UIColor { traitCollection in
+      if traitCollection.userInterfaceStyle == .dark {
+        return UIColor(red: 17.0 / 255.0, green: 17.0 / 255.0, blue: 17.0 / 255.0, alpha: 1.0)
       }
+      return UIColor(red: 237.0 / 255.0, green: 237.0 / 255.0, blue: 237.0 / 255.0, alpha: 1.0)
+    }
+  }
+
+  private static func applyShellBackgroundColor(_ bgColor: UIColor, to wv: WKWebView) {
+    wv.backgroundColor = bgColor
+    wv.scrollView.backgroundColor = bgColor
+    if #available(iOS 15.0, *) {
+      wv.underPageBackgroundColor = bgColor
+    }
+    wv.superview?.backgroundColor = bgColor
+  }
+
+  private func applyHostWebViewLayout(_ webview: WKWebView, notifyResize: Bool = false) {
+    let apply = { [weak self, weak webview] in
+      guard let self = self, let wv = webview else { return }
+      let bgColor = Self.shellBackgroundColor()
+      wv.scrollView.contentInsetAdjustmentBehavior = .never
+      if wv.scrollView.contentInset != .zero {
+        wv.scrollView.contentInset = .zero
+      }
+      if wv.scrollView.scrollIndicatorInsets != .zero {
+        wv.scrollView.scrollIndicatorInsets = .zero
+      }
+      wv.scrollView.bounces = false
+      Self.applyShellBackgroundColor(bgColor, to: wv)
+
+      if let superview = wv.superview {
+        if let window = wv.window, superview.frame != window.bounds {
+          superview.frame = window.bounds
+        }
+        if self.hostWebViewSuperview !== superview || self.hostWebViewConstraints.isEmpty {
+          NSLayoutConstraint.deactivate(self.hostWebViewConstraints)
+          wv.translatesAutoresizingMaskIntoConstraints = false
+          let constraints = [
+            wv.topAnchor.constraint(equalTo: superview.topAnchor),
+            wv.bottomAnchor.constraint(equalTo: superview.bottomAnchor),
+            wv.leadingAnchor.constraint(equalTo: superview.leadingAnchor),
+            wv.trailingAnchor.constraint(equalTo: superview.trailingAnchor)
+          ]
+          NSLayoutConstraint.activate(constraints)
+          self.hostWebViewConstraints = constraints
+          self.hostWebViewSuperview = superview
+        }
+        superview.setNeedsLayout()
+        superview.layoutIfNeeded()
+        wv.setNeedsLayout()
+        wv.layoutIfNeeded()
+      }
+
       if wv.scrollView.contentOffset != .zero {
         wv.scrollView.setContentOffset(.zero, animated: false)
       }
+      if notifyResize {
+        wv.evaluateJavaScript("window.dispatchEvent(new Event('resize')); (document.documentElement.dataset.theme || '')") { [weak wv] result, _ in
+          guard let wv = wv, let theme = result as? String, !theme.isEmpty else { return }
+          let themedBg = Self.shellBackgroundColor(themeOverride: theme)
+          Self.applyShellBackgroundColor(themedBg, to: wv)
+        }
+      }
+    }
+
+    if Thread.isMainThread {
+      apply()
+    } else {
+      DispatchQueue.main.async(execute: apply)
+    }
+  }
+
+  private func relayoutHostWebView(notifyResize: Bool = false) {
+    let run = { [weak self] in
+      guard let self = self, let wv = self.hostWebView else { return }
+      self.applyHostWebViewLayout(wv, notifyResize: notifyResize)
+    }
+    if Thread.isMainThread {
+      run()
+    } else {
+      DispatchQueue.main.async(execute: run)
     }
   }
 
   @objc public override func load(webview: WKWebView) {
-    DispatchQueue.main.async { [weak self] in
-      guard let self = self else { return }
+    let setup = { [weak self, weak webview] in
+      guard let self = self, let webview = webview else { return }
       self.hostWebView = webview
-      webview.scrollView.contentInsetAdjustmentBehavior = .never
-      webview.scrollView.bounces = false
-      webview.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-      if let superview = webview.superview {
-        webview.frame = superview.bounds
-      }
+      self.applyHostWebViewLayout(webview, notifyResize: false)
+
       if self.orientationObserver == nil {
         self.orientationObserver = NotificationCenter.default.addObserver(
           forName: UIDevice.orientationDidChangeNotification,
           object: nil,
           queue: .main
         ) { [weak self] _ in
-          self?.relayoutHostWebView()
+          self?.relayoutHostWebView(notifyResize: true)
           DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-            self?.relayoutHostWebView()
+            self?.relayoutHostWebView(notifyResize: true)
           }
           DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-            self?.relayoutHostWebView()
+            self?.relayoutHostWebView(notifyResize: true)
           }
         }
       }
+
+      if self.activeObserver == nil {
+        self.activeObserver = NotificationCenter.default.addObserver(
+          forName: UIApplication.didBecomeActiveNotification,
+          object: nil,
+          queue: .main
+        ) { [weak self] _ in
+          self?.relayoutHostWebView(notifyResize: true)
+        }
+      }
+
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+        self?.relayoutHostWebView(notifyResize: true)
+      }
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
+        self?.relayoutHostWebView(notifyResize: true)
+      }
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+        self?.relayoutHostWebView(notifyResize: true)
+      }
+    }
+
+    if Thread.isMainThread {
+      setup()
+    } else {
+      DispatchQueue.main.async(execute: setup)
     }
   }
 
@@ -873,7 +979,7 @@ public class AccountSessionPlugin: Plugin {
           return
         }
         let payload = data ?? Data()
-        if payload.count > 16 * 1024 * 1024 {
+        if payload.count > 24 * 1024 * 1024 {
           invoke.reject(AccountSessionLanguage.text("响应内容过大", "Response body too large"))
           return
         }

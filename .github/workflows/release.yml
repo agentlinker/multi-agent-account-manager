@@ -275,6 +275,13 @@ jobs:
           cp "$android_apk" "$pub_dir/account-manager-android-universal-release.apk"
           cp "$ios_ipa" "$pub_dir/account-manager-ios-unsigned.ipa"
 
+          if [ ! -f browser-extension/manifest.json ]; then
+            echo "Missing browser-extension/manifest.json" >&2
+            exit 1
+          fi
+          zip -r "$pub_dir/account-manager-browser-extension.zip" browser-extension \
+            -x '*.DS_Store' '*__MACOSX*' '*.map'
+
           cfg_version=$(jq -r '.version' src-tauri/tauri.conf.json)
           if [ "${{ github.ref_type }}" = "tag" ]; then
             tag="${GITHUB_REF_NAME}"
@@ -366,6 +373,7 @@ jobs:
             "$pub_dir/account-manager-windows-x64-setup.exe"
             "$pub_dir/account-manager-android-universal-release.apk"
             "$pub_dir/account-manager-ios-unsigned.ipa"
+            "$pub_dir/account-manager-browser-extension.zip"
             "$pub_dir/latest.json"
           )
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then

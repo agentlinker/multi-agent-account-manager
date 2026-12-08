@@ -1,22 +1,24 @@
 use crate::platform::ImportedCookieSpec;
 use crate::storage::{
   now_ms, AccountRecord, CloudSyncProvider, CueDirectChatRecord, CustomProviderRecord,
-  ExternalAgentRecord, GroupChatRecord, PromptTemplate, WebDavConfig,
+  ExternalAgentRecord, GroupChatRecord, NoteRecord, PromptTemplate, ProxyPool, WebDavConfig,
 };
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
 use base64::engine::general_purpose::{STANDARD as B64, URL_SAFE_NO_PAD};
 use base64::Engine;
-use hmac::Hmac;
+use hmac::{Hmac, Mac};
 use pbkdf2::pbkdf2_hmac;
 use qrcode::render::svg as qr_svg;
 use qrcode::QrCode;
 use rand::rngs::OsRng;
 use rand::RngCore;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::sync::{Mutex as StdMutex, OnceLock};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -55,6 +57,10 @@ pub struct SyncBundlePayload {
   pub custom_providers: Vec<CustomProviderRecord>,
   #[serde(default)]
   pub prompt_templates: Vec<PromptTemplate>,
+  #[serde(default)]
+  pub notes: Vec<NoteRecord>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub proxy_pools: Vec<ProxyPool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -93,6 +99,8 @@ pub struct SyncImportSummary {
   pub skipped_cookie_accounts: usize,
   pub merged_groups: usize,
   pub merged_external_agents: usize,
+  #[serde(default)]
+  pub merged_proxy_pools: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -253,6 +261,194 @@ pub fn decrypt_sync_bundle(bundle_json: &str, passphrase: &str) -> Result<SyncBu
 
   serde_json::from_slice::<SyncBundlePayload>(&plaintext)
     .map_err(|_| "同步备份内容解析失败".to_string())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EncryptedEventEnvelope {
+  v: u8,
+  cipher: String,
+  salt_b64: String,
+  nonce_b64: String,
+  ciphertext_b64: String,
+}
+
+fn cached_event_master_key(passphrase: &str, scope: &str) -> [u8; 32] {
+  static CACHE: OnceLock<StdMutex<HashMap<(String, String), [u8; 32]>>> = OnceLock::new();
+  let map = CACHE.get_or_init(|| StdMutex::new(HashMap::new()));
+  let key_id = (passphrase.to_string(), scope.to_string());
+  if let Ok(guard) = map.lock() {
+    if let Some(hit) = guard.get(&key_id) {
+      return *hit;
+    }
+  }
+  let mut master = [0u8; 32];
+  let salt_str = format!("maam-ev-master-v1:{scope}");
+  pbkdf2_hmac::<Sha256>(
+    passphrase.as_bytes(),
+    salt_str.as_bytes(),
+    PBKDF2_ITERATIONS,
+    &mut master,
+  );
+  if let Ok(mut guard) = map.lock() {
+    if guard.len() >= 16 {
+      guard.clear();
+    }
+    guard.insert(key_id, master);
+  }
+  master
+}
+
+fn derive_event_subkey(master: &[u8; 32], salt: &[u8]) -> Result<[u8; 32], String> {
+  let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(master)
+    .map_err(|_| "初始化事件密钥派生失败".to_string())?;
+  mac.update(salt);
+  let bytes = mac.finalize().into_bytes();
+  let mut out = [0u8; 32];
+  out.copy_from_slice(&bytes[..32]);
+  Ok(out)
+}
+
+pub fn encrypt_sync_event_json<T: Serialize>(
+  value: &T,
+  passphrase: &str,
+  scope: &str,
+) -> Result<String, String> {
+  let pass = validate_sync_passphrase(passphrase)?;
+  let plaintext =
+    serde_json::to_vec(value).map_err(|e| format!("序列化增量事件失败: {e}"))?;
+  let master = cached_event_master_key(&pass, scope);
+  let mut salt = [0u8; 16];
+  OsRng.fill_bytes(&mut salt);
+  let mut nonce_bytes = [0u8; 12];
+  OsRng.fill_bytes(&mut nonce_bytes);
+  let subkey = derive_event_subkey(&master, &salt)?;
+  let cipher = Aes256Gcm::new_from_slice(&subkey)
+    .map_err(|_| "初始化事件加密器失败".to_string())?;
+  let nonce = Nonce::from_slice(&nonce_bytes);
+  let ciphertext = cipher
+    .encrypt(nonce, plaintext.as_ref())
+    .map_err(|_| "加密增量事件失败".to_string())?;
+  let env = EncryptedEventEnvelope {
+    v: 1,
+    cipher: "aes-256-gcm".to_string(),
+    salt_b64: B64.encode(salt),
+    nonce_b64: B64.encode(nonce_bytes),
+    ciphertext_b64: B64.encode(ciphertext),
+  };
+  serde_json::to_string(&env).map_err(|e| format!("编码增量事件失败: {e}"))
+}
+
+pub fn decrypt_sync_event_json<T: DeserializeOwned>(
+  ciphertext_json: &str,
+  passphrase: &str,
+  scope: &str,
+) -> Result<T, String> {
+  let pass = validate_sync_passphrase(passphrase)?;
+  let env: EncryptedEventEnvelope = serde_json::from_str(ciphertext_json.trim())
+    .map_err(|_| "增量事件密文格式无效".to_string())?;
+  if env.v != 1 || env.cipher != "aes-256-gcm" {
+    return Err("不支持的增量事件加密版本".to_string());
+  }
+  let salt = B64
+    .decode(env.salt_b64.trim())
+    .map_err(|_| "增量事件 salt 损坏".to_string())?;
+  let nonce_bytes = B64
+    .decode(env.nonce_b64.trim())
+    .map_err(|_| "增量事件 nonce 损坏".to_string())?;
+  let ciphertext = B64
+    .decode(env.ciphertext_b64.trim())
+    .map_err(|_| "增量事件密文损坏".to_string())?;
+  if nonce_bytes.len() != 12 || salt.len() < 8 {
+    return Err("增量事件加密参数长度无效".to_string());
+  }
+  let master = cached_event_master_key(&pass, scope);
+  let subkey = derive_event_subkey(&master, &salt)?;
+  let cipher = Aes256Gcm::new_from_slice(&subkey)
+    .map_err(|_| "初始化事件解密器失败".to_string())?;
+  let nonce = Nonce::from_slice(&nonce_bytes);
+  let plaintext = cipher
+    .decrypt(nonce, ciphertext.as_ref())
+    .map_err(|_| "同步口令不匹配或增量事件已损坏".to_string())?;
+  serde_json::from_slice::<T>(&plaintext).map_err(|_| "解析增量事件内容失败".to_string())
+}
+
+pub const MAX_SYNC_BLOB_RAW_BYTES: usize = 14 * 1024 * 1024;
+
+pub fn sha256_hex_bytes(bytes: &[u8]) -> String {
+  let digest = Sha256::digest(bytes);
+  digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+pub fn encrypt_sync_blob_envelope(
+  plaintext: &[u8],
+  passphrase: &str,
+  scope: &str,
+) -> Result<(String, String), String> {
+  if plaintext.is_empty() {
+    return Err("附件内容为空".to_string());
+  }
+  if plaintext.len() > MAX_SYNC_BLOB_RAW_BYTES {
+    return Err("附件体积超出 14MB 同步上限".to_string());
+  }
+  let pass = validate_sync_passphrase(passphrase)?;
+  let master = cached_event_master_key(&pass, scope);
+  let plain_hash = Sha256::digest(plaintext);
+  let salt_full = derive_event_subkey(&master, &[b"salt:", plain_hash.as_slice()].concat())?;
+  let mut salt = [0u8; 16];
+  salt.copy_from_slice(&salt_full[..16]);
+  let subkey = derive_event_subkey(&master, &salt)?;
+  let nonce_full = derive_event_subkey(&subkey, &[b"nonce:", plain_hash.as_slice()].concat())?;
+  let mut nonce_bytes = [0u8; 12];
+  nonce_bytes.copy_from_slice(&nonce_full[..12]);
+  let cipher = Aes256Gcm::new_from_slice(&subkey)
+    .map_err(|_| "初始化附件加密器失败".to_string())?;
+  let ciphertext = cipher
+    .encrypt(Nonce::from_slice(&nonce_bytes), plaintext)
+    .map_err(|_| "加密附件失败".to_string())?;
+  let env = EncryptedEventEnvelope {
+    v: 1,
+    cipher: "aes-256-gcm".to_string(),
+    salt_b64: B64.encode(salt),
+    nonce_b64: B64.encode(nonce_bytes),
+    ciphertext_b64: B64.encode(ciphertext),
+  };
+  let envelope_json =
+    serde_json::to_string(&env).map_err(|e| format!("编码加密附件失败: {e}"))?;
+  let blob_sha256 = sha256_hex_bytes(envelope_json.as_bytes());
+  Ok((blob_sha256, envelope_json))
+}
+
+pub fn decrypt_sync_blob_envelope(
+  envelope_json: &str,
+  passphrase: &str,
+  scope: &str,
+) -> Result<Vec<u8>, String> {
+  let pass = validate_sync_passphrase(passphrase)?;
+  let env: EncryptedEventEnvelope = serde_json::from_str(envelope_json.trim())
+    .map_err(|_| "同步附件密文格式无效".to_string())?;
+  if env.v != 1 || env.cipher != "aes-256-gcm" {
+    return Err("不支持的同步附件加密版本".to_string());
+  }
+  let salt = B64
+    .decode(env.salt_b64.trim())
+    .map_err(|_| "同步附件 salt 损坏".to_string())?;
+  let nonce_bytes = B64
+    .decode(env.nonce_b64.trim())
+    .map_err(|_| "同步附件 nonce 损坏".to_string())?;
+  let ciphertext = B64
+    .decode(env.ciphertext_b64.trim())
+    .map_err(|_| "同步附件密文损坏".to_string())?;
+  if nonce_bytes.len() != 12 || salt.len() < 8 {
+    return Err("同步附件加密参数长度无效".to_string());
+  }
+  let master = cached_event_master_key(&pass, scope);
+  let subkey = derive_event_subkey(&master, &salt)?;
+  let cipher = Aes256Gcm::new_from_slice(&subkey)
+    .map_err(|_| "初始化附件解密器失败".to_string())?;
+  cipher
+    .decrypt(Nonce::from_slice(&nonce_bytes), ciphertext.as_ref())
+    .map_err(|_| "同步口令不匹配或附件密文已损坏".to_string())
 }
 
 pub fn generate_lan_pin() -> String {
@@ -1010,6 +1206,8 @@ pub struct CloudSyncRequestConfig {
   pub gist_id: String,
   #[serde(default)]
   pub slot_id: String,
+  #[serde(default = "default_true_flag")]
+  pub sync_realtime_enabled: bool,
 }
 
 impl CloudSyncRequestConfig {
@@ -1024,6 +1222,7 @@ impl CloudSyncRequestConfig {
       auth_token: cfg.auth_token.clone(),
       gist_id: cfg.gist_id.clone(),
       slot_id: cfg.slot_id.clone(),
+      sync_realtime_enabled: cfg.sync_realtime_enabled,
     }
   }
 }
@@ -1089,6 +1288,8 @@ pub struct CloudSyncSharePayload {
   pub auto_push_interval_mins: u16,
   #[serde(default)]
   pub auto_include_proxy: bool,
+  #[serde(default = "default_true_flag")]
+  pub sync_realtime_enabled: bool,
 }
 
 fn default_true_flag() -> bool {
@@ -1264,6 +1465,13 @@ pub fn validate_cloud_sync_request_config(
       }
       Ok(())
     }
+    CloudSyncProvider::SelfHosted => {
+      let _ = crate::self_hosted_sync::normalize_self_hosted_url(&cfg.url)?;
+      if require_existing_gist_id && cfg.auth_token.trim().is_empty() {
+        return Err("请先登录或注册自建同步账号".to_string());
+      }
+      Ok(())
+    }
   }
 }
 
@@ -1280,6 +1488,7 @@ pub fn encode_cloud_sync_config_uri(
     auth_token: payload.auth_token.clone(),
     gist_id: payload.gist_id.clone(),
     slot_id: payload.slot_id.clone(),
+    sync_realtime_enabled: payload.sync_realtime_enabled,
   };
   validate_cloud_sync_request_config(&req_cfg, true)?;
   let _ = validate_sync_passphrase(&payload.sync_passphrase)?;
@@ -1320,6 +1529,7 @@ pub fn decode_cloud_sync_config_uri(raw: &str) -> Result<CloudSyncSharePayload, 
     auth_token: payload.auth_token.clone(),
     gist_id: payload.gist_id.clone(),
     slot_id: payload.slot_id.clone(),
+    sync_realtime_enabled: payload.sync_realtime_enabled,
   };
   validate_cloud_sync_request_config(&req_cfg, true)?;
   let _ = validate_sync_passphrase(&payload.sync_passphrase)?;
@@ -1367,7 +1577,7 @@ struct GithubGistApiResp {
   files: BTreeMap<String, Option<GithubGistFileEntry>>,
 }
 
-async fn cloud_http_request(
+pub(crate) async fn cloud_http_request(
   app: &tauri::AppHandle,
   method: &str,
   url: &str,
@@ -1387,7 +1597,7 @@ async fn cloud_http_request(
       .user_agent("MultiAgentAccountManager/0.5")
       .redirect(policy)
       .connect_timeout(Duration::from_secs(15))
-      .timeout(Duration::from_secs(30))
+      .timeout(Duration::from_secs(60))
       .build()
       .map_err(|e| format!("初始化云同步请求失败: {e}"))?;
     let http_method = reqwest::Method::from_bytes(method.as_bytes())
@@ -1563,6 +1773,9 @@ pub async fn test_cloud_sync_connection(
         }
       }
     }
+    CloudSyncProvider::SelfHosted => {
+      crate::self_hosted_sync::test_connection(app, &cfg.url, &cfg.auth_token).await
+    }
   }
 }
 
@@ -1670,6 +1883,17 @@ pub async fn upload_cloud_sync_bundle(
         404 => Err("找不到指定的 Gist ID（404），请清空 Gist ID 以重新自动创建私有 Gist".to_string()),
         _ => Err(format!("上传到 GitHub Gist 失败（HTTP {status}）")),
       }
+    }
+    CloudSyncProvider::SelfHosted => {
+      let clean_base = crate::self_hosted_sync::push_snapshot(
+        app,
+        &cfg.url,
+        &cfg.auth_token,
+        &encrypted_json,
+        None,
+      )
+      .await?;
+      Ok((format!("{clean_base}/v1/snapshot"), None))
     }
   }
 }
@@ -1821,6 +2045,9 @@ pub async fn download_cloud_sync_bundle(
         _ => Err(format!("从 GitHub Gist 拉取失败（HTTP {status}）")),
       }
     }
+    CloudSyncProvider::SelfHosted => {
+      crate::self_hosted_sync::pull_snapshot(app, &cfg.url, &cfg.auth_token).await
+    }
   }
 }
 
@@ -1951,7 +2178,7 @@ async fn webdav_http_request(
       .user_agent("MultiAgentAccountManager/0.2")
       .redirect(reqwest::redirect::Policy::none())
       .connect_timeout(Duration::from_secs(15))
-      .timeout(Duration::from_secs(30))
+      .timeout(Duration::from_secs(60))
       .build()
       .map_err(|e| format!("初始化 WebDAV 请求失败: {e}"))?;
     let http_method = reqwest::Method::from_bytes(method.as_bytes())
@@ -2149,6 +2376,7 @@ mod tests {
         proxy_via_relay: false,
         proxy_pool_id: None,
         proxy_pool_node_id: None,
+        proxy_session_nonce: None,
         timezone: Some("America/New_York".to_string()),
         browser_user_agent: None,
         avatar_url: None,
@@ -2170,6 +2398,20 @@ mod tests {
       cue_direct_chats: Vec::new(),
       custom_providers: Vec::new(),
       prompt_templates: Vec::new(),
+      notes: Vec::new(),
+      proxy_pools: vec![ProxyPool {
+        id: "pool-socks5-test".to_string(),
+        name: "Socks5 Pool".to_string(),
+        proxies: vec!["socks5://127.0.0.1:1080".to_string()],
+        timezone: Some("America/New_York".to_string()),
+        subscription_url: None,
+        node_filter: None,
+        subscription_nodes: Vec::new(),
+        subscription_updated_at_ms: None,
+        bypass_tun: true,
+        dynamic_rotating: false,
+        updated_at_ms: 1700000000000,
+      }],
     };
 
     let encrypted = encrypt_sync_bundle(&payload, "pass1234").expect("encrypt ok");
@@ -2178,6 +2420,9 @@ mod tests {
     let dec = decrypt_sync_bundle(&encrypted, "pass1234").expect("decrypt ok");
     assert_eq!(dec.accounts.len(), 1);
     assert_eq!(dec.accounts[0].alias, "work@example.com");
+    assert_eq!(dec.proxy_pools.len(), 1);
+    assert_eq!(dec.proxy_pools[0].proxies, vec!["socks5://127.0.0.1:1080".to_string()]);
+    assert_eq!(dec.proxy_pools[0].updated_at_ms, 1700000000000);
     assert_eq!(
       dec.account_cookies["muse:11111111-1111-4111-8111-111111111111"][0].value,
       "secret-val"
@@ -2279,6 +2524,7 @@ mod tests {
       auto_pull_on_resume: true,
       auto_push_interval_mins: 5,
       auto_include_proxy: false,
+      sync_realtime_enabled: true,
     };
     let qr = encode_cloud_sync_config_uri(&payload).expect("encode cfg");
     assert!(is_cloud_sync_config_uri(&qr.config_uri));

@@ -9,7 +9,12 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.PersistableBundle
+import android.os.SystemClock
 import android.provider.Settings
+import android.webkit.WebView
+import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.OnBackPressedCallback
 import androidx.browser.customtabs.CustomTabsClient
 import androidx.browser.customtabs.CustomTabsIntent
 import androidx.core.content.FileProvider
@@ -186,6 +191,45 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
 
     @Volatile
     private var lastDownloadedPath: String? = null
+
+    @Volatile
+    private var lastBackPressMs: Long = 0L
+
+    @Volatile
+    private var backCallbackInstalled: Boolean = false
+
+    override fun load(webView: WebView) {
+        if (backCallbackInstalled) return
+        val compActivity = activity as? ComponentActivity ?: return
+        backCallbackInstalled = true
+        activity.runOnUiThread {
+            compActivity.onBackPressedDispatcher.addCallback(
+                compActivity,
+                object : OnBackPressedCallback(true) {
+                    override fun handleOnBackPressed() {
+                        webView.evaluateJavascript(
+                            "(function(){ try { return typeof window.__maamHandleAndroidBack === 'function' ? Boolean(window.__maamHandleAndroidBack()) : false; } catch (_) { return false; } })()"
+                        ) { result ->
+                            if (result != "true") {
+                                val now = SystemClock.elapsedRealtime()
+                                if (lastBackPressMs > 0L && now - lastBackPressMs <= 2000L) {
+                                    lastBackPressMs = 0L
+                                    activity.moveTaskToBack(true)
+                                } else {
+                                    lastBackPressMs = now
+                                    Toast.makeText(
+                                        activity,
+                                        AccountSessionLanguage.text("再按一次返回退出应用", "Press back again to exit"),
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                }
+                            }
+                        }
+                    }
+                }
+            )
+        }
+    }
 
     @Command
     fun setUiLanguage(invoke: Invoke) {
@@ -635,7 +679,7 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
                 conn = (parsed.openConnection() as HttpURLConnection).apply {
                     instanceFollowRedirects = false
                     connectTimeout = 15_000
-                    readTimeout = 30_000
+                    readTimeout = 60_000
                     requestMethod = method
                     useCaches = false
                     args.headers?.forEach { (k, v) ->
@@ -659,7 +703,7 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
                             val n = input.read(buf)
                             if (n <= 0) break
                             totalRead += n
-                            if (totalRead > 16 * 1024 * 1024) {
+                            if (totalRead > 24 * 1024 * 1024) {
                                 throw IllegalStateException(AccountSessionLanguage.text("响应内容过大", "Response body too large"))
                             }
                             out.write(buf, 0, n)

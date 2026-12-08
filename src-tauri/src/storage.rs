@@ -38,6 +38,7 @@ pub enum CloudSyncProvider {
   Http,
   Cloudflare,
   GithubGist,
+  SelfHosted,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,6 +62,12 @@ pub struct WebDavConfig {
   pub gist_id: String,
   #[serde(default)]
   pub slot_id: String,
+  #[serde(default)]
+  pub sync_device_id: String,
+  #[serde(default)]
+  pub sync_events_cursor: u64,
+  #[serde(default = "default_true")]
+  pub sync_realtime_enabled: bool,
   #[serde(default)]
   pub auto_sync_enabled: bool,
   #[serde(default = "default_true")]
@@ -95,6 +102,9 @@ impl Default for WebDavConfig {
       auth_token: String::new(),
       gist_id: String::new(),
       slot_id: "default".to_string(),
+      sync_device_id: String::new(),
+      sync_events_cursor: 0,
+      sync_realtime_enabled: true,
       auto_sync_enabled: false,
       auto_pull_on_startup: true,
       auto_push_on_auth: true,
@@ -164,6 +174,27 @@ fn default_reply_sound_preset() -> String {
 
 pub const MIN_UI_ZOOM_PERCENT: u16 = 70;
 pub const MAX_UI_ZOOM_PERCENT: u16 = 150;
+pub const MIN_WARM_DESKTOP_VIEWS: u8 = 2;
+pub const MAX_WARM_DESKTOP_VIEWS_LIMIT: u8 = 24;
+pub const DEFAULT_WARM_DESKTOP_VIEWS: u8 = 10;
+pub const DEFAULT_IDLE_RECLAIM_MINS: u16 = 30;
+pub const MAX_IDLE_RECLAIM_MINS: u16 = 180;
+
+pub fn normalize_max_warm_desktop_views(raw: u8) -> u8 {
+  raw.clamp(MIN_WARM_DESKTOP_VIEWS, MAX_WARM_DESKTOP_VIEWS_LIMIT)
+}
+
+pub fn normalize_idle_reclaim_mins(raw: u16) -> u16 {
+  raw.min(MAX_IDLE_RECLAIM_MINS)
+}
+
+fn default_max_warm_desktop_views() -> u8 {
+  DEFAULT_WARM_DESKTOP_VIEWS
+}
+
+fn default_idle_reclaim_mins() -> u16 {
+  DEFAULT_IDLE_RECLAIM_MINS
+}
 
 pub fn normalize_ui_zoom_percent(raw: u16) -> u16 {
   raw.clamp(MIN_UI_ZOOM_PERCENT, MAX_UI_ZOOM_PERCENT)
@@ -175,6 +206,156 @@ fn default_ui_zoom_percent() -> u16 {
 
 fn default_reply_sound_volume() -> u8 {
   85
+}
+
+pub const DEFAULT_BROWSER_BRIDGE_PORT: u16 = 17865;
+pub const DEFAULT_BROWSER_BRIDGE_MAX_STEPS: u8 = 12;
+
+fn default_browser_bridge_port() -> u16 {
+  DEFAULT_BROWSER_BRIDGE_PORT
+}
+
+fn default_browser_bridge_max_steps() -> u8 {
+  DEFAULT_BROWSER_BRIDGE_MAX_STEPS
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserBridgeConfig {
+  #[serde(default)]
+  pub enabled: bool,
+  #[serde(default = "default_browser_bridge_port")]
+  pub port: u16,
+  #[serde(default)]
+  pub token: String,
+  #[serde(default = "default_browser_bridge_max_steps")]
+  pub max_agent_steps: u8,
+  #[serde(default = "default_true")]
+  pub require_approval_for_sensitive: bool,
+}
+
+impl Default for BrowserBridgeConfig {
+  fn default() -> Self {
+    Self {
+      enabled: false,
+      port: DEFAULT_BROWSER_BRIDGE_PORT,
+      token: String::new(),
+      max_agent_steps: DEFAULT_BROWSER_BRIDGE_MAX_STEPS,
+      require_approval_for_sensitive: true,
+    }
+  }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserBridgeStatus {
+  pub supported: bool,
+  pub enabled: bool,
+  pub running: bool,
+  pub port: u16,
+  pub connected_clients: usize,
+  pub last_error: Option<String>,
+  pub extension_dir: Option<String>,
+}
+
+pub const DEFAULT_WECHAT_ILINK_BASE_URL: &str = "https://ilinkai.weixin.qq.com";
+
+fn default_wechat_ilink_base_url() -> String {
+  DEFAULT_WECHAT_ILINK_BASE_URL.to_string()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImChannelKind {
+  WechatIlink,
+  QqBot,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImChannelTargetKind {
+  #[default]
+  Group,
+  Direct,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImChannelReplyMode {
+  #[default]
+  Summary,
+  All,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImChannelConfig {
+  pub id: String,
+  pub name: String,
+  pub kind: ImChannelKind,
+  #[serde(default)]
+  pub enabled: bool,
+  #[serde(default)]
+  pub target_kind: ImChannelTargetKind,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub target_group_id: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub target_account: Option<AccountKey>,
+  #[serde(default)]
+  pub reply_mode: ImChannelReplyMode,
+  #[serde(default)]
+  pub allow_all_senders: bool,
+  #[serde(default)]
+  pub allowed_senders: Vec<String>,
+  #[serde(default = "default_wechat_ilink_base_url")]
+  pub wechat_base_url: String,
+  #[serde(default)]
+  pub wechat_bot_token: String,
+  #[serde(default)]
+  pub wechat_bot_id: String,
+  #[serde(default)]
+  pub wechat_user_id: String,
+  #[serde(default)]
+  pub wechat_updates_buf: String,
+  #[serde(default)]
+  pub qq_app_id: String,
+  #[serde(default)]
+  pub qq_client_secret: String,
+  #[serde(default)]
+  pub qq_sandbox: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImChannelRuntimeStatus {
+  pub id: String,
+  pub running: bool,
+  pub connected: bool,
+  pub state_label: String,
+  pub last_error: Option<String>,
+  pub last_inbound_at_ms: Option<u64>,
+  pub last_sender_id: Option<String>,
+  pub handled_count: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImWechatQrStartResult {
+  pub qrcode: String,
+  pub qr_svg_data_url: String,
+  pub qrcode_url: String,
+  pub base_url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImWechatQrPollResult {
+  pub status: String,
+  pub bot_token: Option<String>,
+  pub bot_id: Option<String>,
+  pub user_id: Option<String>,
+  pub base_url: Option<String>,
+  pub message: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -190,6 +371,10 @@ pub struct AppSettings {
   pub auto_approve: bool,
   #[serde(default)]
   pub isolate_same_proxy_keep_alive: bool,
+  #[serde(default = "default_max_warm_desktop_views")]
+  pub max_warm_desktop_views: u8,
+  #[serde(default = "default_idle_reclaim_mins")]
+  pub idle_reclaim_mins: u16,
   #[serde(default = "default_silent_sync_interval_mins")]
   pub silent_sync_interval_mins: u16,
   #[serde(default = "default_true")]
@@ -209,9 +394,15 @@ pub struct AppSettings {
   #[serde(default)]
   pub notify_only_when_background: bool,
   #[serde(default)]
+  pub ai_note_access_enabled: bool,
+  #[serde(default)]
   pub relay_proxy: RelayProxyConfig,
   #[serde(default)]
   pub webdav: WebDavConfig,
+  #[serde(default)]
+  pub browser_bridge: BrowserBridgeConfig,
+  #[serde(default)]
+  pub im_channels: Vec<ImChannelConfig>,
 }
 
 impl Default for AppSettings {
@@ -222,6 +413,8 @@ impl Default for AppSettings {
       ui_zoom_percent: default_ui_zoom_percent(),
       auto_approve: false,
       isolate_same_proxy_keep_alive: false,
+      max_warm_desktop_views: default_max_warm_desktop_views(),
+      idle_reclaim_mins: default_idle_reclaim_mins(),
       silent_sync_interval_mins: default_silent_sync_interval_mins(),
       enable_protocol_transport: true,
       reply_notification_enabled: true,
@@ -231,8 +424,11 @@ impl Default for AppSettings {
       reply_sound_custom_name: None,
       reply_sound_custom_data_url: None,
       notify_only_when_background: false,
+      ai_note_access_enabled: false,
       relay_proxy: RelayProxyConfig::default(),
       webdav: WebDavConfig::default(),
+      browser_bridge: BrowserBridgeConfig::default(),
+      im_channels: Vec::new(),
     }
   }
 }
@@ -314,6 +510,10 @@ pub struct ProxyPool {
   pub subscription_updated_at_ms: Option<u64>,
   #[serde(default = "default_proxy_pool_bypass_tun")]
   pub bypass_tun: bool,
+  #[serde(default)]
+  pub dynamic_rotating: bool,
+  #[serde(default)]
+  pub updated_at_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -351,6 +551,8 @@ pub struct AccountRecord {
   pub proxy_pool_id: Option<String>,
   #[serde(default)]
   pub proxy_pool_node_id: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub proxy_session_nonce: Option<String>,
   #[serde(default)]
   pub timezone: Option<String>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -429,6 +631,7 @@ pub enum GroupWorkflowMode {
   Parallel,
   Review,
   A2aRelay,
+  Commander,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -490,6 +693,14 @@ pub struct GroupMediaAttachment {
   pub mime_type: Option<String>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub name: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub local_path: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub text_preview: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub size_bytes: Option<u64>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub sync_blob_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -516,9 +727,57 @@ pub struct DirectApprovalRequest {
   pub message_revision: Option<i64>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub allow_always_scope: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub input_mode: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub input_placeholder: Option<String>,
   pub summary: String,
   #[serde(default)]
   pub options: Vec<DirectApprovalOption>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AiNoteActionKind {
+  Create,
+  Append,
+  Replace,
+  Delete,
+  Read,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AiNoteActionStatus {
+  Executed,
+  PendingApproval,
+  Rejected,
+  Undone,
+  Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiNoteActionRecord {
+  pub id: String,
+  pub kind: AiNoteActionKind,
+  pub status: AiNoteActionStatus,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub note_id: Option<String>,
+  #[serde(default)]
+  pub title: String,
+  #[serde(default, skip_serializing_if = "String::is_empty")]
+  pub content: String,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub tags: Vec<String>,
+  #[serde(default)]
+  pub pinned: Option<bool>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub previous_note: Option<NoteRecord>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub summary: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -552,6 +811,8 @@ pub struct GroupChatMessage {
   pub pending_approval: Option<DirectApprovalRequest>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub remote_id: Option<String>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub note_actions: Vec<AiNoteActionRecord>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -575,8 +836,29 @@ pub struct GroupChatRecord {
   pub workflow_mode: GroupWorkflowMode,
   #[serde(default = "default_relay_hops")]
   pub max_relay_hops: u8,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub commander: Option<AccountKey>,
   #[serde(default)]
   pub thread_bindings: Vec<GroupThreadBinding>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NoteRecord {
+  pub id: String,
+  pub title: String,
+  #[serde(default)]
+  pub content: String,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub tags: Vec<String>,
+  #[serde(default)]
+  pub pinned: bool,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub source_label: Option<String>,
+  #[serde(default)]
+  pub created_at_ms: u64,
+  #[serde(default)]
+  pub updated_at_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -686,6 +968,8 @@ pub struct AccountsStoreFile {
   #[serde(default = "default_prompt_templates")]
   pub prompt_templates: Vec<PromptTemplate>,
   #[serde(default)]
+  pub notes: Vec<NoteRecord>,
+  #[serde(default)]
   pub settings: AppSettings,
 }
 
@@ -702,6 +986,7 @@ impl Default for AccountsStoreFile {
       proxy_pools: Vec::new(),
       custom_providers: Vec::new(),
       prompt_templates: default_prompt_templates(),
+      notes: Vec::new(),
       settings: AppSettings::default(),
     }
   }
@@ -722,6 +1007,52 @@ pub fn now_ms() -> u64 {
 
 pub fn normalize_uuid(raw: &str) -> Option<String> {
   Uuid::parse_str(raw.trim()).ok().map(|u| u.hyphenated().to_string())
+}
+
+pub fn parse_cue_role_uuid(raw: &str) -> Option<(String, Option<String>)> {
+  let trimmed = raw.trim();
+  if let Some((acc_part, role_part)) = trimmed.split_once('#') {
+    let base = normalize_uuid(acc_part)?;
+    let role_uid = role_part.trim();
+    if role_uid.is_empty()
+      || role_uid.chars().count() > 128
+      || role_uid.chars().any(char::is_whitespace)
+    {
+      return None;
+    }
+    Some((base, Some(role_uid.to_string())))
+  } else {
+    normalize_uuid(trimmed).map(|u| (u, None))
+  }
+}
+
+pub fn format_cue_role_uuid(account_uuid: &str, agent_uid: &str) -> String {
+  format!("{}#{}", account_uuid.trim(), agent_uid.trim())
+}
+
+pub fn base_account_key(key: &AccountKey) -> AccountKey {
+  if key.provider_id.is_cue() {
+    if let Some((base_uuid, _)) = parse_cue_role_uuid(&key.uuid) {
+      return AccountKey {
+        provider_id: key.provider_id.clone(),
+        uuid: base_uuid,
+      };
+    }
+  }
+  key.clone()
+}
+
+pub fn cue_role_uid_from_key(key: &AccountKey) -> Option<&str> {
+  if !key.provider_id.is_cue() {
+    return None;
+  }
+  let (_, role_part) = key.uuid.split_once('#')?;
+  let clean = role_part.trim();
+  if clean.is_empty() {
+    None
+  } else {
+    Some(clean)
+  }
 }
 
 pub fn detect_conflicts(accounts: &[AccountRecord]) -> Vec<ConflictItem> {
@@ -759,10 +1090,18 @@ fn parse_key_or_legacy_muse(val: &Value) -> Option<AccountKey> {
     .or_else(|| obj.get("accountUuid"))
     .or_else(|| obj.get("id"))
     .and_then(|v| v.as_str())?;
-  let uuid = normalize_uuid(raw_uuid)?;
   let provider_id = match obj.get("providerId").or_else(|| obj.get("provider_id")) {
     Some(v) => ProviderId::parse(v.as_str()?)?,
     None => ProviderId::muse(),
+  };
+  let uuid = if provider_id.is_cue() {
+    let (base, role) = parse_cue_role_uuid(raw_uuid)?;
+    match role {
+      Some(uid) => format_cue_role_uuid(&base, &uid),
+      None => base,
+    }
+  } else {
+    normalize_uuid(raw_uuid)?
   };
   Some(AccountKey { provider_id, uuid })
 }
@@ -1013,6 +1352,13 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
       } else {
         None
       };
+      let proxy_session_nonce = item_obj
+        .get("proxySessionNonce")
+        .or_else(|| item_obj.get("proxy_session_nonce"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
       let proxy_via_relay = if proxy_pool_id.is_none() && proxy_url.is_some() {
         item_obj
           .get("proxyViaRelay")
@@ -1050,6 +1396,7 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         proxy_via_relay,
         proxy_pool_id,
         proxy_pool_node_id,
+        proxy_session_nonce,
         timezone,
         browser_user_agent,
         avatar_url,
@@ -1129,6 +1476,20 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
     {
       settings.isolate_same_proxy_keep_alive = isolate;
     }
+    if let Some(max_warm) = settings_obj
+      .get("maxWarmDesktopViews")
+      .or_else(|| settings_obj.get("max_warm_desktop_views"))
+      .and_then(|v| v.as_u64())
+    {
+      settings.max_warm_desktop_views = normalize_max_warm_desktop_views(max_warm.min(u8::MAX as u64) as u8);
+    }
+    if let Some(reclaim_mins) = settings_obj
+      .get("idleReclaimMins")
+      .or_else(|| settings_obj.get("idle_reclaim_mins"))
+      .and_then(|v| v.as_u64())
+    {
+      settings.idle_reclaim_mins = normalize_idle_reclaim_mins(reclaim_mins.min(u16::MAX as u64) as u16);
+    }
     if let Some(interval) = settings_obj
       .get("silentSyncIntervalMins")
       .or_else(|| settings_obj.get("silent_sync_interval_mins"))
@@ -1206,6 +1567,13 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
     {
       settings.notify_only_when_background = bg_only;
     }
+    if let Some(ai_notes) = settings_obj
+      .get("aiNoteAccessEnabled")
+      .or_else(|| settings_obj.get("ai_note_access_enabled"))
+      .and_then(|v| v.as_bool())
+    {
+      settings.ai_note_access_enabled = ai_notes;
+    }
     if let Some(relay_val) = settings_obj
       .get("relayProxy")
       .or_else(|| settings_obj.get("relay_proxy"))
@@ -1221,6 +1589,12 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
       }
     }
     if let Some(webdav_obj) = settings_obj.get("webdav").and_then(|v| v.as_object()) {
+      if let Some(p) = webdav_obj
+        .get("provider")
+        .and_then(|v| serde_json::from_value::<CloudSyncProvider>(v.clone()).ok())
+      {
+        settings.webdav.provider = p;
+      }
       if let Some(u) = webdav_obj.get("url").and_then(|v| v.as_str()) {
         settings.webdav.url = u.trim().to_string();
       }
@@ -1229,6 +1603,55 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
       }
       if let Some(p) = webdav_obj.get("password").and_then(|v| v.as_str()) {
         settings.webdav.password = p.to_string();
+      }
+      if let Some(h) = webdav_obj
+        .get("authHeaderName")
+        .or_else(|| webdav_obj.get("auth_header_name"))
+        .and_then(|v| v.as_str())
+      {
+        settings.webdav.auth_header_name = h.trim().to_string();
+      }
+      if let Some(t) = webdav_obj
+        .get("authToken")
+        .or_else(|| webdav_obj.get("auth_token"))
+        .and_then(|v| v.as_str())
+      {
+        settings.webdav.auth_token = t.to_string();
+      }
+      if let Some(g) = webdav_obj
+        .get("gistId")
+        .or_else(|| webdav_obj.get("gist_id"))
+        .and_then(|v| v.as_str())
+      {
+        settings.webdav.gist_id = g.trim().to_string();
+      }
+      if let Some(s) = webdav_obj
+        .get("slotId")
+        .or_else(|| webdav_obj.get("slot_id"))
+        .and_then(|v| v.as_str())
+      {
+        settings.webdav.slot_id = s.trim().to_string();
+      }
+      if let Some(v) = webdav_obj
+        .get("syncDeviceId")
+        .or_else(|| webdav_obj.get("sync_device_id"))
+        .and_then(|v| v.as_str())
+      {
+        settings.webdav.sync_device_id = v.trim().to_string();
+      }
+      if let Some(v) = webdav_obj
+        .get("syncEventsCursor")
+        .or_else(|| webdav_obj.get("sync_events_cursor"))
+        .and_then(|v| v.as_u64())
+      {
+        settings.webdav.sync_events_cursor = v;
+      }
+      if let Some(v) = webdav_obj
+        .get("syncRealtimeEnabled")
+        .or_else(|| webdav_obj.get("sync_realtime_enabled"))
+        .and_then(|v| v.as_bool())
+      {
+        settings.webdav.sync_realtime_enabled = v;
       }
       if let Some(f) = webdav_obj
         .get("filename")
@@ -1246,11 +1669,25 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         settings.webdav.auto_sync_enabled = v;
       }
       if let Some(v) = webdav_obj
+        .get("autoPushOnAuth")
+        .or_else(|| webdav_obj.get("auto_push_on_auth"))
+        .and_then(|v| v.as_bool())
+      {
+        settings.webdav.auto_push_on_auth = v;
+      }
+      if let Some(v) = webdav_obj
         .get("autoPullOnStartup")
         .or_else(|| webdav_obj.get("auto_pull_on_startup"))
         .and_then(|v| v.as_bool())
       {
         settings.webdav.auto_pull_on_startup = v;
+      }
+      if let Some(v) = webdav_obj
+        .get("autoPullOnResume")
+        .or_else(|| webdav_obj.get("auto_pull_on_resume"))
+        .and_then(|v| v.as_bool())
+      {
+        settings.webdav.auto_pull_on_resume = v;
       }
       if let Some(v) = webdav_obj
         .get("autoPushIntervalMins")
@@ -1293,6 +1730,66 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         .and_then(|v| v.as_str())
       {
         settings.webdav.last_sync_status = v.to_string();
+      }
+    }
+    if let Some(bridge_obj) = settings_obj
+      .get("browserBridge")
+      .or_else(|| settings_obj.get("browser_bridge"))
+      .and_then(|v| v.as_object())
+    {
+      if let Some(v) = bridge_obj.get("enabled").and_then(|v| v.as_bool()) {
+        settings.browser_bridge.enabled = v;
+      }
+      if let Some(v) = bridge_obj.get("port").and_then(|v| v.as_u64()) {
+        if (1024..=65535).contains(&v) {
+          settings.browser_bridge.port = v as u16;
+        }
+      }
+      if let Some(v) = bridge_obj.get("token").and_then(|v| v.as_str()) {
+        settings.browser_bridge.token = v.trim().to_string();
+      }
+      if let Some(v) = bridge_obj
+        .get("maxAgentSteps")
+        .or_else(|| bridge_obj.get("max_agent_steps"))
+        .and_then(|v| v.as_u64())
+      {
+        settings.browser_bridge.max_agent_steps = v.clamp(1, 30) as u8;
+      }
+      if let Some(v) = bridge_obj
+        .get("requireApprovalForSensitive")
+        .or_else(|| bridge_obj.get("require_approval_for_sensitive"))
+        .and_then(|v| v.as_bool())
+      {
+        settings.browser_bridge.require_approval_for_sensitive = v;
+      }
+    }
+    if let Some(im_arr) = settings_obj
+      .get("imChannels")
+      .or_else(|| settings_obj.get("im_channels"))
+      .and_then(|v| v.as_array())
+    {
+      let mut seen_im_ids = HashSet::new();
+      for item in im_arr {
+        if let Ok(mut ch) = serde_json::from_value::<ImChannelConfig>(item.clone()) {
+          ch.id = ch.id.trim().to_string();
+          ch.name = ch.name.trim().to_string();
+          if ch.id.is_empty() || !seen_im_ids.insert(ch.id.clone()) {
+            dirty = true;
+            continue;
+          }
+          if ch.wechat_base_url.trim().is_empty() {
+            ch.wechat_base_url = DEFAULT_WECHAT_ILINK_BASE_URL.to_string();
+          }
+          ch.allowed_senders = ch
+            .allowed_senders
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+          settings.im_channels.push(ch);
+        } else {
+          dirty = true;
+        }
       }
     }
   }
@@ -1445,7 +1942,8 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
       if let Some(m_arr) = item_obj.get("members").and_then(|v| v.as_array()) {
         for mv in m_arr {
           if let Some(key) = parse_key_or_legacy_muse(mv) {
-            if valid_account_keys.contains(&(key.provider_id.clone(), key.uuid.clone()))
+            let base = base_account_key(&key);
+            if valid_account_keys.contains(&(base.provider_id, base.uuid))
               && !members.contains(&key)
             {
               members.push(key);
@@ -1557,6 +2055,40 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
             .get("pendingApproval")
             .or_else(|| msg_obj.get("pending_approval"))
             .and_then(|v| serde_json::from_value::<DirectApprovalRequest>(v.clone()).ok());
+          let note_actions = msg_obj
+            .get("noteActions")
+            .or_else(|| msg_obj.get("note_actions"))
+            .and_then(|v| serde_json::from_value::<Vec<AiNoteActionRecord>>(v.clone()).ok())
+            .unwrap_or_default();
+          let mut media = Vec::new();
+          if let Some(m_arr) = msg_obj.get("media").and_then(|v| v.as_array()) {
+            for mv in m_arr {
+              if media.len() >= 16 {
+                dirty = true;
+                break;
+              }
+              if let Ok(item) = serde_json::from_value::<GroupMediaAttachment>(mv.clone()) {
+                let has_url = !item.url.trim().is_empty();
+                let has_local = item
+                  .local_path
+                  .as_deref()
+                  .is_some_and(|p| !p.trim().is_empty());
+                if has_url || has_local {
+                  media.push(item);
+                } else {
+                  dirty = true;
+                }
+              } else {
+                dirty = true;
+              }
+            }
+          }
+          let remote_id = msg_obj
+            .get("remoteId")
+            .or_else(|| msg_obj.get("remote_id"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
           let status = if status == GroupReplyStatus::WaitingApproval && pending_approval.is_none() {
             dirty = true;
             error.get_or_insert_with(|| "上次授权请求状态不完整".to_string());
@@ -1577,9 +2109,10 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
             stage_label,
             hop_depth,
             auto_routed_channel,
-            media: Vec::new(),
+            media,
             pending_approval,
-            remote_id: None,
+            remote_id,
+            note_actions,
           });
         }
       }
@@ -1714,6 +2247,11 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         .and_then(|v| v.as_u64())
         .map(|n| n.clamp(1, 3) as u8)
         .unwrap_or_else(default_relay_hops);
+      let commander = item_obj
+        .get("commander")
+        .filter(|v| !v.is_null())
+        .and_then(parse_key_or_legacy_muse)
+        .filter(|k| members.contains(k));
 
       let mut thread_bindings = Vec::new();
       if let Some(tb_arr) = item_obj
@@ -1779,6 +2317,7 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         member_roles,
         workflow_mode,
         max_relay_hops,
+        commander,
         thread_bindings,
       });
     }
@@ -1867,6 +2406,27 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
     .and_then(|v| serde_json::from_value::<Vec<PromptTemplate>>(v.clone()).ok())
     .unwrap_or_else(default_prompt_templates);
 
+  let mut seen_note_ids = std::collections::HashSet::new();
+  let mut notes: Vec<NoteRecord> = root
+    .get("notes")
+    .and_then(|v| v.as_array())
+    .map(|arr| {
+      arr
+        .iter()
+        .filter_map(|item| serde_json::from_value::<NoteRecord>(item.clone()).ok())
+        .filter(|n| !n.id.trim().is_empty() && seen_note_ids.insert(n.id.clone()))
+        .collect()
+    })
+    .unwrap_or_default();
+  notes.sort_by(|a, b| {
+    b.pinned
+      .cmp(&a.pinned)
+      .then_with(|| b.updated_at_ms.cmp(&a.updated_at_ms))
+  });
+  if notes.len() > 500 {
+    notes.truncate(500);
+  }
+
   Ok((
     AccountsStoreFile {
       version: STORE_VERSION,
@@ -1879,6 +2439,7 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
       proxy_pools,
       custom_providers,
       prompt_templates,
+      notes,
       settings,
     },
     dirty,
@@ -1983,7 +2544,9 @@ pub fn load_or_migrate_store(path: &Path) -> LoadedAccountsStore {
 
 #[cfg(test)]
 mod tests {
-  use super::migrate_from_value;
+  use super::{
+    format_cue_role_uuid, migrate_from_value, parse_cue_role_uuid, GroupWorkflowMode, STORE_VERSION,
+  };
   use serde_json::json;
 
   #[test]
@@ -2537,6 +3100,40 @@ mod tests {
     let (migrated_invalid, _) = migrate_from_value(invalid_preset).expect("migrate invalid preset");
     assert_eq!(migrated_invalid.settings.reply_sound_preset, "crystal");
 
+    let bridge_cfg = json!({
+      "version": 2,
+      "accounts": [],
+      "settings": {
+        "browserBridge": {
+          "enabled": true,
+          "port": 18888,
+          "token": "abc123token",
+          "maxAgentSteps": 20,
+          "requireApprovalForSensitive": false
+        },
+        "imChannels": [{
+          "id": "im_wx_1",
+          "name": "微信个人助手",
+          "kind": "wechat_ilink",
+          "enabled": true,
+          "targetKind": "group",
+          "targetGroupId": "g1",
+          "replyMode": "summary",
+          "allowedSenders": ["o9cq@im.wechat"],
+          "wechatBotToken": "wx_tok_1"
+        }]
+      }
+    });
+    let (migrated_bridge, _) = migrate_from_value(bridge_cfg).expect("migrate browser bridge settings");
+    assert!(migrated_bridge.settings.browser_bridge.enabled);
+    assert_eq!(migrated_bridge.settings.browser_bridge.port, 18888);
+    assert_eq!(migrated_bridge.settings.browser_bridge.token, "abc123token");
+    assert_eq!(migrated_bridge.settings.browser_bridge.max_agent_steps, 20);
+    assert!(!migrated_bridge.settings.browser_bridge.require_approval_for_sensitive);
+    assert_eq!(migrated_bridge.settings.im_channels.len(), 1);
+    assert_eq!(migrated_bridge.settings.im_channels[0].kind, super::ImChannelKind::WechatIlink);
+    assert_eq!(migrated_bridge.settings.im_channels[0].wechat_bot_token, "wx_tok_1");
+
     let zoom_clamp = json!({
       "version": 2,
       "accounts": [],
@@ -2551,5 +3148,212 @@ mod tests {
     });
     let (migrated_high, _) = migrate_from_value(zoom_high).expect("migrate high zoom");
     assert_eq!(migrated_high.settings.ui_zoom_percent, 150);
+  }
+
+  #[test]
+  fn parse_cue_role_uuid_commander_and_notes_roundtrip() {
+    let base = "11111111-1111-4111-8111-111111111111";
+    assert_eq!(
+      parse_cue_role_uuid(base),
+      Some((base.to_string(), None))
+    );
+    let composite = format_cue_role_uuid(base, "agent_writer");
+    assert_eq!(
+      parse_cue_role_uuid(&composite),
+      Some((base.to_string(), Some("agent_writer".to_string())))
+    );
+    assert!(parse_cue_role_uuid(&format!("{base}#")).is_none());
+
+    let val = json!({
+      "version": STORE_VERSION,
+      "accounts": [{
+        "providerId": "cue",
+        "uuid": base,
+        "alias": "Cue主号",
+        "authState": "authenticated"
+      }],
+      "groupChats": [{
+        "id": "g1",
+        "name": "指挥团",
+        "members": [
+          { "providerId": "cue", "uuid": format!("{base}#role_a") },
+          { "providerId": "cue", "uuid": format!("{base}#role_b") }
+        ],
+        "workflowMode": "commander",
+        "commander": { "providerId": "cue", "uuid": format!("{base}#role_a") }
+      }],
+      "notes": [{
+        "id": "n1",
+        "title": "项目备忘",
+        "content": "# 正文",
+        "tags": ["arch"],
+        "pinned": true,
+        "createdAtMs": 100,
+        "updatedAtMs": 200
+      }]
+    });
+    let (migrated, _) = migrate_from_value(val).expect("migrate cue roles & notes");
+    assert_eq!(migrated.group_chats.len(), 1);
+    assert_eq!(migrated.group_chats[0].members.len(), 2);
+    assert_eq!(migrated.group_chats[0].workflow_mode, GroupWorkflowMode::Commander);
+    assert_eq!(
+      migrated.group_chats[0]
+        .commander
+        .as_ref()
+        .map(|k| k.uuid.as_str()),
+      Some("11111111-1111-4111-8111-111111111111#role_a")
+    );
+    assert_eq!(migrated.notes.len(), 1);
+    assert_eq!(migrated.notes[0].title, "项目备忘");
+  }
+
+  #[test]
+  fn group_chat_message_media_and_remote_id_roundtrip() {
+    use super::*;
+    let base = "11111111-1111-4111-8111-111111111111";
+    let temp_dir = std::env::temp_dir().join(format!("maam-storage-media-test-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+    let store_path = temp_dir.join("accounts.json");
+
+    let expected_media = vec![
+      GroupMediaAttachment {
+        kind: "image".to_string(),
+        url: String::new(),
+        mime_type: Some("image/png".to_string()),
+        name: Some("paris_photo.png".to_string()),
+        local_path: Some("abc.png".to_string()),
+        text_preview: None,
+        size_bytes: Some(5529730),
+        sync_blob_sha256: None,
+      },
+      GroupMediaAttachment {
+        kind: "document".to_string(),
+        url: String::new(),
+        mime_type: Some("application/pdf".to_string()),
+        name: Some("测试文档.pdf".to_string()),
+        local_path: Some("def.pdf".to_string()),
+        text_preview: None,
+        size_bytes: Some(134867),
+        sync_blob_sha256: None,
+      },
+    ];
+    let val = json!({
+      "version": STORE_VERSION,
+      "accounts": [{
+        "providerId": "cue",
+        "uuid": base,
+        "alias": "Cue测试"
+      }],
+      "groupChats": [{
+        "id": "grp-media-1",
+        "name": "测试群",
+        "members": [{ "providerId": "cue", "uuid": base }],
+        "createdAtMs": 100,
+        "messages": [{
+          "id": "msg-media-1",
+          "role": "assistant",
+          "sender": { "providerId": "cue", "uuid": base },
+          "senderName": "Cue测试",
+          "content": "已生成",
+          "createdAtMs": 200,
+          "status": "done",
+          "media": expected_media,
+          "remoteId": "LIXVTg5yhUo24pyKHNNdei"
+        }]
+      }]
+    });
+
+    let (migrated, _) = migrate_from_value(val).expect("migrate_from_value");
+    let mig_msg = &migrated.group_chats[0].messages[0];
+    assert_eq!(mig_msg.media, expected_media);
+    assert_eq!(mig_msg.remote_id.as_deref(), Some("LIXVTg5yhUo24pyKHNNdei"));
+
+    save_store_atomic(&store_path, &migrated).expect("save store");
+    let reloaded = load_or_migrate_store(&store_path).store;
+    let msg = &reloaded.group_chats[0].messages[0];
+    assert_eq!(msg.media, expected_media);
+    assert_eq!(msg.remote_id.as_deref(), Some("LIXVTg5yhUo24pyKHNNdei"));
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+  }
+
+  #[test]
+  fn migrate_keep_alive_settings_defaults_and_clamps() {
+    let empty_val = json!({
+      "version": STORE_VERSION,
+      "accounts": [],
+      "settings": {}
+    });
+    let (def_store, _) = migrate_from_value(empty_val).expect("migrate defaults");
+    assert_eq!(def_store.settings.max_warm_desktop_views, 10);
+    assert_eq!(def_store.settings.idle_reclaim_mins, 30);
+
+    let low_val = json!({
+      "version": STORE_VERSION,
+      "accounts": [],
+      "settings": {
+        "maxWarmDesktopViews": 1,
+        "idleReclaimMins": 0
+      }
+    });
+    let (low_store, _) = migrate_from_value(low_val).expect("migrate low");
+    assert_eq!(low_store.settings.max_warm_desktop_views, 2);
+    assert_eq!(low_store.settings.idle_reclaim_mins, 0);
+
+    let high_val = json!({
+      "version": STORE_VERSION,
+      "accounts": [],
+      "settings": {
+        "max_warm_desktop_views": 99,
+        "idle_reclaim_mins": 300
+      }
+    });
+    let (high_store, _) = migrate_from_value(high_val).expect("migrate high");
+    assert_eq!(high_store.settings.max_warm_desktop_views, 24);
+    assert_eq!(high_store.settings.idle_reclaim_mins, 180);
+  }
+
+  #[test]
+  fn migrate_webdav_extra_fields_and_corrupt_note_resilience() {
+    let val = json!({
+      "version": STORE_VERSION,
+      "accounts": [],
+      "settings": {
+        "webdav": {
+          "provider": "github_gist",
+          "url": "https://api.github.com",
+          "authHeaderName": "X-Custom-Auth",
+          "authToken": "tok_secret_123",
+          "gistId": "gist_456",
+          "slotId": "slot_789",
+          "autoPushOnAuth": false,
+          "autoPullOnResume": true
+        }
+      },
+      "notes": [
+        {
+          "id": "n1",
+          "title": "Valid Note",
+          "content": "hello",
+          "tags": [],
+          "pinned": true,
+          "createdAtMs": 100,
+          "updatedAtMs": 200
+        },
+        {
+          "broken": "missing required fields"
+        }
+      ]
+    });
+    let (store, _) = migrate_from_value(val).expect("migrate_from_value");
+    assert_eq!(store.settings.webdav.provider, super::CloudSyncProvider::GithubGist);
+    assert_eq!(store.settings.webdav.auth_header_name, "X-Custom-Auth");
+    assert_eq!(store.settings.webdav.auth_token, "tok_secret_123");
+    assert_eq!(store.settings.webdav.gist_id, "gist_456");
+    assert_eq!(store.settings.webdav.slot_id, "slot_789");
+    assert!(!store.settings.webdav.auto_push_on_auth);
+    assert!(store.settings.webdav.auto_pull_on_resume);
+    assert_eq!(store.notes.len(), 1);
+    assert_eq!(store.notes[0].id, "n1");
   }
 }

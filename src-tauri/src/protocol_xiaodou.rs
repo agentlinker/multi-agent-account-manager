@@ -1,8 +1,9 @@
 use crate::platform::{new_reqwest_client_builder, ImportedCookieSpec};
 use crate::protocol_client::{
-  build_protocol_http_client, extract_markdown_media, ProtocolOutcome, ProtocolReply, CHROME_UA,
+  build_protocol_http_client, classify_media_kind, extract_markdown_media, ProtocolOutcome,
+  ProtocolReply, CHROME_UA,
 };
-use crate::storage::QuotaDetail;
+use crate::storage::{GroupMediaAttachment, QuotaDetail};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, CONTENT_TYPE, COOKIE, SET_COOKIE, USER_AGENT};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -596,7 +597,13 @@ fn extract_text_from_blocks(blocks: &[Value]) -> String {
       let trimmed = s.trim();
       if trimmed.starts_with('{') {
         if let Ok(inner) = serde_json::from_str::<Value>(trimmed) {
-          if let Some(t) = inner.get("text").and_then(|v| v.as_str()) {
+          if let Some(code) = inner.get("code").and_then(|v| v.as_str()).filter(|c| !c.is_empty()) {
+            let lang = inner
+              .get("language")
+              .and_then(|v| v.as_str())
+              .unwrap_or("");
+            parts.push(format!("\n```{lang}\n{code}\n```\n"));
+          } else if let Some(t) = inner.get("text").and_then(|v| v.as_str()) {
             if !t.is_empty() {
               parts.push(t.to_string());
             }
@@ -622,6 +629,13 @@ fn extract_text_from_message_obj(msg: &Value) -> String {
       let trimmed = s.trim();
       if trimmed.starts_with('{') {
         if let Ok(inner) = serde_json::from_str::<Value>(trimmed) {
+          if let Some(code) = inner.get("code").and_then(|v| v.as_str()).filter(|c| !c.is_empty()) {
+            let lang = inner
+              .get("language")
+              .and_then(|v| v.as_str())
+              .unwrap_or("");
+            return format!("\n```{lang}\n{code}\n```\n");
+          }
           if let Some(t) = inner.get("text").and_then(|v| v.as_str()) {
             if !t.is_empty() {
               return t.to_string();
@@ -640,13 +654,181 @@ fn extract_text_from_message_obj(msg: &Value) -> String {
   String::new()
 }
 
+#[derive(Debug, Default, Clone)]
+struct XiaodouAccBlock {
+  is_code: bool,
+  language: String,
+  content: String,
+}
+
+fn push_unique_xiaodou_media(
+  out: &mut Vec<GroupMediaAttachment>,
+  url: &str,
+  kind: &str,
+  mime_type: Option<String>,
+  name: Option<String>,
+) {
+  let clean_url = url.trim();
+  let low = clean_url.to_ascii_lowercase();
+  let safe_data = low.starts_with("data:image/")
+    || low.starts_with("data:video/")
+    || low.starts_with("data:audio/")
+    || low.starts_with("data:application/pdf");
+  if !(low.starts_with("https://") || low.starts_with("http://") || safe_data) {
+    return;
+  }
+  if let Some(existing) = out.iter_mut().find(|m| m.url == clean_url) {
+    if existing.name.is_none() && name.is_some() {
+      existing.name = name;
+    }
+    if existing.mime_type.is_none() && mime_type.is_some() {
+      existing.mime_type = mime_type;
+    }
+    if existing.kind == "file" && kind != "file" {
+      existing.kind = kind.to_string();
+    }
+    return;
+  }
+  if out.len() >= 16 {
+    return;
+  }
+  out.push(GroupMediaAttachment {
+    kind: kind.to_string(),
+    url: clean_url.to_string(),
+    mime_type,
+    name,
+    local_path: None,
+    text_preview: None,
+    size_bytes: None,
+    sync_blob_sha256: None,
+  });
+}
+
+fn first_nonempty_str<'a>(map: &'a serde_json::Map<String, Value>, keys: &[&str]) -> Option<&'a str> {
+  for k in keys {
+    if let Some(s) = map.get(*k).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+      return Some(s);
+    }
+  }
+  None
+}
+
+pub(crate) fn collect_xiaodou_media_from_value(
+  val: &Value,
+  out: &mut Vec<GroupMediaAttachment>,
+  depth: u8,
+) {
+  if depth > 10 || out.len() >= 16 {
+    return;
+  }
+  match val {
+    Value::String(s) => {
+      let t = s.trim();
+      if (t.starts_with('{') || t.starts_with('[')) && t.len() <= 200_000 {
+        if let Ok(parsed) = serde_json::from_str::<Value>(t) {
+          collect_xiaodou_media_from_value(&parsed, out, depth + 1);
+        }
+      }
+    }
+    Value::Array(arr) => {
+      for item in arr {
+        collect_xiaodou_media_from_value(item, out, depth + 1);
+      }
+    }
+    Value::Object(map) => {
+      let label = first_nonempty_str(map, &["file_name", "filename", "title", "name"])
+        .map(ToString::to_string);
+      let mime = first_nonempty_str(map, &["mime_type", "mimeType", "content_type"])
+        .map(ToString::to_string);
+
+      // Video URLs (highest priority over fallback poster images if same object, though both can be extracted carefully)
+      for vkey in ["main_url", "video_url", "play_url", "backup_url"] {
+        if let Some(u) = map.get(vkey).and_then(|v| v.as_str()) {
+          push_unique_xiaodou_media(out, u, "video", mime.clone(), label.clone());
+        }
+      }
+
+      // Image URLs (prefer original/raw over preview/thumb when inside same block)
+      let raw_img_url = first_nonempty_str(
+        map,
+        &[
+          "origin_image_url",
+          "origin_url",
+          "raw_url",
+          "image_url",
+        ],
+      );
+      let mut picked_image_ori = false;
+      if let Some(u) = raw_img_url {
+        push_unique_xiaodou_media(out, u, "image", mime.clone(), label.clone());
+        picked_image_ori = true;
+      } else {
+        for subkey in ["image_ori", "image_raw", "image_preview"] {
+          if let Some(sub_url) = map
+            .get(subkey)
+            .and_then(|v| v.get("url"))
+            .and_then(|v| v.as_str())
+          {
+            push_unique_xiaodou_media(out, sub_url, "image", mime.clone(), label.clone());
+            picked_image_ori = subkey != "image_preview";
+            break;
+          }
+        }
+      }
+
+      // Generic file / document URLs
+      for fkey in ["download_url", "file_url"] {
+        if let Some(u) = map.get(fkey).and_then(|v| v.as_str()) {
+          let kind = classify_media_kind(u, mime.as_deref(), label.as_deref());
+          push_unique_xiaodou_media(out, u, kind, mime.clone(), label.clone());
+        }
+      }
+
+      // Contextual `url` on explicit media/attachment containers (ignoring user/bot avatars and web citations)
+      if let Some(u) = map.get("url").and_then(|v| v.as_str()) {
+        let lower_u = u.trim().to_ascii_lowercase();
+        let explicit_file_name = first_nonempty_str(map, &["file_name", "filename"]);
+        let has_file_meta = explicit_file_name.is_some()
+          || mime.is_some()
+          || map.contains_key("file_size")
+          || map.contains_key("size");
+        let kind = classify_media_kind(u, mime.as_deref(), label.as_deref());
+        if (has_file_meta || kind != "file")
+          && !lower_u.contains("avatar")
+          && !lower_u.contains("headimg")
+        {
+          push_unique_xiaodou_media(out, u, kind, mime.clone(), label.clone());
+        }
+      }
+
+      for (k, v) in map {
+        let kl = k.to_ascii_lowercase();
+        if kl.contains("avatar")
+          || kl.contains("icon")
+          || kl.contains("logo")
+          || (picked_image_ori
+            && matches!(
+              kl.as_str(),
+              "image_preview" | "image_thumb" | "thumb_url" | "preview_url"
+            ))
+        {
+          continue;
+        }
+        collect_xiaodou_media_from_value(v, out, depth + 1);
+      }
+    }
+    _ => {}
+  }
+}
+
 #[derive(Debug, Default)]
 pub struct XiaodouSseAccumulator {
   pub question_id: Option<String>,
   pub conversation_id: Option<String>,
   block_order: Vec<String>,
-  blocks: HashMap<String, String>,
+  blocks: HashMap<String, XiaodouAccBlock>,
   full_text: String,
+  pub media: Vec<GroupMediaAttachment>,
   pub finished: bool,
   pub error_code: Option<i64>,
   pub error_msg: Option<String>,
@@ -670,12 +852,41 @@ impl XiaodouSseAccumulator {
       self.block_order.push(key.clone());
     }
     let entry = self.blocks.entry(key).or_default();
-    if overwrite || entry.is_empty() {
-      *entry = text.to_string();
-    } else if text.starts_with(entry.as_str()) && text.len() >= entry.len() {
-      *entry = text.to_string();
+    if overwrite || entry.content.is_empty() {
+      entry.content = text.to_string();
+    } else if text.starts_with(entry.content.as_str()) && text.len() >= entry.content.len() {
+      entry.content = text.to_string();
     } else {
-      entry.push_str(text);
+      entry.content.push_str(text);
+    }
+  }
+
+  fn upsert_code_block(&mut self, block_id: &str, lang: &str, code: &str, overwrite: bool) {
+    if code.is_empty() && lang.trim().is_empty() {
+      return;
+    }
+    let key = if block_id.trim().is_empty() {
+      "__default__".to_string()
+    } else {
+      block_id.trim().to_string()
+    };
+    if !self.block_order.contains(&key) {
+      self.block_order.push(key.clone());
+    }
+    let entry = self.blocks.entry(key).or_default();
+    entry.is_code = true;
+    if !lang.trim().is_empty() {
+      entry.language = lang.trim().to_string();
+    }
+    if code.is_empty() {
+      return;
+    }
+    if overwrite || entry.content.is_empty() {
+      entry.content = code.to_string();
+    } else if code.starts_with(entry.content.as_str()) && code.len() >= entry.content.len() {
+      entry.content = code.to_string();
+    } else {
+      entry.content.push_str(code);
     }
   }
 
@@ -683,12 +894,20 @@ impl XiaodouSseAccumulator {
     if !self.full_text.trim().is_empty() {
       return self.full_text.trim().to_string();
     }
-    let joined: String = self
-      .block_order
-      .iter()
-      .filter_map(|id| self.blocks.get(id))
-      .cloned()
-      .collect();
+    let mut joined = String::new();
+    for id in &self.block_order {
+      let Some(block) = self.blocks.get(id) else {
+        continue;
+      };
+      if block.content.is_empty() {
+        continue;
+      }
+      if block.is_code {
+        joined.push_str(&format!("\n```{}\n{}\n```\n", block.language, block.content));
+      } else {
+        joined.push_str(&block.content);
+      }
+    }
     joined.trim().to_string()
   }
 
@@ -776,6 +995,7 @@ impl XiaodouSseAccumulator {
       if msg_obj.get("user_type").and_then(|v| v.as_i64()) == Some(2)
         || user_type.is_none()
       {
+        collect_xiaodou_media_from_value(msg_obj, &mut self.media, 0);
         let txt = extract_text_from_message_obj(msg_obj);
         if !txt.trim().is_empty() {
           self.full_text = txt;
@@ -783,6 +1003,8 @@ impl XiaodouSseAccumulator {
       }
       return self.combined_text() != before;
     }
+
+    collect_xiaodou_media_from_value(&val, &mut self.media, 0);
 
     if let Some(patches) = val.get("patch_op").and_then(|v| v.as_array()) {
       for p in patches {
@@ -802,9 +1024,28 @@ impl XiaodouSseAccumulator {
               .filter(|s| !s.is_empty())
               .map(ToString::to_string)
               .unwrap_or_else(|| format!("block_{idx}"));
-            let txt = extract_text_from_blocks(std::slice::from_ref(b));
-            if !txt.is_empty() {
-              self.upsert_block_text(&bid, &txt, overwrite);
+            let b_content = b.get("content").unwrap_or(&Value::Null);
+            if let Some(cb) = b_content.get("code_block").or_else(|| b.get("code_block")) {
+              let lang = cb.get("language").and_then(|v| v.as_str()).unwrap_or("");
+              let code = cb.get("code").and_then(|v| v.as_str()).unwrap_or("");
+              self.upsert_code_block(&bid, lang, code, overwrite);
+            } else if let Some(s) = b_content.as_str().map(str::trim).filter(|s| s.starts_with('{')) {
+              if let Ok(j) = serde_json::from_str::<Value>(s) {
+                if let Some(code) = j.get("code").and_then(|v| v.as_str()) {
+                  let lang = j.get("language").and_then(|v| v.as_str()).unwrap_or("");
+                  self.upsert_code_block(&bid, lang, code, overwrite);
+                  continue;
+                }
+              }
+              let txt = extract_text_from_blocks(std::slice::from_ref(b));
+              if !txt.is_empty() {
+                self.upsert_block_text(&bid, &txt, overwrite);
+              }
+            } else {
+              let txt = extract_text_from_blocks(std::slice::from_ref(b));
+              if !txt.is_empty() {
+                self.upsert_block_text(&bid, &txt, overwrite);
+              }
             }
           }
         }
@@ -815,19 +1056,29 @@ impl XiaodouSseAccumulator {
         {
           self.upsert_block_text(top_block_id, txt, overwrite);
         }
+        if let Some(cb) = pv.get("code_block") {
+          let lang = cb.get("language").and_then(|v| v.as_str()).unwrap_or("");
+          let code = cb.get("code").and_then(|v| v.as_str()).unwrap_or("");
+          self.upsert_code_block(top_block_id, lang, code, overwrite);
+        }
         if let Some(content_val) = pv.get("content") {
           if let Some(s) = content_val.as_str() {
-            let t = if s.trim_start().starts_with('{') {
-              serde_json::from_str::<Value>(s)
-                .ok()
-                .and_then(|j| j.get("text").and_then(|v| v.as_str()).map(ToString::to_string))
-                .unwrap_or_default()
-            } else {
-              s.to_string()
-            };
-            if !t.is_empty() {
-              self.upsert_block_text(top_block_id, &t, overwrite);
+            if s.trim_start().starts_with('{') {
+              if let Ok(j) = serde_json::from_str::<Value>(s) {
+                if let Some(code) = j.get("code").and_then(|v| v.as_str()) {
+                  let lang = j.get("language").and_then(|v| v.as_str()).unwrap_or("");
+                  self.upsert_code_block(top_block_id, lang, code, overwrite);
+                } else if let Some(t) = j.get("text").and_then(|v| v.as_str()).filter(|t| !t.is_empty()) {
+                  self.upsert_block_text(top_block_id, t, overwrite);
+                }
+              }
+            } else if !s.is_empty() {
+              self.upsert_block_text(top_block_id, s, overwrite);
             }
+          } else if let Some(cb) = content_val.get("code_block") {
+            let lang = cb.get("language").and_then(|v| v.as_str()).unwrap_or("");
+            let code = cb.get("code").and_then(|v| v.as_str()).unwrap_or("");
+            self.upsert_code_block(top_block_id, lang, code, overwrite);
           } else if let Some(t) = content_val
             .get("text_block")
             .and_then(|tb| tb.get("text"))
@@ -865,7 +1116,7 @@ fn find_assistant_reply_in_recent(
   messages: &[Value],
   question_id: Option<&str>,
   started_sec: i64,
-) -> Option<String> {
+) -> Option<(String, Vec<GroupMediaAttachment>)> {
   for msg in messages {
     if msg.get("user_type").and_then(|v| v.as_i64()) != Some(2) {
       continue;
@@ -876,8 +1127,10 @@ fn find_assistant_reply_in_recent(
     let matches_time = create_time >= started_sec.saturating_sub(2);
     if matches_qid || matches_time {
       let txt = extract_text_from_message_obj(msg);
-      if !txt.trim().is_empty() {
-        return Some(txt.trim().to_string());
+      let mut recent_media = Vec::new();
+      collect_xiaodou_media_from_value(msg, &mut recent_media, 0);
+      if !txt.trim().is_empty() || !recent_media.is_empty() {
+        return Some((txt.trim().to_string(), recent_media));
       }
     }
   }
@@ -1040,8 +1293,10 @@ pub async fn send_and_stream_reply(
             } else if let Some(rest) = line.strip_prefix("data:") {
               cur_data_lines.push(rest.trim_start().to_string());
             }
-          } else {
+          } else if line_buf.len() < 4 * 1024 * 1024 {
             line_buf.push(b);
+          } else {
+            line_buf.clear();
           }
         }
         if acc.finished {
@@ -1077,21 +1332,35 @@ pub async fn send_and_stream_reply(
   }
 
   let mut final_text = acc.combined_text();
+  let mut collected_media = acc.media;
   if final_text.is_empty() {
     for _ in 0..3 {
       tokio::time::sleep(Duration::from_secs(1)).await;
       if let ProtocolOutcome::Ok(snap) = pull_recent_conv(&client, cookie_header, 6).await {
-        if let Some(found) =
+        if let Some((found_txt, found_media)) =
           find_assistant_reply_in_recent(&snap.messages, acc.question_id.as_deref(), started_sec)
         {
-          final_text = found;
+          if !found_txt.is_empty() {
+            final_text = found_txt;
+          }
+          for item in found_media {
+            if !collected_media.iter().any(|m| m.url == item.url) {
+              collected_media.push(item);
+            }
+          }
           break;
         }
       }
     }
   }
 
-  if final_text.is_empty() {
+  for item in extract_markdown_media(&final_text) {
+    if !collected_media.iter().any(|m| m.url == item.url) {
+      collected_media.push(item);
+    }
+  }
+
+  if final_text.is_empty() && collected_media.is_empty() {
     return ProtocolOutcome::FallbackWebView("小豆未返回有效文本内容".to_string());
   }
 
@@ -1104,11 +1373,10 @@ pub async fn send_and_stream_reply(
   } else {
     Some(format!("{XIAODOU_WEB_ORIGIN}/chat/{final_conv_id}"))
   };
-  let media = extract_markdown_media(&final_text);
 
   ProtocolOutcome::Ok(ProtocolReply {
     text: final_text,
-    media,
+    media: collected_media,
     thread_url,
   })
 }
@@ -2036,6 +2304,63 @@ mod tests {
   }
 
   #[test]
+  fn sse_accumulator_merges_streamed_code_block_chunks() {
+    let mut acc = XiaodouSseAccumulator::new();
+    let text_chunk = json!({
+      "patch_op": [{
+        "patch_type": 1,
+        "patch_object": "t1",
+        "patch_value": {
+          "content_block": [{
+            "block_id": "t1",
+            "block_type": 10000,
+            "content": { "text_block": { "text": "点击添加 IP：" } }
+          }]
+        }
+      }]
+    });
+    let code_chunk_1 = json!({
+      "patch_op": [{
+        "patch_type": 1,
+        "patch_object": "c1",
+        "patch_value": {
+          "content_block": [{
+            "block_id": "c1",
+            "block_type": 10001,
+            "content": { "code_block": { "language": "json", "code": "{\"type\":\"click\"," } }
+          }]
+        }
+      }]
+    });
+    let code_chunk_2 = json!({
+      "patch_op": [{
+        "patch_type": 1,
+        "patch_object": "c1",
+        "patch_value": {
+          "content_block": [{
+            "block_id": "c1",
+            "block_type": 10001,
+            "content": { "code_block": { "language": "json", "code": "\"elementId\":\"e11\"}" } }
+          }]
+        }
+      }]
+    });
+    assert!(acc.push_event("CHUNK_DELTA", &text_chunk.to_string()));
+    assert!(acc.push_event("CHUNK_DELTA", &code_chunk_1.to_string()));
+    assert!(acc.push_event("CHUNK_DELTA", &code_chunk_2.to_string()));
+    let combined = acc.combined_text();
+    assert_eq!(
+      combined,
+      "点击添加 IP：\n```json\n{\"type\":\"click\",\"elementId\":\"e11\"}\n```"
+    );
+    #[cfg(desktop)]
+    {
+      let parsed = crate::browser_bridge::parse_browser_action(&combined);
+      assert!(parsed.is_some());
+    }
+  }
+
+  #[test]
   fn parse_set_cookie_and_qr_status_mapping() {
     let parsed = parse_set_cookie_header(
       "sessionid=s123; Domain=.doubao.com; Path=/; Max-Age=2592000; HttpOnly; Secure; SameSite=None",
@@ -2102,5 +2427,50 @@ mod tests {
     assert!(sign.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
     let expected_keys = q.keys().copied().collect::<Vec<_>>().join(",");
     assert_eq!(qs, xor_mix_encode(&expected_keys));
+  }
+
+  #[test]
+  fn xiaodou_extracts_image_video_and_document_blocks() {
+    let mut acc = XiaodouSseAccumulator::new();
+    let payload = json!({
+      "message": {
+        "user_type": 2,
+        "content_block": [
+          {
+            "block_id": "b1",
+            "content": {
+              "image_block": {
+                "image_ori": { "url": "https://cdn.doubao.com/gen/img-01.png" }
+              }
+            }
+          },
+          {
+            "block_id": "b2",
+            "content": {
+              "video_block": {
+                "play_info": { "main_url": "https://cdn.doubao.com/gen/vid-01.mp4" }
+              }
+            }
+          },
+          {
+            "block_id": "b3",
+            "content": {
+              "file_block": {
+                "file_name": "notes.txt",
+                "download_url": "https://cdn.doubao.com/files/notes.txt"
+              }
+            }
+          }
+        ]
+      }
+    });
+    acc.push_event("FULL_MSG_NOTIFY", &payload.to_string());
+    assert_eq!(acc.media.len(), 3);
+    assert_eq!(acc.media[0].kind, "image");
+    assert_eq!(acc.media[0].url, "https://cdn.doubao.com/gen/img-01.png");
+    assert_eq!(acc.media[1].kind, "video");
+    assert_eq!(acc.media[1].url, "https://cdn.doubao.com/gen/vid-01.mp4");
+    assert_eq!(acc.media[2].kind, "document");
+    assert_eq!(acc.media[2].name.as_deref(), Some("notes.txt"));
   }
 }

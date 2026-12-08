@@ -22,3 +22,6 @@ keystore.properties
 promo-video/
 
 src-tauri/binaries
+qq-support-bot/
+sync-server/target
+sync-server/data

@@ -57,8 +57,18 @@ pub fn builtin_site_adapters() -> Vec<SiteAdapterConfig> {
       id: "muse".to_string(),
       name: "Muse · Meta".to_string(),
       host_patterns: svec(&["muse.ai", "*.muse.ai"]),
-      composer_selectors: svec(&["textarea[placeholder*=\"消息\"]", "textarea"]),
-      send_button_selectors: svec(&["button[aria-label*=\"发送\"]", "button[title*=\"发送\"]"]),
+      composer_selectors: svec(&[
+        "textarea[placeholder*=\"消息\"]",
+        "textarea[placeholder*=\"message\" i]",
+        "textarea",
+      ]),
+      send_button_selectors: svec(&[
+        "button[aria-label*=\"发送\"]",
+        "button[title*=\"发送\"]",
+        "button[aria-label*=\"Send\" i]",
+        "button[title*=\"Send\" i]",
+        "button[type=\"submit\"]",
+      ]),
       stop_button_selectors: svec(&[
         "button[aria-label*=\"停止\"]",
         "button[data-testid*=\"stop\" i]",

@@ -1690,6 +1690,9 @@ class AccountWebActivity : AppCompatActivity() {
                         created.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
                     }
                     created.onResume()
+                    spec.timezoneInitScript?.takeIf { it.isNotBlank() }?.let { tzScript ->
+                        created.evaluateJavascript(tzScript, null)
+                    }
                     committedAuthority = Uri.parse(restoredUrl).encodedAuthority
                     AccountSessionCoordinator.emitPageCommitVisible(spec, restoredUrl)
                 }

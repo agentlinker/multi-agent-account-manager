@@ -385,6 +385,44 @@ pub fn parse_account_proxy(raw: &str) -> Result<Option<url::Url>, String> {
   if raw.bytes().any(|byte| byte.is_ascii_whitespace()) {
     return Err(invalid());
   }
+  let scheme_alias_owned;
+  let raw = if raw
+    .get(..10)
+    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("socket5://"))
+  {
+    scheme_alias_owned = format!("socks5://{}", &raw[10..]);
+    scheme_alias_owned.as_str()
+  } else if raw
+    .get(..8)
+    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("socks://"))
+  {
+    scheme_alias_owned = format!("socks5://{}", &raw[8..]);
+    scheme_alias_owned.as_str()
+  } else {
+    raw
+  };
+  let normalized_owned;
+  let raw = if !raw.contains("://") {
+    if !raw.contains('@') && !raw.starts_with('[') {
+      let parts: Vec<&str> = raw.split(':').collect();
+      if parts.len() == 4
+        && !parts[0].is_empty()
+        && !parts[1].is_empty()
+        && parts[1].bytes().all(|b| b.is_ascii_digit())
+        && !parts[2].is_empty()
+        && !parts[3].is_empty()
+      {
+        normalized_owned = format!("http://{}:{}@{}:{}", parts[2], parts[3], parts[0], parts[1]);
+      } else {
+        normalized_owned = format!("http://{raw}");
+      }
+    } else {
+      normalized_owned = format!("http://{raw}");
+    }
+    normalized_owned.as_str()
+  } else {
+    raw
+  };
   let scheme_len = if raw.get(..7).is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://")) {
     7
   } else if raw.get(..9).is_some_and(|prefix| prefix.eq_ignore_ascii_case("socks5://")) {
@@ -451,17 +489,35 @@ fn sanitize_proxy_session_part(raw: &str, fallback: &str) -> String {
   }
 }
 
-pub fn resolve_proxy_url_template(
+pub fn proxy_url_has_rand_template(raw: &str) -> bool {
+  let lower = unescape_template_braces(raw).to_ascii_lowercase();
+  lower.contains("{rand}")
+}
+
+pub fn proxy_url_has_account_template(raw: &str) -> bool {
+  let lower = unescape_template_braces(raw).to_ascii_lowercase();
+  [
+    "{session}",
+    "{rand}",
+    "{account}",
+    "{provider}",
+    "{uuid}",
+    "{short_uuid}",
+    "{alias}",
+  ]
+  .iter()
+  .any(|pat| lower.contains(pat))
+}
+
+pub fn resolve_proxy_url_template_with_session(
   raw: &str,
   provider_id: &str,
   account_uuid: &str,
   account_alias: Option<&str>,
+  session_nonce: Option<&str>,
+  expand_rand: bool,
 ) -> String {
-  let restored = raw
-    .replace("%7B", "{")
-    .replace("%7b", "{")
-    .replace("%7D", "}")
-    .replace("%7d", "}");
+  let restored = unescape_template_braces(raw);
   if !restored.contains('{') {
     return restored;
   }
@@ -477,13 +533,47 @@ pub fn resolve_proxy_url_template(
   let alias_slug = account_alias
     .map(|a| sanitize_proxy_session_part(a, &short_uid))
     .unwrap_or_else(|| short_uid.clone());
+  let session_slug: String = session_nonce
+    .map(|s| {
+      s.trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(24)
+        .collect::<String>()
+        .to_ascii_lowercase()
+    })
+    .filter(|s| !s.is_empty())
+    .unwrap_or_else(|| short_uid.clone());
 
-  restored
+  let mut out = restored
+    .replace("{session}", &session_slug)
     .replace("{account}", &account_slug)
     .replace("{provider}", &prov)
     .replace("{uuid}", &uid)
     .replace("{short_uuid}", &short_uid)
-    .replace("{alias}", &alias_slug)
+    .replace("{alias}", &alias_slug);
+
+  if expand_rand && (out.contains("{rand}") || out.contains("{RAND}")) {
+    let rand_hex: String = uuid::Uuid::new_v4().simple().to_string().chars().take(8).collect();
+    out = out.replace("{rand}", &rand_hex).replace("{RAND}", &rand_hex);
+  }
+  out
+}
+
+pub fn resolve_proxy_url_template(
+  raw: &str,
+  provider_id: &str,
+  account_uuid: &str,
+  account_alias: Option<&str>,
+) -> String {
+  resolve_proxy_url_template_with_session(
+    raw,
+    provider_id,
+    account_uuid,
+    account_alias,
+    None,
+    true,
+  )
 }
 
 fn unescape_template_braces(s: &str) -> String {
@@ -2084,7 +2174,7 @@ pub fn parse_imported_cookies(
         if s.is_empty() {
           continue;
         }
-        if s.len() >= 7 && s[..7].eq_ignore_ascii_case("cookie:") {
+        if s.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("cookie:")) {
           s = s[7..].trim();
         }
         let Some((raw_name, raw_val)) = s.split_once('=') else {
@@ -3726,6 +3816,33 @@ mod tests {
 
     let http_auth = parse_account_proxy("http://user:pass@127.0.0.1:7890").unwrap().unwrap();
     assert_eq!(format_account_proxy(&http_auth), "http://user:pass@127.0.0.1:7890");
+    let bare_auth = parse_account_proxy("zezzxzdwzr:ipimrwmowemqy@202.68.187.94:8022")
+      .unwrap()
+      .unwrap();
+    assert_eq!(
+      format_account_proxy(&bare_auth),
+      "http://zezzxzdwzr:ipimrwmowemqy@202.68.187.94:8022"
+    );
+    let bare_host_port = parse_account_proxy("202.68.187.94:8022").unwrap().unwrap();
+    assert_eq!(format_account_proxy(&bare_host_port), "http://202.68.187.94:8022");
+    let bare_ipv6 = parse_account_proxy("[::1]:7890").unwrap().unwrap();
+    assert_eq!(format_account_proxy(&bare_ipv6), "http://[::1]:7890");
+    let bare_colon4 = parse_account_proxy("202.68.187.94:8022:zezzxzdwzr:ipimrwmowemqy")
+      .unwrap()
+      .unwrap();
+    assert_eq!(
+      format_account_proxy(&bare_colon4),
+      "http://zezzxzdwzr:ipimrwmowemqy@202.68.187.94:8022"
+    );
+    let socket5_typo = parse_account_proxy("socket5://zezzxzdwzr:ipimrwmowemqy@202.68.187.94:8022")
+      .unwrap()
+      .unwrap();
+    assert_eq!(
+      format_account_proxy(&socket5_typo),
+      "socks5://zezzxzdwzr:ipimrwmowemqy@202.68.187.94:8022"
+    );
+    let socks_short = parse_account_proxy("socks://127.0.0.1:1080").unwrap().unwrap();
+    assert_eq!(format_account_proxy(&socks_short), "socks5://127.0.0.1:1080");
 
     let resin_tpl = parse_account_proxy("http://{account}:tok@127.0.0.1:2260").unwrap().unwrap();
     let formatted_tpl = format_account_proxy(&resin_tpl);
@@ -3743,6 +3860,52 @@ mod tests {
       ),
       "socks5://hark.1234abcd:tok@127.0.0.1:2260"
     );
+    assert!(proxy_url_has_account_template(
+      "socks5://user-session-%7Bsession%7D:pass@us.novproxy.io:1000"
+    ));
+    assert!(proxy_url_has_rand_template(
+      "socks5://user-session-%7Brand%7D:pass@us.novproxy.io:1000"
+    ));
+    assert_eq!(
+      resolve_proxy_url_template_with_session(
+        "socks5://qwkx-session-{session}:pass@us.novproxy.io:1000",
+        "muse",
+        "550e8400-e29b-41d4-a716-446655440000",
+        None,
+        None,
+        false,
+      ),
+      "socks5://qwkx-session-550e8400:pass@us.novproxy.io:1000"
+    );
+    assert_eq!(
+      resolve_proxy_url_template_with_session(
+        "socks5://qwkx-session-{session}:pass@us.novproxy.io:1000",
+        "muse",
+        "550e8400-e29b-41d4-a716-446655440000",
+        None,
+        Some("AbCd-9988"),
+        false,
+      ),
+      "socks5://qwkx-session-abcd9988:pass@us.novproxy.io:1000"
+    );
+    let rand_kept = resolve_proxy_url_template_with_session(
+      "socks5://qwkx-session-{rand}:pass@us.novproxy.io:1000",
+      "muse",
+      "550e8400-e29b-41d4-a716-446655440000",
+      None,
+      None,
+      false,
+    );
+    assert_eq!(rand_kept, "socks5://qwkx-session-{rand}:pass@us.novproxy.io:1000");
+    let rand_expanded = resolve_proxy_url_template_with_session(
+      "socks5://qwkx-session-{rand}:pass@us.novproxy.io:1000",
+      "muse",
+      "550e8400-e29b-41d4-a716-446655440000",
+      None,
+      None,
+      true,
+    );
+    assert!(!rand_expanded.contains("{rand}"));
 
     for invalid in [
       "http://127.0.0.1",

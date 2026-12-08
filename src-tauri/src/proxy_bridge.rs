@@ -1,6 +1,8 @@
 use base64::Engine as _;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -32,6 +34,8 @@ pub struct PoolRouteState {
   pub proxies: Vec<url::Url>,
   pub pinned_index: usize,
   pub manual_pinned: bool,
+  pub dynamic_rotating: bool,
+  pub rr_cursor: usize,
   pub fail_counts: Vec<u8>,
   pub cooldown_until: Vec<Option<Instant>>,
 }
@@ -42,6 +46,7 @@ impl PoolRouteState {
     pool_id: &str,
     proxies: Vec<url::Url>,
     preferred_index: Option<usize>,
+    dynamic_rotating: bool,
   ) -> Self {
     let manual_pinned = preferred_index.is_some_and(|i| i < proxies.len());
     let pinned_index = match preferred_index {
@@ -55,6 +60,8 @@ impl PoolRouteState {
       proxies,
       pinned_index,
       manual_pinned,
+      dynamic_rotating,
+      rr_cursor: pinned_index,
     }
   }
 
@@ -64,9 +71,11 @@ impl PoolRouteState {
     pool_id: &str,
     new_proxies: Vec<url::Url>,
     preferred_index: Option<Option<usize>>,
+    dynamic_rotating: bool,
   ) {
     let pool_changed = self.pool_id != pool_id;
     self.pool_id = pool_id.to_string();
+    self.dynamic_rotating = dynamic_rotating;
     let prev_pinned_url = self.proxies.get(self.pinned_index).map(|u| u.as_str().to_string());
     let (new_pinned, next_manual) = match preferred_index {
       Some(Some(idx)) if idx < new_proxies.len() => (idx, true),
@@ -117,9 +126,17 @@ impl PoolRouteState {
         }
       }
     }
-    let mut out = Vec::with_capacity(self.proxies.len());
-    for offset in 0..self.proxies.len() {
-      let idx = (self.pinned_index + offset) % self.proxies.len();
+    let len = self.proxies.len();
+    let start = if self.dynamic_rotating && !self.manual_pinned && len > 1 {
+      let cur = self.rr_cursor % len;
+      self.rr_cursor = self.rr_cursor.wrapping_add(1);
+      cur
+    } else {
+      self.pinned_index
+    };
+    let mut out = Vec::with_capacity(len);
+    for offset in 0..len {
+      let idx = (start + offset) % len;
       if self.cooldown_until[idx].is_none() {
         out.push(idx);
       }
@@ -131,7 +148,9 @@ impl PoolRouteState {
     if idx < self.proxies.len() {
       self.fail_counts[idx] = 0;
       self.cooldown_until[idx] = None;
-      self.pinned_index = idx;
+      if !self.dynamic_rotating {
+        self.pinned_index = idx;
+      }
     }
   }
 
@@ -145,31 +164,60 @@ impl PoolRouteState {
   }
 }
 
-type PoolListenerEntry = (url::Url, Arc<RwLock<PoolRouteState>>);
+type PoolListenerEntry = (url::Url, Arc<RwLock<PoolRouteState>>, Arc<AtomicBool>);
 static POOL_ACCOUNT_MAP: OnceLock<Mutex<HashMap<String, PoolListenerEntry>>> = OnceLock::new();
+
+pub fn is_dynamic_rotating_proxy(proxy_url: &url::Url) -> bool {
+  if crate::platform::proxy_url_has_rand_template(proxy_url.as_str()) {
+    return true;
+  }
+  let Some(map) = POOL_ACCOUNT_MAP.get() else {
+    return false;
+  };
+  let Ok(guard) = map.lock() else {
+    return false;
+  };
+  guard.values().any(|(local_url, _, dyn_flag)| {
+    local_url.as_str() == proxy_url.as_str() && dyn_flag.load(Ordering::Relaxed)
+  })
+}
 
 pub fn resolve_pool_http_proxy(
   account_uuid: &str,
   pool_id: &str,
   proxies: Vec<url::Url>,
   preferred_index: Option<usize>,
+  dynamic_rotating: bool,
 ) -> Result<url::Url, String> {
   if proxies.is_empty() {
     return Err("代理池内没有可用节点，已阻止直连".to_string());
   }
   let map = POOL_ACCOUNT_MAP.get_or_init(|| Mutex::new(HashMap::new()));
   let mut guard = map.lock().map_err(|_| "代理池路由锁异常".to_string())?;
-  if let Some((local_url, state_arc)) = guard.get(account_uuid) {
+  if let Some((local_url, state_arc, dyn_flag)) = guard.get(account_uuid) {
+    dyn_flag.store(dynamic_rotating, Ordering::Relaxed);
     let url_clone = local_url.clone();
     let pid = pool_id.to_string();
     let uuid_owned = account_uuid.to_string();
     match state_arc.try_write() {
-      Ok(mut w) => w.update_proxies(Some(&uuid_owned), &pid, proxies, Some(preferred_index)),
+      Ok(mut w) => w.update_proxies(
+        Some(&uuid_owned),
+        &pid,
+        proxies,
+        Some(preferred_index),
+        dynamic_rotating,
+      ),
       Err(_) => {
         let state_clone = Arc::clone(state_arc);
         tauri::async_runtime::spawn(async move {
           let mut w = state_clone.write().await;
-          w.update_proxies(Some(&uuid_owned), &pid, proxies, Some(preferred_index));
+          w.update_proxies(
+            Some(&uuid_owned),
+            &pid,
+            proxies,
+            Some(preferred_index),
+            dynamic_rotating,
+          );
         });
       }
     }
@@ -187,11 +235,13 @@ pub fn resolve_pool_http_proxy(
   let local_url = url::Url::parse(&format!("http://127.0.0.1:{}", local_addr.port()))
     .map_err(|e| format!("生成代理池地址失败: {e}"))?;
 
+  let dyn_flag = Arc::new(AtomicBool::new(dynamic_rotating));
   let state_arc = Arc::new(RwLock::new(PoolRouteState::new(
     account_uuid,
     pool_id,
     proxies,
     preferred_index,
+    dynamic_rotating,
   )));
   let state_for_task = Arc::clone(&state_arc);
   tauri::async_runtime::spawn(async move {
@@ -209,8 +259,57 @@ pub fn resolve_pool_http_proxy(
     }
   });
 
-  guard.insert(account_uuid.to_string(), (local_url.clone(), state_arc));
+  guard.insert(
+    account_uuid.to_string(),
+    (local_url.clone(), state_arc, dyn_flag),
+  );
   Ok(local_url)
+}
+
+pub fn update_account_pool_route_if_present(
+  account_uuid: &str,
+  pool_id: &str,
+  proxies: Vec<url::Url>,
+  preferred_index: Option<usize>,
+  dynamic_rotating: bool,
+) {
+  let Some(map) = POOL_ACCOUNT_MAP.get() else {
+    return;
+  };
+  let (state_arc, dyn_flag) = {
+    let Ok(guard) = map.lock() else {
+      return;
+    };
+    let Some((_, state_arc, dyn_flag)) = guard.get(account_uuid) else {
+      return;
+    };
+    (Arc::clone(state_arc), Arc::clone(dyn_flag))
+  };
+  dyn_flag.store(dynamic_rotating, Ordering::Relaxed);
+  let pid = pool_id.to_string();
+  let uuid_owned = account_uuid.to_string();
+  match state_arc.try_write() {
+    Ok(mut w) => w.update_proxies(
+      Some(&uuid_owned),
+      &pid,
+      proxies,
+      Some(preferred_index),
+      dynamic_rotating,
+    ),
+    Err(_) => {
+      let state_clone = Arc::clone(&state_arc);
+      tauri::async_runtime::spawn(async move {
+        let mut w = state_clone.write().await;
+        w.update_proxies(
+          Some(&uuid_owned),
+          &pid,
+          proxies,
+          Some(preferred_index),
+          dynamic_rotating,
+        );
+      });
+    }
+  };
 }
 
 pub async fn connect_proxied_tcp(
@@ -255,28 +354,31 @@ pub async fn connect_proxied_tcp(
   Ok(stream)
 }
 
-pub fn sync_pool_routes(pool_id: &str, proxies: &[url::Url]) {
+pub fn sync_pool_routes(pool_id: &str, proxies: &[url::Url], dynamic_rotating: bool) {
   let Some(map) = POOL_ACCOUNT_MAP.get() else {
     return;
   };
   let Ok(guard) = map.lock() else {
     return;
   };
-  for (_, (_, state_arc)) in guard.iter() {
+  for (_, (_, state_arc, dyn_flag)) in guard.iter() {
     let pid = pool_id.to_string();
     let list = proxies.to_vec();
     match state_arc.try_write() {
       Ok(mut w) => {
         if w.pool_id == pid {
-          w.update_proxies(None, &pid, list, None);
+          dyn_flag.store(dynamic_rotating, Ordering::Relaxed);
+          w.update_proxies(None, &pid, list, None, dynamic_rotating);
         }
       }
       Err(_) => {
         let state_clone = Arc::clone(state_arc);
+        let dyn_clone = Arc::clone(dyn_flag);
         tauri::async_runtime::spawn(async move {
           let mut w = state_clone.write().await;
           if w.pool_id == pid {
-            w.update_proxies(None, &pid, list, None);
+            dyn_clone.store(dynamic_rotating, Ordering::Relaxed);
+            w.update_proxies(None, &pid, list, None, dynamic_rotating);
           }
         });
       }
@@ -540,6 +642,25 @@ async fn socks5_handshake_connect<S: AsyncRead + AsyncWrite + Unpin>(
   Ok(())
 }
 
+fn expand_per_connection_rand_placeholder(upstream: &url::Url) -> Cow<'_, url::Url> {
+  if !crate::platform::proxy_url_has_rand_template(upstream.as_str()) {
+    return Cow::Borrowed(upstream);
+  }
+  let rand_hex: String = uuid::Uuid::new_v4().simple().to_string().chars().take(8).collect();
+  let expanded = upstream
+    .as_str()
+    .replace("%7B", "{")
+    .replace("%7b", "{")
+    .replace("%7D", "}")
+    .replace("%7d", "}")
+    .replace("{rand}", &rand_hex)
+    .replace("{RAND}", &rand_hex);
+  match url::Url::parse(&expanded) {
+    Ok(parsed) => Cow::Owned(parsed),
+    Err(_) => Cow::Borrowed(upstream),
+  }
+}
+
 async fn connect_upstream_for_request(
   upstream: &url::Url,
   head_str: &str,
@@ -547,6 +668,8 @@ async fn connect_upstream_for_request(
   target: &str,
   version: &str,
 ) -> Result<(TcpStream, bool, Vec<u8>), String> {
+  let effective_upstream = expand_per_connection_rand_placeholder(upstream);
+  let upstream = effective_upstream.as_ref();
   if method.eq_ignore_ascii_case("CONNECT") {
     let (target_host, target_port) = split_host_port(target, 443)?;
     let mut remote = connect_upstream_tcp(upstream).await?;
@@ -830,6 +953,7 @@ mod tests {
       "pool-1",
       vec![dead_url.clone(), live_url],
       None,
+      false,
     )
     .unwrap();
 
@@ -847,7 +971,7 @@ mod tests {
     stream.read_exact(&mut pong).await.unwrap();
     assert_eq!(&pong, b"PONG");
 
-    sync_pool_routes("pool-1", &[dead_url]);
+    sync_pool_routes("pool-1", &[dead_url], false);
     let mut blocked_stream = TcpStream::connect(format!("127.0.0.1:{}", local_pool.port().unwrap()))
       .await
       .unwrap();
@@ -860,16 +984,27 @@ mod tests {
   }
 
   #[tokio::test]
-  async fn pool_router_respects_preferred_index_pinning() {
+  async fn pool_router_respects_preferred_index_pinning_and_dynamic_rotation() {
     let url_a = url::Url::parse("socks5://127.0.0.1:19001").unwrap();
     let url_b = url::Url::parse("socks5://127.0.0.1:19002").unwrap();
-    let mut st = PoolRouteState::new("acc-pin", "pool-pin", vec![url_a.clone(), url_b.clone()], Some(1));
+    let mut st = PoolRouteState::new("acc-pin", "pool-pin", vec![url_a.clone(), url_b.clone()], Some(1), false);
     assert_eq!(st.pinned_index, 1);
     assert!(st.manual_pinned);
     assert_eq!(st.candidate_indices().first().copied(), Some(1));
 
-    st.update_proxies(Some("acc-pin"), "pool-pin", vec![url_a, url_b], Some(Some(0)));
+    st.update_proxies(Some("acc-pin"), "pool-pin", vec![url_a.clone(), url_b.clone()], Some(Some(0)), false);
     assert_eq!(st.pinned_index, 0);
     assert!(st.manual_pinned);
+
+    let mut dyn_st = PoolRouteState::new("acc-dyn", "pool-dyn", vec![url_a, url_b], None, true);
+    let first = dyn_st.candidate_indices().first().copied().unwrap();
+    let second = dyn_st.candidate_indices().first().copied().unwrap();
+    assert_ne!(first, second);
+
+    let tpl_url = url::Url::parse("socks5://user-session-%7Brand%7D:pass@us.novproxy.io:1000").unwrap();
+    let e1 = expand_per_connection_rand_placeholder(&tpl_url).into_owned();
+    let e2 = expand_per_connection_rand_placeholder(&tpl_url).into_owned();
+    assert!(!e1.as_str().contains("7B") && !e1.as_str().contains("{rand}"));
+    assert_ne!(e1.username(), e2.username());
   }
 }
