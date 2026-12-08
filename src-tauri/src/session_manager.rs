@@ -21628,6 +21628,9 @@ impl SessionManager {
       {
         return tauri::webview::NewWindowResponse::Deny;
       }
+      if spec_for_popup.is_muse_stripe_inner_url(&url) {
+        return tauri::webview::NewWindowResponse::Deny;
+      }
       if key_for_popup.provider_id.is_cue() && matches!(url.scheme(), "cuedev" | "cue") {
         let mgr_cb = Arc::clone(&mgr_for_popup);
         let app_cb = app_for_popup.clone();
@@ -32696,6 +32699,41 @@ mod tests {
       .is_err());
 
     let _ = std::fs::remove_dir_all(&temp_dir);
+  }
+
+  #[test]
+  fn muse_stripe_frame_stays_embedded_and_checkout_remains_allowed() {
+    let muse = resolve_provider(&ProviderId::muse()).unwrap();
+    let hark = resolve_provider(&ProviderId::hark()).unwrap();
+    let stripe_frame =
+      Url::parse("https://m.stripe.network/inner.html#url=https%3A%2F%2Fmuse.ai").unwrap();
+    assert_eq!(
+      classify_top_level_url(&muse, &stripe_frame, false),
+      NavigationDecision::AllowHttps
+    );
+    assert_eq!(
+      classify_top_level_url(&hark, &stripe_frame, false),
+      NavigationDecision::Deny
+    );
+    for raw in [
+      "https://checkout.stripe.com/c/pay/example",
+      "https://billing.stripe.com/p/session/example",
+      "https://js.stripe.com/v3/",
+    ] {
+      let url = Url::parse(raw).unwrap();
+      assert!(!muse.is_muse_stripe_inner_url(&url));
+      assert_eq!(classify_top_level_url(&muse, &url, false), NavigationDecision::AllowHttps);
+    }
+    for raw in [
+      "https://m.stripe.network/another.html",
+      "https://m.stripe.network:8443/inner.html",
+      "https://m.stripe.network.example/inner.html",
+      "https://name@m.stripe.network/inner.html",
+      "http://m.stripe.network/inner.html",
+    ] {
+      let url = Url::parse(raw).unwrap();
+      assert_eq!(classify_top_level_url(&muse, &url, false), NavigationDecision::Deny);
+    }
   }
 
   #[test]

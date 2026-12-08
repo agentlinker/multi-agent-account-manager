@@ -129,6 +129,18 @@ pub struct ProviderSpec {
   pub allowed_hosts: Vec<String>,
 }
 
+impl ProviderSpec {
+  pub(crate) fn is_muse_stripe_inner_url(&self, url: &Url) -> bool {
+    self.info.id.is_muse()
+      && url.scheme() == "https"
+      && url.host_str() == Some("m.stripe.network")
+      && url.port().is_none()
+      && url.username().is_empty()
+      && url.password().is_none()
+      && url.path() == "/inner.html"
+  }
+}
+
 pub fn builtin_provider_specs() -> Vec<ProviderSpec> {
   vec![
     ProviderSpec {
@@ -446,6 +458,9 @@ pub fn classify_top_level_url(spec: &ProviderSpec, url: &Url, allow_blank: bool)
     .iter()
     .any(|allowed| allowed == "*" || host_matches(host, allowed))
     || is_embedded_widget_url(url, host)
+    // WKWebView also sends iframe navigations through this policy. Stripe.js
+    // needs this frame in Muse, where the .html download fallback would open it externally.
+    || spec.is_muse_stripe_inner_url(url)
   {
     NavigationDecision::AllowHttps
   } else {
