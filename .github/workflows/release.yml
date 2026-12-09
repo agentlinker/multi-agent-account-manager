@@ -121,6 +121,10 @@ jobs:
         with:
           distribution: temurin
           java-version: 17
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.25.x'
+          cache-dependency-path: src-tauri/mobile-sing-box/go.sum
       - name: Install Android SDK and NDK
         run: |
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "platforms;android-37.0" "build-tools;$BUILD_TOOLS" "ndk;$NDK_VERSION"
@@ -205,6 +209,10 @@ jobs:
         with:
           node-version: 22
           cache: npm
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.25.x'
+          cache-dependency-path: src-tauri/mobile-sing-box/go.sum
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-ios

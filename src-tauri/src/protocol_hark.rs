@@ -887,13 +887,6 @@ fn hark_str_field<'a>(item: &'a Value, keys: &[&str]) -> Option<&'a str> {
     .find_map(|k| item.get(*k).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()))
 }
 
-fn hark_should_send_cookie(target_url: &str) -> bool {
-  url::Url::parse(target_url)
-    .ok()
-    .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
-    .is_some_and(|h| h == "hark.com" || h.ends_with(".hark.com"))
-}
-
 async fn presign_hark_image_keys(
   client: &reqwest::Client,
   cookie_header: &str,
@@ -942,6 +935,7 @@ async fn presign_hark_image_keys(
 
 async fn resolve_hark_media_items(
   client: &reqwest::Client,
+  proxy_url: Option<&url::Url>,
   cookie_header: &str,
   items: &[Value],
 ) -> Vec<GroupMediaAttachment> {
@@ -1028,14 +1022,10 @@ async fn resolve_hark_media_items(
     }
 
     let resolved_url = if kind == "image" && !full_url.starts_with("data:") {
-      let fetch_cookie = if hark_should_send_cookie(&full_url) {
-        cookie_header
-      } else {
-        ""
-      };
       fetch_media_as_data_url(
-        client,
-        fetch_cookie,
+        proxy_url,
+        &crate::providers::ProviderId::hark(),
+        cookie_header,
         &full_url,
         mime.as_deref().unwrap_or("image/png"),
         12 * 1024 * 1024,
@@ -1248,6 +1238,7 @@ async fn upload_hark_attachments(
 
 async fn poll_hark_reply(
   client: &reqwest::Client,
+  proxy_url: Option<&url::Url>,
   cookie_header: &str,
   cid: &str,
   manager_id: &str,
@@ -1318,7 +1309,7 @@ async fn poll_hark_reply(
         }
         HarkPollDecision::Error(msg) => return ProtocolOutcome::FallbackWebView(msg),
         HarkPollDecision::Complete(text, media_items) => {
-          let media = resolve_hark_media_items(client, cookie_header, &media_items).await;
+          let media = resolve_hark_media_items(client, proxy_url, cookie_header, &media_items).await;
           return ProtocolOutcome::Ok(ProtocolReply {
             text,
             media,
@@ -1490,6 +1481,7 @@ pub async fn send_and_poll_reply(
 
   poll_hark_reply(
     &client,
+    proxy_url,
     cookie_header,
     &cid,
     &manager_id,
@@ -1684,6 +1676,7 @@ pub async fn resolve_approval_and_resume(
 
   poll_hark_reply(
     &client,
+    proxy_url,
     cookie_header,
     cid,
     &manager_id,

@@ -660,6 +660,30 @@ async fn reorder_accounts(
 }
 
 #[tauri::command]
+async fn reorder_providers(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  ordered_provider_ids: Vec<String>,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以调整服务顺序".to_string());
+  }
+  mgr.reorder_providers(ordered_provider_ids).await
+}
+
+#[tauri::command]
+async fn reorder_group_chats(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  ordered_group_ids: Vec<String>,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以调整群聊顺序".to_string());
+  }
+  mgr.reorder_group_chats(ordered_group_ids).await
+}
+
+#[tauri::command]
 async fn reveal_downloaded_file(
   mgr: State<'_, Arc<SessionManager>>,
   webview: tauri::Webview,
@@ -669,6 +693,49 @@ async fn reveal_downloaded_file(
     return Err("仅账号管理页可以打开下载文件夹".to_string());
   }
   mgr.reveal_downloaded_file(download_id).await
+}
+
+#[tauri::command]
+async fn pick_download_directory(
+  app: AppHandle,
+  webview: tauri::Webview,
+  current_directory: Option<std::path::PathBuf>,
+) -> Result<Option<String>, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以选择下载目录".to_string());
+  }
+  #[cfg(desktop)]
+  {
+    use tauri_plugin_dialog::DialogExt;
+
+    let mut dialog = app.dialog().file().set_parent(&webview.window());
+    if let Some(directory) = current_directory
+      .filter(|path| path.is_absolute() && path.is_dir())
+      .or_else(|| app.path().download_dir().ok())
+    {
+      dialog = dialog.set_directory(directory);
+    }
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    dialog.pick_folder(move |path| {
+      let _ = sender.send(path);
+    });
+    receiver
+      .await
+      .map_err(|_| "无法打开目录选择器".to_string())?
+      .map(|path| {
+        path.into_path()
+          .map_err(|err| err.to_string())?
+          .into_os_string()
+          .into_string()
+          .map_err(|_| "下载目录路径包含不支持的字符".to_string())
+      })
+      .transpose()
+  }
+  #[cfg(not(desktop))]
+  {
+    let _ = (app, current_directory);
+    Err("当前平台不支持选择下载目录".to_string())
+  }
 }
 
 #[tauri::command]
@@ -757,6 +824,7 @@ async fn set_app_language(
     "zh-CN" => false,
     _ => return Err("Unsupported app language".to_string()),
   };
+  app.state::<Arc<SessionManager>>().set_ui_language(english);
 
   #[cfg(desktop)]
   {
@@ -850,6 +918,7 @@ async fn update_relay_proxy_settings(
   node_id: Option<String>,
   manual_url: Option<String>,
   bypass_tun: Option<bool>,
+  enable_ipv6: Option<bool>,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
     return Err("仅账号管理页可以配置全局前置线路代理".to_string());
@@ -862,6 +931,7 @@ async fn update_relay_proxy_settings(
       node_id.as_deref(),
       manual_url.as_deref(),
       bypass_tun,
+      enable_ipv6,
     )
     .await
 }
@@ -894,6 +964,7 @@ async fn save_proxy_pool(
   subscription_nodes: Option<Vec<SubscriptionNode>>,
   bypass_tun: Option<bool>,
   dynamic_rotating: Option<bool>,
+  enable_ipv6: Option<bool>,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
     return Err("仅账号管理页可以配置代理池".to_string());
@@ -911,6 +982,7 @@ async fn save_proxy_pool(
       subscription_nodes,
       bypass_tun.unwrap_or(true),
       dynamic_rotating.unwrap_or(false),
+      enable_ipv6,
     )
     .await
 }
@@ -953,6 +1025,7 @@ async fn test_proxy_pool(
   raw_proxies: Vec<String>,
   subscription_nodes: Option<Vec<SubscriptionNode>>,
   bypass_tun: Option<bool>,
+  enable_ipv6: Option<bool>,
 ) -> Result<Vec<session_manager::ProxyPoolNodeTestResult>, String> {
   if webview.label() != "manager" {
     return Err("仅账号管理页可以测速代理池".to_string());
@@ -964,6 +1037,7 @@ async fn test_proxy_pool(
       &raw_proxies,
       subscription_nodes,
       bypass_tun.unwrap_or(true),
+      enable_ipv6,
     )
     .await
 }
@@ -1030,6 +1104,7 @@ async fn update_app_settings(
   reply_sound_custom_data_url: Option<String>,
   clear_reply_sound_custom: Option<bool>,
   notify_only_when_background: Option<bool>,
+  download_directory: Option<String>,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
     return Err("仅账号管理页可以修改应用设置".to_string());
@@ -1054,6 +1129,7 @@ async fn update_app_settings(
       reply_sound_custom_data_url,
       clear_reply_sound_custom,
       notify_only_when_background,
+      download_directory,
     )
     .await
 }
@@ -2389,7 +2465,9 @@ pub fn run() {
     .plugin(tauri_plugin_notification::init());
 
   #[cfg(desktop)]
-  let builder = builder.plugin(tauri_plugin_global_shortcut::Builder::new().build());
+  let builder = builder
+    .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+    .plugin(tauri_plugin_dialog::init());
 
   #[cfg(mobile)]
   let builder = builder.plugin(platform::mobile::init());
@@ -2624,9 +2702,12 @@ pub fn run() {
       export_protocol_capture,
       remove_account,
       reorder_accounts,
+      reorder_providers,
+      reorder_group_chats,
       reload_account,
       clear_account_data,
       reveal_downloaded_file,
+      pick_download_directory,
       switch_account,
       set_modal_active,
       set_ui_zoom,

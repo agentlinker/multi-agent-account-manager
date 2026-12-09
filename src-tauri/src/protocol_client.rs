@@ -1,6 +1,7 @@
 use crate::storage::GroupMediaAttachment;
 use base64::Engine as _;
 use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -364,32 +365,169 @@ pub fn is_safe_public_url(raw: &str, require_https: bool) -> bool {
   if !scheme_ok {
     return false;
   }
-  let is_forbidden_v4 = |ip: std::net::Ipv4Addr| -> bool {
-    let oct = ip.octets();
-    ip.is_loopback()
-      || ip.is_private()
-      || ip.is_link_local()
-      || ip.is_unspecified()
-      || ip.is_broadcast()
-      || ip.is_multicast()
-      || (oct[0] == 100 && (oct[1] & 0b1100_0000) == 64)
-  };
   match parsed.host() {
     None => false,
     Some(url::Host::Domain(dom)) => {
       let host = dom.trim_end_matches('.').to_ascii_lowercase();
       !host.is_empty() && host != "localhost" && !host.ends_with(".localhost")
     }
-    Some(url::Host::Ipv4(ip)) => !is_forbidden_v4(ip),
-    Some(url::Host::Ipv6(ip)) => {
-      if let Some(v4) = ip.to_ipv4_mapped() {
-        return !is_forbidden_v4(v4);
-      }
-      let seg0 = ip.segments()[0];
-      let is_ula = (seg0 & 0xfe00) == 0xfc00;
-      let is_link_local = (seg0 & 0xffc0) == 0xfe80;
-      !(ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() || is_ula || is_link_local)
+    Some(url::Host::Ipv4(ip)) => is_public_media_ip(ip.into()),
+    Some(url::Host::Ipv6(ip)) => is_public_media_ip(ip.into()),
+  }
+}
+
+fn is_public_media_ip(ip: IpAddr) -> bool {
+  match ip.to_canonical() {
+    IpAddr::V4(ip) => {
+      let [first, second, third, _] = ip.octets();
+      !ip.is_loopback()
+        && !ip.is_private()
+        && !ip.is_link_local()
+        && !ip.is_documentation()
+        && !matches!((first, second, third), (0 | 224..=255, _, _) | (100, 64..=127, _) | (192, 0, 0) | (198, 18 | 19, _))
     }
+    IpAddr::V6(ip) => {
+      let segments = ip.segments();
+      (segments[0] & 0xe000) == 0x2000
+        && !matches!((segments[0], segments[1]), (0x2001, 0 | 0x0db8) | (0x2002, _) | (0x3fff, _))
+    }
+  }
+}
+
+pub(crate) async fn resolve_public_media_addrs(
+  host: &str,
+  port: u16,
+  proxy_url: Option<&url::Url>,
+) -> std::io::Result<Vec<SocketAddr>> {
+  let clean_host = host.trim_matches(['[', ']']);
+  if let Ok(ip) = clean_host.parse::<IpAddr>() {
+    return if is_public_media_ip(ip) {
+      Ok(vec![SocketAddr::new(ip, port)])
+    } else {
+      Err(std::io::Error::other("media host has no public address"))
+    };
+  }
+  let dns_suffix = clean_host.trim_end_matches('.').rsplit_once('.').map(|(_, suffix)| suffix);
+  let is_public_resolvable_domain = dns_suffix.is_some_and(|suffix| {
+    !matches!(
+      suffix.to_ascii_lowercase().as_str(),
+      "arpa" | "example" | "internal" | "invalid" | "lan" | "local" | "localhost" | "onion" | "test"
+    )
+  });
+
+  if proxy_url.is_some() {
+    if !is_public_resolvable_domain {
+      return Err(std::io::Error::other("media host has no public address"));
+    }
+    let doh_addrs = resolve_media_fake_ip(clean_host, port, proxy_url)
+      .await
+      .unwrap_or_default();
+    return if doh_addrs.is_empty() {
+      Err(std::io::Error::other("media host has no public address"))
+    } else {
+      Ok(doh_addrs)
+    };
+  }
+
+  let resolved: Vec<_> = tokio::net::lookup_host((clean_host, port)).await?.collect();
+  let mut addresses: Vec<_> = resolved.iter().copied()
+    .filter(|address| is_public_media_ip(address.ip())).collect();
+  if addresses.is_empty()
+    && is_public_resolvable_domain
+    && !resolved.is_empty()
+    && resolved.iter().all(|address| match address.ip().to_canonical() {
+      IpAddr::V4(ip) => matches!(ip.octets(), [198, 18 | 19, ..]),
+      IpAddr::V6(ip) => ip.segments()[..2] == [0xfc00, 0],
+    })
+  {
+    addresses = resolve_media_fake_ip(clean_host, port, None).await.unwrap_or_default();
+  }
+  if addresses.is_empty() {
+    Err(std::io::Error::other("media host has no public address"))
+  } else {
+    Ok(addresses)
+  }
+}
+
+async fn resolve_media_fake_ip(
+  host: &str,
+  port: u16,
+  proxy_url: Option<&url::Url>,
+) -> Option<Vec<SocketAddr>> {
+  use futures_util::{stream::FuturesUnordered, StreamExt};
+
+  const DOH_ENDPOINTS: &[&str] = &[
+    "https://cloudflare-dns.com/dns-query",
+    "https://dns.google/resolve",
+    "https://dns.alidns.com/resolve",
+  ];
+  let mut builder = crate::platform::new_reqwest_client_builder()
+    .no_proxy()
+    .redirect(reqwest::redirect::Policy::none())
+    .timeout(Duration::from_secs(5));
+  if let Some(proxy_url) = proxy_url {
+    let upstream = crate::proxy_bridge::resolve_local_http_proxy(proxy_url).ok()?;
+    builder = builder.proxy(reqwest::Proxy::all(upstream.as_str()).ok()?);
+  }
+  let client = builder.build().ok()?;
+  let mut tasks = FuturesUnordered::new();
+  for endpoint in DOH_ENDPOINTS {
+    let client = client.clone();
+    let host = host.to_string();
+    let endpoint = *endpoint;
+    tasks.push(async move {
+      let query = |kind: &'static str, record_type: u64| {
+        let request = client
+          .get(endpoint)
+          .header(reqwest::header::ACCEPT, "application/dns-json")
+          .query(&[("name", host.as_str()), ("type", kind)]);
+        async move {
+          let mut response = request.send().await.ok()?.error_for_status().ok()?;
+          let response: serde_json::Value =
+            serde_json::from_slice(&read_media_bytes(&mut response, 64 * 1024).await?).ok()?;
+          if response.get("Status")?.as_u64()? != 0 {
+            return None;
+          }
+          Some(
+            response
+              .get("Answer")?
+              .as_array()?
+              .iter()
+              .filter(|answer| {
+                answer.get("type").and_then(serde_json::Value::as_u64) == Some(record_type)
+              })
+              .filter_map(|answer| answer.get("data")?.as_str()?.parse::<IpAddr>().ok())
+              .filter(|ip| is_public_media_ip(*ip))
+              .map(|ip| SocketAddr::new(ip, port))
+              .collect::<Vec<_>>(),
+          )
+        }
+      };
+      let (ipv4, ipv6) = tokio::join!(query("A", 1), query("AAAA", 28));
+      let combined: Vec<_> = ipv4.into_iter().flatten().chain(ipv6.into_iter().flatten()).collect();
+      if combined.is_empty() {
+        None
+      } else {
+        Some(combined)
+      }
+    });
+  }
+  while let Some(res) = tasks.next().await {
+    if let Some(addrs) = res {
+      return Some(addrs);
+    }
+  }
+  None
+}
+
+struct MediaDnsResolver;
+
+impl reqwest::dns::Resolve for MediaDnsResolver {
+  fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+    Box::pin(async move {
+      let addresses = resolve_public_media_addrs(name.as_str(), 0, None).await?;
+      Ok(Box::new(addresses.into_iter()) as reqwest::dns::Addrs)
+    })
   }
 }
 
@@ -403,6 +541,9 @@ pub fn is_provider_first_party_media_url(
   let Ok(parsed) = url::Url::parse(raw.trim()) else {
     return false;
   };
+  if parsed.port().is_some() || !parsed.username().is_empty() || parsed.password().is_some() {
+    return false;
+  }
   let Some(host) = parsed
     .host_str()
     .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
@@ -413,7 +554,7 @@ pub fn is_provider_first_party_media_url(
     "muse" => &["muse.ai", "hatch.ai"],
     "cue" => &["manus.im", "cue.ai", "cue.im"],
     "hark" => &["hark.com", "hark.ai"],
-    "dot" => &["openai.com", "chatgpt.com", "oaiusercontent.com"],
+    "dot" => &["openai.com", "chatgpt.com"],
     "xiaodou" => &["doubao.com", "bytedance.com", "byteimg.com"],
     _ => &[],
   };
@@ -422,24 +563,99 @@ pub fn is_provider_first_party_media_url(
     .any(|d| host == *d || host.ends_with(&format!(".{d}")))
 }
 
+pub async fn fetch_media_response(
+  proxy_url: Option<&url::Url>,
+  provider_id: &crate::providers::ProviderId,
+  cookie_header: &str,
+  media_url: &str,
+) -> Option<reqwest::Response> {
+  let mut url = url::Url::parse(media_url.trim()).ok()?;
+  let system_proxy = proxy_url.is_none().then(
+    hyper_util::client::proxy::matcher::Matcher::from_system,
+  );
+  let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+  let mut send_cookie = !cookie_header.trim().is_empty();
+  for _ in 0..=5 {
+    if !is_safe_public_url(url.as_str(), false)
+      || !url.username().is_empty()
+      || url.password().is_some()
+    {
+      return None;
+    }
+    let mut builder = crate::platform::new_reqwest_client_builder()
+      .no_proxy()
+      .dns_resolver(std::sync::Arc::new(MediaDnsResolver))
+      .redirect(reqwest::redirect::Policy::none())
+      .user_agent(CHROME_UA)
+      .connect_timeout(Duration::from_secs(10))
+      .timeout(deadline.checked_duration_since(tokio::time::Instant::now())?);
+    let matched = system_proxy.as_ref().and_then(|matcher| {
+      matcher.intercept(&url.as_str().parse().ok()?)
+    });
+    let system_url = if let Some(proxy) = matched {
+      let mut upstream = url::Url::parse(&proxy.uri().to_string()).ok()?;
+      let basic = proxy.basic_auth().and_then(|value| {
+        let encoded = value.to_str().ok()?.strip_prefix("Basic ")?;
+        String::from_utf8(base64::engine::general_purpose::STANDARD.decode(encoded).ok()?).ok()
+      });
+      if let Some((username, password)) = proxy.raw_auth().or_else(|| basic.as_deref()?.split_once(':')) {
+        upstream.set_username(username).ok()?;
+        upstream.set_password(Some(password)).ok()?;
+      }
+      Some(upstream)
+    } else {
+      None
+    };
+    if let Some(upstream) = proxy_url.or(system_url.as_ref()) {
+      let proxy = crate::proxy_bridge::resolve_media_http_proxy(upstream).ok()?;
+      builder = builder.proxy(reqwest::Proxy::all(proxy.as_str()).ok()?);
+    }
+    let client = builder.build().ok()?;
+    send_cookie &= is_provider_first_party_media_url(provider_id, url.as_str());
+    let mut request = client.get(url.clone());
+    if send_cookie {
+      request = request.header(reqwest::header::COOKIE, cookie_header);
+    }
+    let response = request.send().await.ok()?;
+    if response.status().is_success() {
+      return Some(response);
+    }
+    if !matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+      return None;
+    }
+    let next = url.join(response.headers().get(reqwest::header::LOCATION)?.to_str().ok()?).ok()?;
+    if url.scheme() == "https" && next.scheme() != "https" {
+      return None;
+    }
+    send_cookie &= url.origin() == next.origin();
+    url = next;
+  }
+  None
+}
+
+pub async fn read_media_bytes(response: &mut reqwest::Response, max_bytes: usize) -> Option<Vec<u8>> {
+  if response.content_length().is_some_and(|length| length > max_bytes as u64) {
+    return None;
+  }
+  let mut bytes = Vec::new();
+  while let Some(chunk) = response.chunk().await.ok()? {
+    if bytes.len().saturating_add(chunk.len()) > max_bytes {
+      return None;
+    }
+    bytes.extend_from_slice(&chunk);
+  }
+  (!bytes.is_empty()).then_some(bytes)
+}
+
 pub async fn fetch_media_as_data_url(
-  client: &reqwest::Client,
+  proxy_url: Option<&url::Url>,
+  provider_id: &crate::providers::ProviderId,
   cookie_header: &str,
   media_url: &str,
   fallback_mime: &str,
   max_bytes: usize,
 ) -> Option<String> {
-  if !is_safe_public_url(media_url, false) {
-    return None;
-  }
-  let mut req = client.get(media_url);
-  if !cookie_header.trim().is_empty() {
-    req = req.header(reqwest::header::COOKIE, cookie_header);
-  }
-  let mut resp = req.send().await.ok()?;
-  if !resp.status().is_success() {
-    return None;
-  }
+  let mut resp = fetch_media_response(proxy_url, provider_id, cookie_header, media_url).await?;
   let content_type = resp
     .headers()
     .get(reqwest::header::CONTENT_TYPE)
@@ -447,22 +663,7 @@ pub async fn fetch_media_as_data_url(
     .map(|s| s.split(';').next().unwrap_or(s).trim().to_string())
     .filter(|s| !s.is_empty())
     .unwrap_or_else(|| fallback_mime.to_string());
-  if let Some(len) = resp.content_length() {
-    let cap = u64::try_from(max_bytes).unwrap_or(u64::MAX);
-    if len > cap {
-      return None;
-    }
-  }
-  let mut bytes = Vec::new();
-  while let Some(chunk) = resp.chunk().await.ok()? {
-    if bytes.len().saturating_add(chunk.len()) > max_bytes {
-      return None;
-    }
-    bytes.extend_from_slice(&chunk);
-  }
-  if bytes.is_empty() {
-    return None;
-  }
+  let bytes = read_media_bytes(&mut resp, max_bytes).await?;
   let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
   Some(format!("data:{content_type};base64,{b64}"))
 }

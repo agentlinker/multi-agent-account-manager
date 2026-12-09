@@ -5,6 +5,11 @@ on:
     tags: ["v*"]
   workflow_dispatch:
     inputs:
+      version_tag:
+        description: Optional version tag (e.g. v0.6.1)
+        type: string
+        default: ""
+        required: false
       tag_latest:
         description: Also tag as latest
         type: boolean
@@ -34,6 +39,15 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - id: norm
+        run: |
+          raw="${{ inputs.version_tag }}"
+          raw="${raw#refs/tags/}"
+          raw="$(printf '%s' "$raw" | tr -d '[:space:]')"
+          semver="${raw#[vV]}"
+          echo "raw_tag=$raw" >> "$GITHUB_OUTPUT"
+          echo "semver_tag=$semver" >> "$GITHUB_OUTPUT"
+
       - id: meta
         uses: docker/metadata-action@v5
         with:
@@ -41,6 +55,8 @@ jobs:
           tags: |
             type=ref,event=tag
             type=semver,pattern={{version}}
+            type=raw,value=${{ steps.norm.outputs.raw_tag }},enable=${{ steps.norm.outputs.raw_tag != '' }}
+            type=raw,value=${{ steps.norm.outputs.semver_tag }},enable=${{ steps.norm.outputs.semver_tag != '' && steps.norm.outputs.semver_tag != steps.norm.outputs.raw_tag }}
             type=raw,value=latest,enable=${{ github.ref_type == 'tag' || inputs.tag_latest == true }}
 
       - uses: docker/build-push-action@v6

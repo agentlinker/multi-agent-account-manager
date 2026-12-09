@@ -105,10 +105,8 @@ final class LegacyCookieVault {
         props[HTTPCookiePropertyKey("HttpOnly")] = "TRUE"
       }
       if let ss = item.sameSite?.lowercased() {
-        if ss == "lax" {
-          props[.sameSitePolicy] = HTTPCookieStringPolicy.sameSiteLax
-        } else if ss == "strict" {
-          props[.sameSitePolicy] = HTTPCookieStringPolicy.sameSiteStrict
+        if ss == "lax" || ss == "strict" || ss == "none" {
+          props[.sameSitePolicy] = HTTPCookieStringPolicy(rawValue: ss)
         }
       }
       if let cookie = HTTPCookie(properties: props) {
@@ -121,17 +119,17 @@ final class LegacyCookieVault {
   func saveCookies(uuid: String, cookies: [HTTPCookie]) {
     lock.lock()
     defer { lock.unlock() }
-    saveCookiesLocked(uuid: uuid, cookies: cookies)
+    try? saveCookiesLocked(uuid: uuid, cookies: cookies)
   }
 
-  private func saveCookiesLocked(uuid: String, cookies: [HTTPCookie]) {
+  private func saveCookiesLocked(uuid: String, cookies: [HTTPCookie]) throws {
     let now = Date().timeIntervalSince1970
     let items: [StoredCookie] = cookies.compactMap { cookie in
       if let exp = cookie.expiresDate, exp.timeIntervalSince1970 <= now {
         return nil
       }
       var sameSite: String? = nil
-      if let ss = cookie.sameSitePolicy?.rawValue.lowercased(), ss == "lax" || ss == "strict" {
+      if let ss = cookie.sameSitePolicy?.rawValue.lowercased(), ss == "lax" || ss == "strict" || ss == "none" {
         sameSite = ss
       }
       return StoredCookie(
@@ -145,19 +143,18 @@ final class LegacyCookieVault {
         expiresAt: cookie.expiresDate?.timeIntervalSince1970
       )
     }
-    try? FileManager.default.createDirectory(at: baseDir, withIntermediateDirectories: true)
-    if let data = try? JSONEncoder().encode(items) {
-      try? data.write(to: fileUrl(for: uuid), options: .atomic)
-    }
+    try FileManager.default.createDirectory(at: baseDir, withIntermediateDirectories: true)
+    let data = try JSONEncoder().encode(items)
+    try data.write(to: fileUrl(for: uuid), options: .atomic)
   }
 
-  func mergeAndSaveCookies(uuid: String, incoming: [HTTPCookie], replaceConflicts: [(String, String)]) {
+  func mergeAndSaveCookies(uuid: String, incoming: [HTTPCookie], replaceConflicts: [(String, String, String)]) throws {
     lock.lock()
     defer { lock.unlock() }
     var merged = loadCookiesLocked(uuid: uuid).filter { old in
       let oldName = old.name
       let oldDom = old.domain.lowercased()
-      if replaceConflicts.contains(where: { $0.0 == oldName && $0.1 == oldDom }) {
+      if replaceConflicts.contains(where: { $0.0 == oldName && $0.1 == oldDom && $0.2 == old.path }) {
         return false
       }
       return !incoming.contains(where: {
@@ -165,7 +162,7 @@ final class LegacyCookieVault {
       })
     }
     merged.append(contentsOf: incoming)
-    saveCookiesLocked(uuid: uuid, cookies: merged)
+    try saveCookiesLocked(uuid: uuid, cookies: merged)
   }
 
   func deleteProfile(uuid: String) {
@@ -419,6 +416,9 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
 
   private var mainWebView: WKWebView?
   private var popupWebView: WKWebView?
+  private var popupCommitted = false
+  private var pendingDismiss = false
+  private var activeDownloads: [ObjectIdentifier: (download: AnyObject, file: URL?)] = [:]
 
   var currentMainWebView: WKWebView? { mainWebView }
 
@@ -441,9 +441,42 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     bindSessionSpec(currentSpec)
   }
 
+  override func viewDidAppear(_ animated: Bool) {
+    super.viewDidAppear(animated)
+    if pendingDismiss {
+      pendingDismiss = false
+      if presentingViewController != nil {
+        dismiss(animated: true)
+      }
+    }
+  }
+
   deinit {
     probeTimer?.invalidate()
+    cancelAllDownloads()
     AccountSessionCoordinator.shared.detachController(self)
+  }
+
+  private func dismissSafely() {
+    if isBeingPresented || presentingViewController == nil {
+      pendingDismiss = true
+    } else {
+      dismiss(animated: true)
+    }
+  }
+
+  private func cancelAllDownloads() {
+    let entries = activeDownloads.values
+    activeDownloads.removeAll()
+    for entry in entries {
+      if #available(iOS 14.5, *), let wk = entry.download as? WKDownload {
+        wk.delegate = nil
+        wk.cancel(nil)
+      }
+      if let file = entry.file {
+        try? FileManager.default.removeItem(at: file.deletingLastPathComponent())
+      }
+    }
   }
 
   private func setupUI() {
@@ -575,6 +608,8 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     titleLabel.text = AccountSessionLanguage.localizeTitle("\(spec.providerName) · \(spec.alias)")
 
     closePopupWebView()
+    cancelAllDownloads()
+    pendingDismiss = false
     probeTimer?.invalidate()
     mainWebView?.removeFromSuperview()
     mainWebView = nil
@@ -584,7 +619,7 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
         spec: spec,
         reason: AccountSessionLanguage.text("iOS 多资料隔离初始化失败", "Failed to initialize iOS isolated profile")
       )
-      dismiss(animated: true)
+      dismissSafely()
       return
     }
 
@@ -592,14 +627,28 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     if #available(iOS 17.0, *) {
       let persistentStore = WKWebsiteDataStore(forIdentifier: uuid)
       if let proxyRaw = spec.proxyUrl, !proxyRaw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-        if let proxyCfg = Self.buildHttpConnectProxyConfig(raw: proxyRaw) {
-          persistentStore.proxyConfigurations = [proxyCfg]
+        guard let proxyCfg = Self.buildHttpConnectProxyConfig(raw: proxyRaw) else {
+          AccountSessionCoordinator.shared.emitSessionFailed(
+            spec: spec,
+            reason: AccountSessionLanguage.text("iOS WebView 无法应用账号代理", "iOS WebView could not apply the account proxy")
+          )
+          dismissSafely()
+          return
         }
+        persistentStore.proxyConfigurations = [proxyCfg]
       } else {
         persistentStore.proxyConfigurations = []
       }
       dataStore = persistentStore
     } else {
+      if let proxyRaw = spec.proxyUrl, !proxyRaw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        AccountSessionCoordinator.shared.emitSessionFailed(
+          spec: spec,
+          reason: AccountSessionLanguage.text("网页账号代理需要 iOS 17 或更新版本", "Web account proxies require iOS 17 or later")
+        )
+        dismissSafely()
+        return
+      }
       dataStore = WKWebsiteDataStore.nonPersistent()
     }
 
@@ -691,6 +740,7 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     probeTimer?.invalidate()
     probeTimer = nil
     closePopupWebView()
+    cancelAllDownloads()
     mainWebView?.stopLoading()
     if presentingViewController != nil {
       dismiss(animated: true)
@@ -705,6 +755,7 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     persistLegacyCookiesIfNeeded()
     probeTimer?.invalidate()
     probeTimer = nil
+    cancelAllDownloads()
     let spec = currentSpec
     AccountSessionCoordinator.shared.emitActivityClosed(spec: spec)
     dismiss(animated: true)
@@ -726,6 +777,7 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     popupWebView?.stopLoading()
     popupWebView?.removeFromSuperview()
     popupWebView = nil
+    popupCommitted = false
     popupContainer.isHidden = true
   }
 
@@ -738,6 +790,22 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
       decisionHandler(.allow)
       return
     }
+    let scheme = url.scheme?.lowercased() ?? ""
+    let sourceUrl = navigationAction.sourceFrame.request.url
+    let isPopupInitialFromAllowed = webView === popupWebView
+      && !popupCommitted
+      && (sourceUrl == nil || sourceUrl?.absoluteString == "about:blank")
+      && AccountSessionCoordinator.shared.hostMatchesAllowed(mainWebView?.url, allowedHosts: currentSpec.allowedHosts)
+    let sourceIsAllowed = isPopupInitialFromAllowed || AccountSessionCoordinator.shared.hostMatchesAllowed(
+      sourceUrl, allowedHosts: currentSpec.allowedHosts
+    )
+    let targetIsAllowed = AccountSessionCoordinator.shared.hostMatchesAllowed(url, allowedHosts: currentSpec.allowedHosts)
+    if #available(iOS 14.5, *), navigationAction.shouldPerformDownload,
+       (scheme == "https" || scheme == "blob" || scheme == "data"),
+       sourceIsAllowed || targetIsAllowed {
+      decisionHandler(.download)
+      return
+    }
     let abs = url.absoluteString
     if abs == "about:blank" || abs.hasPrefix("about:srcdoc") || abs.hasPrefix("blob:null/") || abs.hasPrefix("blob:https://") {
       decisionHandler(.allow)
@@ -745,12 +813,15 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     }
     let isMainFrame = navigationAction.targetFrame?.isMainFrame ?? true
     if !isMainFrame {
-      let scheme = url.scheme?.lowercased() ?? ""
-      decisionHandler((scheme == "https" || scheme == "http" || scheme == "about" || scheme == "blob" || scheme == "data") ? .allow : .cancel)
+      let policy: WKNavigationActionPolicy =
+        (scheme == "https" || scheme == "http" || scheme == "about" || scheme == "blob" || scheme == "data") ? .allow : .cancel
+      decisionHandler(policy)
       return
     }
-    let scheme = url.scheme?.lowercased() ?? ""
     if scheme != "https" {
+      if webView === popupWebView && !popupCommitted {
+        closePopupWebView()
+      }
       decisionHandler(.cancel)
       return
     }
@@ -771,7 +842,7 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
         return
       }
     }
-    if AccountSessionCoordinator.shared.hostMatchesAllowed(url, allowedHosts: currentSpec.allowedHosts)
+    if targetIsAllowed
       || (currentSpec.providerId == "muse" && AccountSessionCoordinator.shared.isGoogleAuthSupportHost(url)) {
       if webView === popupWebView, let host = url.host {
         popupDomainLabel.text = "🔒 \(host)"
@@ -779,10 +850,63 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
       decisionHandler(.allow)
       return
     }
+    if sourceIsAllowed, navigationAction.request.httpMethod == "GET",
+       navigationAction.navigationType == .linkActivated || navigationAction.navigationType == .other {
+      decisionHandler(.allow)
+      return
+    }
+    if webView === popupWebView && !popupCommitted {
+      closePopupWebView()
+    }
     decisionHandler(.cancel)
   }
 
+  func webView(
+    _ webView: WKWebView,
+    decidePolicyFor navigationResponse: WKNavigationResponse,
+    decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void
+  ) {
+    let response = navigationResponse.response
+    let http = response as? HTTPURLResponse
+    let disposition = http?.value(forHTTPHeaderField: "Content-Disposition")?
+      .split(separator: ";", maxSplits: 1).first?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let isAttachment = disposition?.caseInsensitiveCompare("attachment") == .orderedSame
+    let targetIsAllowed = AccountSessionCoordinator.shared.hostMatchesAllowed(
+      response.url, allowedHosts: currentSpec.allowedHosts
+    )
+    let pageIsAllowed = AccountSessionCoordinator.shared.hostMatchesAllowed(
+      webView.url, allowedHosts: currentSpec.allowedHosts
+    )
+    let isGoogleAuthSupport =
+      currentSpec.providerId == "muse" && AccountSessionCoordinator.shared.isGoogleAuthSupportHost(response.url)
+    let mime = response.mimeType?.lowercased() ?? ""
+    let isHtmlMime = mime == "text/html" || mime == "application/xhtml+xml"
+    let externalNonHtml = navigationResponse.isForMainFrame && !targetIsAllowed && !isGoogleAuthSupport && !mime.isEmpty && !isHtmlMime
+    let isDownload = navigationResponse.isForMainFrame
+      ? (isAttachment || !navigationResponse.canShowMIMEType || externalNonHtml)
+      : (isAttachment && (targetIsAllowed || pageIsAllowed))
+    let scheme = response.url?.scheme?.lowercased() ?? ""
+    if #available(iOS 14.5, *), isDownload, (200..<300).contains(http?.statusCode ?? 200),
+       (scheme == "https" || scheme == "blob" || scheme == "data") {
+      decisionHandler(.download)
+    } else if navigationResponse.isForMainFrame, scheme == "https",
+              !targetIsAllowed,
+              !isGoogleAuthSupport {
+      if webView === popupWebView && !popupCommitted {
+        closePopupWebView()
+      }
+      decisionHandler(.cancel)
+    } else {
+      decisionHandler(.allow)
+    }
+  }
+
   func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+    if webView === popupWebView {
+      popupCommitted = true
+      popupContainer.isHidden = false
+      return
+    }
     guard webView === mainWebView else { return }
     guard let url = webView.url, url.absoluteString != "about:blank" else { return }
     if !committedSent && AccountSessionCoordinator.shared.hostMatchesAllowed(url, allowedHosts: currentSpec.allowedHosts) {
@@ -827,9 +951,21 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
   }
 
   private func handleLoadError(_ webView: WKWebView, error: Error) {
+    let nsErr = error as NSError
+    if webView === popupWebView {
+      if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled {
+        return
+      }
+      if nsErr.domain == "WebKitErrorDomain" && nsErr.code == 102 {
+        return
+      }
+      if !popupCommitted {
+        closePopupWebView()
+      }
+      return
+    }
     guard webView === mainWebView else { return }
     spinner.stopAnimating()
-    let nsErr = error as NSError
     if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled {
       return
     }
@@ -845,6 +981,20 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
         )
       )
     }
+  }
+
+  private func showDownloadMessage(title: String, message: String) {
+    guard viewIfLoaded?.window != nil, !isBeingDismissed, presentedViewController == nil else { return }
+    let alert = UIAlertController(title: title, message: message, preferredStyle: .alert)
+    alert.addAction(UIAlertAction(title: AccountSessionLanguage.text("确定", "OK"), style: .default))
+    present(alert, animated: true)
+  }
+
+  private func showDownloadFailure(_ error: Error) {
+    showDownloadMessage(
+      title: AccountSessionLanguage.text("下载失败", "Download failed"),
+      message: error.localizedDescription
+    )
   }
 
   func webView(
@@ -889,9 +1039,9 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
       popup.bottomAnchor.constraint(equalTo: popupWebSlot.bottomAnchor),
     ])
     popupWebView = popup
+    popupCommitted = false
     popupDomainLabel.text = navigationAction.request.url?.host.map { "🔒 \($0)" }
       ?? AccountSessionLanguage.text("登录窗口", "Sign-in window")
-    popupContainer.isHidden = false
     return popup
   }
 
@@ -1009,8 +1159,8 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
           !host.isEmpty else {
       return nil
     }
-    let portVal = UInt16(url.port ?? 80)
-    guard let nwPort = NWEndpoint.Port(rawValue: portVal) else {
+    guard let portVal = UInt16(exactly: url.port ?? 80), portVal > 0,
+          let nwPort = NWEndpoint.Port(rawValue: portVal) else {
       return nil
     }
     let endpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(host), port: nwPort)
@@ -1392,4 +1542,104 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
   }
 })();
 """#
+}
+
+@available(iOS 14.5, *)
+extension AccountWebViewController: WKDownloadDelegate {
+  func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
+    download.delegate = self
+    activeDownloads[ObjectIdentifier(download)] = (download: download, file: nil)
+    if webView === popupWebView && !popupCommitted {
+      closePopupWebView()
+    }
+  }
+
+  func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
+    download.delegate = self
+    activeDownloads[ObjectIdentifier(download)] = (download: download, file: nil)
+    if webView === popupWebView && !popupCommitted {
+      closePopupWebView()
+    }
+  }
+
+  func download(
+    _ download: WKDownload,
+    willPerformHTTPRedirection response: HTTPURLResponse,
+    newRequest request: URLRequest,
+    decisionHandler: @escaping (WKDownload.RedirectPolicy) -> Void
+  ) {
+    let scheme = request.url?.scheme?.lowercased() ?? ""
+    decisionHandler(scheme == "https" ? .allow : .cancel)
+  }
+
+  func download(
+    _ download: WKDownload,
+    decideDestinationUsing response: URLResponse,
+    suggestedFilename: String,
+    completionHandler: @escaping (URL?) -> Void
+  ) {
+    let leaf = suggestedFilename.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last.map(String.init) ?? ""
+    let cleanName = leaf.components(separatedBy: .controlCharacters)
+      .joined().trimmingCharacters(in: CharacterSet(charactersIn: " ."))
+    let filename = cleanName.isEmpty ? "download" : cleanName
+    let temporaryDirectory = FileManager.default.temporaryDirectory.appendingPathComponent(
+      "maam-download-\(UUID().uuidString)", isDirectory: true
+    )
+    do {
+      try FileManager.default.createDirectory(at: temporaryDirectory, withIntermediateDirectories: false)
+      let file = temporaryDirectory.appendingPathComponent(filename, isDirectory: false)
+      activeDownloads[ObjectIdentifier(download)] = (download: download, file: file)
+      completionHandler(file)
+    } catch {
+      activeDownloads.removeValue(forKey: ObjectIdentifier(download))
+      completionHandler(nil)
+      showDownloadFailure(error)
+    }
+  }
+
+  func downloadDidFinish(_ download: WKDownload) {
+    guard let entry = activeDownloads.removeValue(forKey: ObjectIdentifier(download)),
+          let file = entry.file else { return }
+    let fileManager = FileManager.default
+    defer { try? fileManager.removeItem(at: file.deletingLastPathComponent()) }
+    do {
+      let documents = try fileManager.url(for: .documentDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
+      let directory = documents.appendingPathComponent("Downloads", isDirectory: true)
+      try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+      let stem = file.deletingPathExtension().lastPathComponent
+      let suffix = file.pathExtension.isEmpty ? "" : ".\(file.pathExtension)"
+      var counter = 0
+      while true {
+        let name = counter == 0 ? file.lastPathComponent : "\(stem) (\(counter))\(suffix)"
+        let destination = directory.appendingPathComponent(name, isDirectory: false)
+        do {
+          try fileManager.moveItem(at: file, to: destination)
+          showDownloadMessage(
+            title: AccountSessionLanguage.text("下载完成", "Download complete"),
+            message: AccountSessionLanguage.text(
+              "已保存到「文件」→「叠号」→ Downloads：\(name)",
+              "Saved in Files → 叠号 → Downloads: \(name)"
+            )
+          )
+          return
+        } catch let error as CocoaError where error.code == .fileWriteFileExists {
+          counter += 1
+        }
+      }
+    } catch {
+      showDownloadFailure(error)
+    }
+  }
+
+  func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
+    if let entry = activeDownloads.removeValue(forKey: ObjectIdentifier(download)),
+       let file = entry.file {
+      try? FileManager.default.removeItem(at: file.deletingLastPathComponent())
+    }
+    let nsErr = error as NSError
+    if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled {
+      return
+    }
+    showDownloadFailure(error)
+  }
 }

@@ -4,22 +4,18 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.app.DownloadManager
 import android.content.ActivityNotFoundException
-import android.content.ContentValues
 import android.content.Intent
 import android.content.MutableContextWrapper
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
-import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.os.Message
-import android.provider.MediaStore
 import android.text.TextUtils
 import android.util.Base64
 import android.util.TypedValue
@@ -50,7 +46,6 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
-import androidx.core.content.FileProvider
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -108,6 +103,7 @@ class AccountWebActivity : AppCompatActivity() {
     private var identityProbeRunnable: Runnable? = null
     private var probeAwaitingConfirm: Boolean = false
     private val downloadExecutor = Executors.newSingleThreadExecutor()
+    private val probeExecutor = Executors.newCachedThreadPool()
     private val activeSessionGeneration = AtomicLong(1L)
     private val blobLock = Any()
     private val pendingBlobTokens = HashMap<String, BlobInitMeta>()
@@ -117,7 +113,6 @@ class AccountWebActivity : AppCompatActivity() {
     private var lastDownloadedUri: Uri? = null
     private var lastDownloadedMime: String = "*/*"
     private var lastDownloadedFallbackDir: File? = null
-    private var proxyOverrideApplied: Boolean = false
 
     private data class BlobInitMeta(
         val generation: Long,
@@ -134,14 +129,6 @@ class AccountWebActivity : AppCompatActivity() {
         var mimeType: String,
         var hintName: String,
         var totalBytes: Long = 0L,
-    )
-
-    private data class SavedDownloadResult(
-        val filename: String,
-        val mimeType: String,
-        val openUri: Uri?,
-        val publicDownloads: Boolean,
-        val fallbackDir: File?,
     )
 
     private val fileChooserLauncher = registerForActivityResult(
@@ -188,6 +175,8 @@ class AccountWebActivity : AppCompatActivity() {
     }
 
     companion object {
+        private var proxyOwner: java.lang.ref.WeakReference<AccountWebActivity>? = null
+
         private const val QUOTA_HOOK_INIT_SCRIPT = """
             (() => {
               try {
@@ -519,26 +508,53 @@ class AccountWebActivity : AppCompatActivity() {
                     });
                   }
                 }
-                if (!window.__maamDownloadNameHooked) {
-                  window.__maamDownloadNameHooked = true;
-                  document.addEventListener('click', (ev) => {
-                    try {
-                      const a = ev.target && ev.target.closest ? ev.target.closest('a[href]') : null;
-                      if (!a) return;
-                      const dl = a.getAttribute('download');
-                      const href = a.href || a.getAttribute('href') || '';
-                      if (dl !== null || href.startsWith('blob:') || href.startsWith('data:')) {
-                        window.__maamLastDownload = { url: href, name: (dl || '').trim(), ts: Date.now() };
-                      }
-                    } catch (_) {}
-                  }, true);
-                }
               } catch (_) {}
             })();
         """
 
         private const val ANDROID_DOWNLOAD_BRIDGE_NAME = "__maamAndroidDownload"
         private const val MAX_BLOB_DOWNLOAD_BYTES = 256L * 1024L * 1024L
+        private const val BLOB_DOWNLOAD_INIT_SCRIPT = """
+            (() => {
+              try {
+                if (window !== window.top || window.__maamBlobDownloads) return;
+                const objectUrls = new Map();
+                const downloads = new Map();
+                window.__maamBlobDownloads = downloads;
+                const createObjectURL = URL.createObjectURL.bind(URL);
+                const revokeObjectURL = URL.revokeObjectURL.bind(URL);
+                URL.createObjectURL = (object) => {
+                  const url = createObjectURL(object);
+                  if (object instanceof Blob) objectUrls.set(url, object);
+                  return url;
+                };
+                URL.revokeObjectURL = (url) => {
+                  objectUrls.delete(String(url));
+                  return revokeObjectURL(url);
+                };
+                const remember = (link) => {
+                  const url = link?.href;
+                  if (!url || !url.startsWith('blob:')) return;
+                  const expiresAt = Date.now() + 15000;
+                  downloads.set(url, { name: link.download, blob: objectUrls.get(url), expiresAt });
+                  setTimeout(() => {
+                    if (downloads.get(url)?.expiresAt === expiresAt) downloads.delete(url);
+                  }, 15000);
+                };
+                const click = HTMLAnchorElement.prototype.click;
+                HTMLAnchorElement.prototype.click = function () {
+                  remember(this);
+                  return click.call(this);
+                };
+                document.addEventListener('click', (event) => {
+                  const path = typeof event.composedPath === 'function' ? event.composedPath() : null;
+                  let link = path ? path.find((el) => el instanceof HTMLAnchorElement && el.hasAttribute('href')) : null;
+                  if (!link) link = event.target?.closest?.('a[href]');
+                  if (link instanceof HTMLAnchorElement) remember(link);
+                }, true);
+              } catch (_) {}
+            })();
+        """
 
         private val DOWNLOAD_HINT_EXTENSIONS = setOf(
             "pdf", "zip", "rar", "7z", "tar", "gz", "tgz",
@@ -600,7 +616,7 @@ class AccountWebActivity : AppCompatActivity() {
             return trimmed.ifEmpty { "application/octet-stream" }
         }
 
-        private fun shouldInterceptUrlAsDownload(uri: Uri?, isRedirect: Boolean): Boolean {
+        private fun shouldInterceptUrlAsDownload(uri: Uri?, checkExtension: Boolean): Boolean {
             if (uri == null) return false
             val scheme = uri.scheme?.lowercase().orEmpty()
             if (scheme == "data") return true
@@ -608,8 +624,10 @@ class AccountWebActivity : AppCompatActivity() {
             val queryNames = runCatching { uri.queryParameterNames }.getOrDefault(emptySet())
             if (queryNames.any {
                     it.equals("response-content-disposition", ignoreCase = true) ||
+                        it.equals("content-disposition", ignoreCase = true) ||
                         it.equals("rscd", ignoreCase = true) ||
-                        it.equals("download", ignoreCase = true)
+                        it.equals("download", ignoreCase = true) ||
+                        it.equals("x-amz-signature", ignoreCase = true)
                 }
             ) {
                 return true
@@ -618,7 +636,7 @@ class AccountWebActivity : AppCompatActivity() {
             if (disp.contains("attachment", ignoreCase = true)) {
                 return true
             }
-            if (isRedirect) {
+            if (checkExtension) {
                 val lastSeg = uri.lastPathSegment.orEmpty().lowercase()
                 val ext = lastSeg.substringAfterLast('.', "")
                 if (ext in DOWNLOAD_HINT_EXTENSIONS) {
@@ -643,7 +661,7 @@ class AccountWebActivity : AppCompatActivity() {
             return false
         }
 
-        private const val IDENTITY_PROBE_SCRIPT = QUOTA_HOOK_INIT_SCRIPT + """
+        private const val IDENTITY_PROBE_SCRIPT = QUOTA_HOOK_INIT_SCRIPT + BLOB_DOWNLOAD_INIT_SCRIPT + """
             (() => {
               try {
                 if (!window.__maamHooked) {
@@ -1122,10 +1140,6 @@ class AccountWebActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
-        val proxyRaw = currentSpec?.proxyUrl?.trim().orEmpty()
-        if (proxyRaw.isNotEmpty() && !proxyOverrideApplied) {
-            applyAndroidProxyIfNeeded(proxyRaw) {}
-        }
         mainWebView?.onResume()
         popupWebView?.onResume()
         if (mainInputEnabled) currentSpec?.let(::startIdentityProbeLoop)
@@ -1145,6 +1159,7 @@ class AccountWebActivity : AppCompatActivity() {
         releaseSessionViews()
         clearAndroidProxyOverride()
         downloadExecutor.shutdownNow()
+        probeExecutor.shutdownNow()
         AccountSessionCoordinator.detachActivity(this)
         if (!closingFromManager && isFinishing && spec != null) {
             AccountSessionCoordinator.emitActivityClosed(spec.switchSeq, spec.viewInstanceId)
@@ -1433,6 +1448,7 @@ class AccountWebActivity : AppCompatActivity() {
     @SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
     fun bindSessionSpec(spec: AndroidAccountSessionSpec) {
         releaseSessionViews(keepPage = true)
+        if (!spec.proxyUrl.isNullOrBlank()) RecentAccountPages.discardAll()
 
         currentSpec = spec
         activeSessionGeneration.incrementAndGet()
@@ -1532,8 +1548,7 @@ class AccountWebActivity : AppCompatActivity() {
                         return false
                     }
                     if (!ownsMainView(view, spec)) return true
-                    val isRedirect = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) request.isRedirect else false
-                    return decideMainFrameOverride(view, spec, request.url, isRedirect, isPopup = false)
+                    return decideMainFrameOverride(view, spec, request, isPopup = false)
                 }
 
                 override fun onPageCommitVisible(view: WebView, url: String) {
@@ -1681,8 +1696,8 @@ class AccountWebActivity : AppCompatActivity() {
                 ),
             )
             val restoredUrl = cached?.url
-            applyAndroidProxyIfNeeded(spec.proxyUrl) {
-                if (isDestroyed || isFinishing || currentSpec !== spec) return@applyAndroidProxyIfNeeded
+            applyAndroidProxyIfNeeded(spec) {
+                if (isDestroyed || isFinishing || !ownsMainView(created, spec)) return@applyAndroidProxyIfNeeded
                 if (restoredUrl == null) {
                     created.loadUrl(spec.entryUrl)
                 } else {
@@ -1728,15 +1743,20 @@ class AccountWebActivity : AppCompatActivity() {
             lower.startsWith("socks5://")
     }
 
-    private fun applyAndroidProxyIfNeeded(proxyUrl: String?, onReady: () -> Unit) {
-        val cleaned = proxyUrl?.trim()?.trimEnd('/').orEmpty()
-        if (!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
+    private fun applyAndroidProxyIfNeeded(spec: AndroidAccountSessionSpec, onReady: () -> Unit) {
+        val cleaned = spec.proxyUrl?.trim()?.trimEnd('/').orEmpty()
+        val hasProxySupport = WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)
+        if (cleaned.isEmpty() && !hasProxySupport) {
             onReady()
             return
         }
         val executor = java.util.concurrent.Executor { r -> uiHandler.post(r) }
         try {
-            if (isSupportedAndroidProxyRule(cleaned)) {
+            if (cleaned.isEmpty()) {
+                ProxyController.getInstance().clearProxyOverride(executor) { onReady() }
+                proxyOwner = null
+            } else {
+                check(hasProxySupport && isSupportedAndroidProxyRule(cleaned))
                 val cfg = ProxyConfig.Builder()
                     .addProxyRule(cleaned)
                     .addBypassRule("localhost")
@@ -1745,25 +1765,25 @@ class AccountWebActivity : AppCompatActivity() {
                     .addBypassRule("tauri.localhost")
                     .addBypassRule("*.localhost")
                     .build()
-                proxyOverrideApplied = true
+                proxyOwner = java.lang.ref.WeakReference(this)
                 ProxyController.getInstance().setProxyOverride(cfg, executor) { onReady() }
-            } else if (proxyOverrideApplied) {
-                proxyOverrideApplied = false
-                ProxyController.getInstance().clearProxyOverride(executor) { onReady() }
-            } else {
-                onReady()
             }
         } catch (_: Throwable) {
-            proxyOverrideApplied = false
-            onReady()
+            AccountSessionCoordinator.emitSessionFailed(
+                spec.switchSeq,
+                spec.viewInstanceId,
+                AccountSessionLanguage.text(
+                    "Android WebView 无法应用账号代理",
+                    "Android WebView could not apply the account proxy",
+                ),
+            )
+            closeAndFinishFromManager()
         }
     }
 
     private fun clearAndroidProxyOverride() {
-        if (!proxyOverrideApplied || !WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
-            return
-        }
-        proxyOverrideApplied = false
+        if (proxyOwner?.get() !== this) return
+        proxyOwner = null
         try {
             ProxyController.getInstance().clearProxyOverride({ it.run() }, {})
         } catch (_: Throwable) {
@@ -1820,8 +1840,7 @@ class AccountWebActivity : AppCompatActivity() {
                 if (view !== popupWebView || !AccountSessionCoordinator.isCurrent(spec.switchSeq, spec.viewInstanceId)) {
                     return true
                 }
-                val isRedirect = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) request.isRedirect else false
-                return decideMainFrameOverride(view, spec, request.url, isRedirect, isPopup = true)
+                return decideMainFrameOverride(view, spec, request, isPopup = true)
             }
 
             override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
@@ -2035,8 +2054,8 @@ class AccountWebActivity : AppCompatActivity() {
 
     fun closeAndFinishFromManager(keepPage: Boolean = false) {
         closingFromManager = true
-        clearAndroidProxyOverride()
         releaseSessionViews(keepPage)
+        clearAndroidProxyOverride()
         if (!isFinishing) {
             finish()
         }
@@ -2045,8 +2064,8 @@ class AccountWebActivity : AppCompatActivity() {
     private fun returnToAccountList() {
         val spec = currentSpec
         closingFromManager = true
-        clearAndroidProxyOverride()
         releaseSessionViews(keepPage = true)
+        clearAndroidProxyOverride()
         if (spec != null) {
             AccountSessionCoordinator.emitActivityClosed(spec.switchSeq, spec.viewInstanceId)
         }
@@ -2091,7 +2110,8 @@ class AccountWebActivity : AppCompatActivity() {
     private fun releaseSessionViews(keepPage: Boolean = false) {
         val spec = currentSpec
         val view = mainWebView
-        val retain = keepPage && mainInputEnabled && popupWebView == null && committedAuthority != null &&
+        val retain = keepPage && spec?.proxyUrl.isNullOrBlank() && mainInputEnabled &&
+            popupWebView == null && committedAuthority != null &&
             view?.url?.let(Uri::parse)?.encodedAuthority == committedAuthority
         activeSessionGeneration.incrementAndGet()
         cancelAllBlobTransfers()
@@ -2169,6 +2189,11 @@ class AccountWebActivity : AppCompatActivity() {
                     )
                 }
             }
+            if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+                runCatching {
+                    WebViewCompat.addDocumentStartJavaScript(wv, BLOB_DOWNLOAD_INIT_SCRIPT, setOf("*"))
+                }
+            }
             spec.timezoneInitScript?.takeIf { it.isNotBlank() }?.let { tzScript ->
                 if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
                     runCatching {
@@ -2234,10 +2259,10 @@ class AccountWebActivity : AppCompatActivity() {
     private fun decideMainFrameOverride(
         view: WebView,
         spec: AndroidAccountSessionSpec,
-        uri: Uri,
-        isRedirect: Boolean,
+        request: WebResourceRequest,
         isPopup: Boolean,
     ): Boolean {
+        val uri = request.url
         val raw = uri.toString()
         if (isPopup && raw == "about:blank") {
             return false
@@ -2245,11 +2270,15 @@ class AccountWebActivity : AppCompatActivity() {
         if (raw == "about:srcdoc") {
             return false
         }
-        if (raw.startsWith("blob:https://", ignoreCase = true)) {
+        if (raw.startsWith("blob:", ignoreCase = true)) {
             val innerUri = runCatching { Uri.parse(raw.substring(5)) }.getOrNull()
             val allowed = AccountSessionCoordinator.hostMatchesAllowed(innerUri, spec.allowedHosts)
-            if (!allowed && isPopup) destroyPopupWebView()
-            return !allowed
+            if (allowed) {
+                handleDownloadRequest(view, spec, raw, null, null, null, isPopup)
+            } else if (isPopup) {
+                destroyPopupWebView()
+            }
+            return true
         }
         if (AccountSessionCoordinator.isGoogleOAuthHost(uri) && !spec.allowedHosts.any { it == "*" }) {
             if (isPopup) destroyPopupWebView()
@@ -2264,7 +2293,13 @@ class AccountWebActivity : AppCompatActivity() {
             )
             return true
         }
-        if (shouldInterceptUrlAsDownload(uri, isRedirect)) {
+        val allowed = AccountSessionCoordinator.hostMatchesAllowed(uri, spec.allowedHosts)
+        val downloadHint = shouldInterceptUrlAsDownload(uri, checkExtension = request.isRedirect || !allowed)
+        val sourceUrl = if (isPopup && popupOverlayRoot.visibility != View.VISIBLE) mainWebView?.url else view.url
+        val probeAttachment = !allowed && !downloadHint && uri.scheme.equals("https", ignoreCase = true) &&
+            request.method == "GET" && (request.hasGesture() || request.isRedirect || isPopup) &&
+            AccountSessionCoordinator.hostMatchesAllowed(sourceUrl?.let(Uri::parse), spec.allowedHosts)
+        if (downloadHint || probeAttachment) {
             handleDownloadRequest(
                 view = view,
                 spec = spec,
@@ -2273,10 +2308,10 @@ class AccountWebActivity : AppCompatActivity() {
                 contentDisposition = null,
                 mimeType = null,
                 isPopup = isPopup,
+                probeAttachment = probeAttachment,
             )
             return true
         }
-        val allowed = AccountSessionCoordinator.hostMatchesAllowed(uri, spec.allowedHosts)
         if (!allowed && isPopup) {
             destroyPopupWebView()
         }
@@ -2291,22 +2326,22 @@ class AccountWebActivity : AppCompatActivity() {
         contentDisposition: String?,
         mimeType: String?,
         isPopup: Boolean,
+        probeAttachment: Boolean = false,
     ) {
         if (url.isNullOrBlank()) return
         if (currentSpec !== spec || !AccountSessionCoordinator.isCurrent(spec.switchSeq, spec.viewInstanceId)) {
             return
         }
         val gen = activeSessionGeneration.get()
-        if (isPopup && popupOverlayRoot.visibility != View.VISIBLE && !url.startsWith("blob:", ignoreCase = true)) {
-            destroyPopupWebView()
-        }
+        val hiddenPopup = isPopup && popupOverlayRoot.visibility != View.VISIBLE
         when {
             url.startsWith("blob:", ignoreCase = true) -> {
                 val defaultName = sanitizeDownloadFilename(
                     parseContentDispositionFilename(contentDisposition),
                     mimeType,
                 )
-                startBlobDownload(view, gen, url, defaultName, mimeType, isPopup)
+                val source = if (hiddenPopup) mainWebView ?: view else view
+                startBlobDownload(source, gen, url, defaultName, mimeType, hiddenPopup && source === view)
             }
             url.startsWith("data:", ignoreCase = true) -> {
                 startDataDownload(gen, url, contentDisposition, mimeType)
@@ -2318,7 +2353,8 @@ class AccountWebActivity : AppCompatActivity() {
                 val profileCookies = runCatching {
                     WebViewCompat.getProfile(view).cookieManager
                 }.getOrNull()
-                val refererUrl = view.url
+                val refererUrl = view.url?.takeIf { it.startsWith("https://") || it.startsWith("http://") }
+                    ?: mainWebView?.url
                 val effectiveUa = userAgent?.takeIf { it.isNotBlank() } ?: view.settings.userAgentString
                 startHttpDownload(
                     sessionGen = gen,
@@ -2329,6 +2365,7 @@ class AccountWebActivity : AppCompatActivity() {
                     userAgent = effectiveUa,
                     refererUrl = refererUrl,
                     profileCookieManager = profileCookies,
+                    probeAttachment = probeAttachment,
                 )
             }
             else -> {
@@ -2336,6 +2373,11 @@ class AccountWebActivity : AppCompatActivity() {
                     AccountSessionLanguage.text("暂不支持此下载链接协议", "Unsupported download link protocol"),
                     canOpen = false, showDir = false, isError = true, autoHide = true,
                 )
+            }
+        }
+        if (hiddenPopup && (!url.startsWith("blob:", ignoreCase = true) || mainWebView != null)) {
+            uiHandler.post {
+                if (view === popupWebView && popupOverlayRoot.visibility != View.VISIBLE) destroyPopupWebView()
             }
         }
     }
@@ -2365,21 +2407,30 @@ class AccountWebActivity : AppCompatActivity() {
         userAgent: String,
         refererUrl: String?,
         profileCookieManager: android.webkit.CookieManager?,
+        probeAttachment: Boolean,
     ) {
-        val downloadProxy = resolveJavaNetProxy(spec.proxyUrl)
-        showDownloadStatus(
-            AccountSessionLanguage.text("正在下载：$initialName…", "Downloading $initialName…"),
-            canOpen = false, showDir = false, isError = false, autoHide = false,
-        )
-        downloadExecutor.execute {
+        if (!probeAttachment) {
+            showDownloadStatus(
+                AccountSessionLanguage.text("正在下载：$initialName…", "Downloading $initialName…"),
+                canOpen = false, showDir = false, isError = false, autoHide = false,
+            )
+        }
+        val executor = if (probeAttachment) probeExecutor else downloadExecutor
+        executor.execute {
+            if (sessionGen != activeSessionGeneration.get()) return@execute
             var conn: HttpURLConnection? = null
+            var confirmedDownload = !probeAttachment
             try {
+                val downloadProxy = resolveJavaNetProxy(spec.proxyUrl)
+                check(spec.proxyUrl.isNullOrBlank() || downloadProxy != null) {
+                    AccountSessionLanguage.text("下载无法应用账号代理", "Could not apply the account proxy to the download")
+                }
                 val initialParsed = URL(rawUrl)
                 var currentUrl = initialParsed
-                var activeConn: HttpURLConnection? = null
                 for (hop in 0 until 10) {
+                    if (sessionGen != activeSessionGeneration.get()) return@execute
                     val scheme = currentUrl.protocol.lowercase()
-                    if (scheme != "https" && scheme != "http") {
+                    if (scheme != "https" && (probeAttachment || scheme != "http")) {
                         throw IllegalArgumentException(AccountSessionLanguage.text("不支持的下载地址协议", "Unsupported download URL protocol"))
                     }
                     val rawConn = if (downloadProxy != null) {
@@ -2387,12 +2438,13 @@ class AccountWebActivity : AppCompatActivity() {
                     } else {
                         currentUrl.openConnection()
                     }
-                    val c = (rawConn as HttpURLConnection).apply {
-                        connectTimeout = 20_000
+                    val connection = (rawConn as HttpURLConnection).apply {
+                        connectTimeout = if (probeAttachment) 8_000 else 20_000
                         readTimeout = 60_000
+                        requestMethod = "GET"
                         instanceFollowRedirects = false
                         if (userAgent.isNotEmpty()) setRequestProperty("User-Agent", userAgent)
-                        if (isSameSiteOrAllowedHost(initialParsed.host, currentUrl.host, spec.allowedHosts)) {
+                        if (!probeAttachment && isSameSiteOrAllowedHost(initialParsed.host, currentUrl.host, spec.allowedHosts)) {
                             profileCookieManager?.getCookie(currentUrl.toString())
                                 ?.takeIf { it.isNotEmpty() }
                                 ?.let { setRequestProperty("Cookie", it) }
@@ -2403,42 +2455,63 @@ class AccountWebActivity : AppCompatActivity() {
                             }
                         }
                     }
-                    val code = c.responseCode
+                    conn = connection
+                    val code = connection.responseCode
                     if (code == HttpURLConnection.HTTP_MOVED_PERM ||
                         code == HttpURLConnection.HTTP_MOVED_TEMP ||
                         code == HttpURLConnection.HTTP_SEE_OTHER ||
                         code == 307 ||
                         code == 308
                     ) {
-                        val loc = c.getHeaderField("Location")
-                        c.disconnect()
+                        val loc = connection.getHeaderField("Location")
+                        connection.disconnect()
+                        conn = null
                         if (loc.isNullOrBlank()) throw IllegalStateException(AccountSessionLanguage.text("下载重定向缺少目标地址", "Download redirect missing target URL"))
                         currentUrl = URL(currentUrl, loc)
                         continue
                     }
-                    activeConn = c
                     break
                 }
-                conn = activeConn ?: throw IllegalStateException(AccountSessionLanguage.text("下载重定向次数过多", "Too many download redirects"))
-                val status = conn.responseCode
+                if (sessionGen != activeSessionGeneration.get()) return@execute
+                val response = conn ?: throw IllegalStateException(AccountSessionLanguage.text("下载重定向次数过多", "Too many download redirects"))
+                val status = response.responseCode
                 if (status !in 200..299) {
                     throw IllegalStateException(AccountSessionLanguage.text("服务器返回错误状态（HTTP $status）", "Server error (HTTP $status)"))
                 }
-                val contentDisp = conn.getHeaderField("Content-Disposition")
-                val serverMime = conn.contentType ?: declaredMime
+                val contentDisp = response.getHeaderField("Content-Disposition")
+                val serverMime = response.contentType ?: declaredMime
+                if (probeAttachment &&
+                    !contentDisp?.substringBefore(';')?.trim().equals("attachment", ignoreCase = true) &&
+                    !serverMime?.substringBefore(';')?.trim().equals("application/octet-stream", ignoreCase = true)
+                ) {
+                    return@execute
+                }
                 val rawName = parseContentDispositionFilename(contentDisp)
                     ?: runCatching { URLUtil.guessFileName(currentUrl.toString(), contentDisp, serverMime) }.getOrNull()
                     ?: initialName
                 val finalName = sanitizeDownloadFilename(rawName, serverMime)
                 val finalMime = resolveMimeType(finalName, serverMime)
-                val saved = conn.inputStream.use { input ->
-                    saveStreamToPublicDownloads(finalName, finalMime) { out ->
+                confirmedDownload = true
+                if (probeAttachment) {
+                    uiHandler.post {
+                        if (activeSessionGeneration.get() == sessionGen) {
+                            showDownloadStatus(
+                                AccountSessionLanguage.text("正在下载：$finalName…", "Downloading $finalName…"),
+                                canOpen = false, showDir = false, isError = false, autoHide = false,
+                            )
+                        }
+                    }
+                }
+                val saved = response.inputStream.use { input ->
+                    AndroidDownloads.save(applicationContext, finalName, finalMime) { out ->
                         copyStreamWithCheck(input, out, sessionGen)
                     }
                 }
                 onDownloadCompleted(sessionGen, saved)
             } catch (t: Throwable) {
-                onDownloadFailed(sessionGen, t.message ?: AccountSessionLanguage.text("网络下载失败", "Network download failed"))
+                if (confirmedDownload) {
+                    onDownloadFailed(sessionGen, t.message ?: AccountSessionLanguage.text("网络下载失败", "Network download failed"))
+                }
             } finally {
                 conn?.disconnect()
             }
@@ -2476,7 +2549,7 @@ class AccountWebActivity : AppCompatActivity() {
                     URLDecoder.decode(payload, "UTF-8").toByteArray(Charsets.UTF_8)
                 }
                 val finalMime = resolveMimeType(fileName, dataMime)
-                val saved = saveStreamToPublicDownloads(fileName, finalMime) { out ->
+                val saved = AndroidDownloads.save(applicationContext, fileName, finalMime) { out ->
                     out.write(bytes)
                 }
                 onDownloadCompleted(sessionGen, saved)
@@ -2516,13 +2589,19 @@ class AccountWebActivity : AppCompatActivity() {
               if (!bridge) return;
               (async () => {
                 try {
-                  const last = window.__maamLastDownload;
-                  const hintName = (last && Date.now() - last.ts < 15000 && (!last.url || last.url === blobUrl))
-                    ? (last.name || '')
-                    : '';
-                  const res = await fetch(blobUrl);
-                  if (!res.ok) throw new Error('HTTP ' + res.status);
-                  const blob = await res.blob();
+                  const pending = window.__maamBlobDownloads;
+                  const request = pending?.get(blobUrl);
+                  pending?.delete(blobUrl);
+                  const hintName = request?.name || '';
+                  let blob = request?.blob;
+                  if (!blob) {
+                    const response = await fetch(blobUrl);
+                    if (!response.ok) throw new Error('HTTP ' + response.status);
+                    blob = await response.blob();
+                  }
+                  if (blob.size > $MAX_BLOB_DOWNLOAD_BYTES) {
+                    throw new Error(${JSONObject.quote(AccountSessionLanguage.text("文件超过 256MB 大小限制", "File exceeds 256MB limit"))});
+                  }
                   const mime = blob.type || '';
                   bridge.beginBlobDownload(token, hintName, mime);
                   const chunkSize = 384 * 1024;
@@ -2634,14 +2713,24 @@ class AccountWebActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun finishBlobDownload(token: String, closeHiddenPopup: Boolean) {
-            val session = synchronized(blobLock) { activeBlobSessions.remove(token) } ?: return
+            val session = synchronized(blobLock) { activeBlobSessions.remove(token) }
+            if (closeHiddenPopup) {
+                uiHandler.post {
+                    if ((session == null || session.generation == activeSessionGeneration.get()) &&
+                        popupOverlayRoot.visibility != View.VISIBLE
+                    ) {
+                        destroyPopupWebView()
+                    }
+                }
+            }
+            if (session == null) return
             runCatching {
                 session.stream.flush()
                 session.stream.close()
             }
             if (closeHiddenPopup) {
                 uiHandler.post {
-                    if (popupOverlayRoot.visibility != View.VISIBLE) {
+                    if (session.generation == activeSessionGeneration.get() && popupOverlayRoot.visibility != View.VISIBLE) {
                         destroyPopupWebView()
                     }
                 }
@@ -2658,7 +2747,7 @@ class AccountWebActivity : AppCompatActivity() {
             downloadExecutor.execute {
                 try {
                     val saved = FileInputStream(session.tempFile).use { input ->
-                        saveStreamToPublicDownloads(finalName, finalMime) { out ->
+                        AndroidDownloads.save(applicationContext, finalName, finalMime) { out ->
                             copyStreamWithCheck(input, out, session.generation)
                         }
                     }
@@ -2678,7 +2767,7 @@ class AccountWebActivity : AppCompatActivity() {
             }
             if (closeHiddenPopup) {
                 uiHandler.post {
-                    if (popupOverlayRoot.visibility != View.VISIBLE) {
+                    if ((gen == null || gen == activeSessionGeneration.get()) && popupOverlayRoot.visibility != View.VISIBLE) {
                         destroyPopupWebView()
                     }
                 }
@@ -2720,112 +2809,12 @@ class AccountWebActivity : AppCompatActivity() {
         output.flush()
     }
 
-    private fun saveStreamToPublicDownloads(
-        filename: String,
-        mimeType: String,
-        writer: (OutputStream) -> Unit,
-    ): SavedDownloadResult {
-        val ctx = applicationContext
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val resolver = ctx.contentResolver
-            val values = ContentValues().apply {
-                put(MediaStore.Downloads.DISPLAY_NAME, filename)
-                put(MediaStore.Downloads.MIME_TYPE, mimeType)
-                put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
-                put(MediaStore.Downloads.IS_PENDING, 1)
-            }
-            val itemUri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                ?: throw IllegalStateException(AccountSessionLanguage.text("无法创建系统下载目录文件", "Unable to create file in Downloads"))
-            try {
-                resolver.openOutputStream(itemUri, "w")?.use { out ->
-                    writer(out)
-                } ?: throw IllegalStateException(AccountSessionLanguage.text("无法写入系统下载文件", "Unable to write file to Downloads"))
-                val doneValues = ContentValues().apply {
-                    put(MediaStore.Downloads.IS_PENDING, 0)
-                }
-                runCatching { resolver.update(itemUri, doneValues, null, null) }
-                val actualName = runCatching {
-                    resolver.query(itemUri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)
-                        ?.use { cursor ->
-                            if (cursor.moveToFirst()) cursor.getString(0) else null
-                        }
-                }.getOrNull()?.takeIf { it.isNotBlank() } ?: filename
-                return SavedDownloadResult(
-                    filename = actualName,
-                    mimeType = mimeType,
-                    openUri = itemUri,
-                    publicDownloads = true,
-                    fallbackDir = null,
-                )
-            } catch (t: Throwable) {
-                runCatching { resolver.delete(itemUri, null, null) }
-                throw t
-            }
-        }
-
-        val publicDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-        val tryPublic = runCatching {
-            if (!publicDir.exists()) publicDir.mkdirs()
-            val outFile = createUniqueFile(publicDir, filename)
-            try {
-                FileOutputStream(outFile).use { out -> writer(out) }
-            } catch (t: Throwable) {
-                outFile.delete()
-                throw t
-            }
-            MediaScannerConnection.scanFile(ctx, arrayOf(outFile.absolutePath), arrayOf(mimeType), null)
-            val uri = runCatching {
-                FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", outFile)
-            }.getOrNull()
-            SavedDownloadResult(
-                filename = outFile.name,
-                mimeType = mimeType,
-                openUri = uri,
-                publicDownloads = true,
-                fallbackDir = publicDir,
-            )
-        }.getOrNull()
-        if (tryPublic != null) return tryPublic
-
-        val fallbackDir = ctx.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
-            ?: File(ctx.filesDir, "Download")
-        if (!fallbackDir.exists()) fallbackDir.mkdirs()
-        val fallbackFile = createUniqueFile(fallbackDir, filename)
-        try {
-            FileOutputStream(fallbackFile).use { out -> writer(out) }
-        } catch (t: Throwable) {
-            fallbackFile.delete()
-            throw t
-        }
-        return SavedDownloadResult(
-            filename = fallbackFile.name,
-            mimeType = mimeType,
-            openUri = null,
-            publicDownloads = false,
-            fallbackDir = fallbackDir,
-        )
-    }
-
-    private fun createUniqueFile(dir: File, filename: String): File {
-        var candidate = File(dir, filename)
-        if (!candidate.exists()) return candidate
-        val dot = filename.lastIndexOf('.')
-        val stem = if (dot > 0) filename.substring(0, dot) else filename
-        val ext = if (dot > 0) filename.substring(dot) else ""
-        var counter = 1
-        while (candidate.exists() && counter < 1000) {
-            candidate = File(dir, "$stem ($counter)$ext")
-            counter += 1
-        }
-        return candidate
-    }
-
-    private fun onDownloadCompleted(sessionGen: Long, saved: SavedDownloadResult) {
+    private fun onDownloadCompleted(sessionGen: Long, saved: AndroidDownloads.Saved) {
         uiHandler.post {
             if (isFinishing || isDestroyed || sessionGen != activeSessionGeneration.get()) return@post
             lastDownloadedUri = saved.openUri
             lastDownloadedMime = saved.mimeType
-            lastDownloadedFallbackDir = saved.fallbackDir
+            lastDownloadedFallbackDir = saved.directory
             val prefix = if (saved.publicDownloads) {
                 AccountSessionLanguage.text("已保存到「下载」：", "Saved to Downloads: ")
             } else {

@@ -53,6 +53,7 @@ const APP_COMMANDS: &[&str] = &[
   "reload_account",
   "clear_account_data",
   "reveal_downloaded_file",
+  "pick_download_directory",
   "switch_account",
   "set_modal_active",
   "set_ui_zoom",
@@ -137,6 +138,27 @@ const APP_COMMANDS: &[&str] = &[
 ];
 
 fn main() {
+  if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("ios") {
+    let out_dir = std::env::var("OUT_DIR").expect("missing OUT_DIR");
+    let target = std::env::var("TARGET").expect("missing TARGET");
+    println!("cargo:rerun-if-changed=mobile-sing-box");
+    println!("cargo:rerun-if-changed=mobile-sing-box/build.sh");
+    println!("cargo:rerun-if-changed=mobile-sing-box/go.mod");
+    println!("cargo:rerun-if-changed=mobile-sing-box/go.sum");
+    println!("cargo:rerun-if-changed=mobile-sing-box/main.go");
+    println!("cargo:rerun-if-env-changed=DEVELOPER_DIR");
+    let status = std::process::Command::new("bash")
+      .args(["mobile-sing-box/build.sh", "ios", &out_dir, &target])
+      .status()
+      .expect("failed to execute the mobile sing-box build");
+    assert!(status.success(), "failed to build mobile sing-box");
+    println!("cargo:rustc-link-search=native={out_dir}");
+    println!("cargo:rustc-link-lib=static=diehao_sing_box");
+    println!("cargo:rustc-link-lib=framework=CoreFoundation");
+    println!("cargo:rustc-link-lib=framework=Security");
+    println!("cargo:rustc-link-lib=framework=SystemConfiguration");
+    println!("cargo:rustc-link-lib=resolv");
+  }
   let attributes = tauri_build::Attributes::new()
     .app_manifest(tauri_build::AppManifest::new().commands(APP_COMMANDS));
   tauri_build::try_build(attributes).expect("failed to run tauri-build");

@@ -226,6 +226,7 @@ type ModalMode =
       relayNodeIdDraft: string;
       relayManualUrlDraft: string;
       relayBypassTunDraft: boolean;
+      relayEnableIpv6Draft: boolean;
       relaySaving?: boolean;
       relayError?: string;
       relaySavedMsg?: string;
@@ -300,6 +301,8 @@ type ModalMode =
       silentSyncIntervalMins: number;
       enableProtocolTransport: boolean;
       uiZoomPercent: number;
+      downloadDirectory: string;
+      pickingDownloadDirectory?: boolean;
       replyNotificationEnabled: boolean;
       replySoundEnabled: boolean;
       replySoundPreset: string;
@@ -2033,6 +2036,7 @@ let lastDesktopNoticeText: string | null = null;
 let desktopNoticeTimer: number | undefined;
 let desktopNoticeHovering = false;
 let draggingAccountUuid: string | null = null;
+let draggingAccountProviderId: ProviderId | null = null;
 
 function clearDesktopNoticeTimer(): void {
   if (desktopNoticeTimer !== undefined) {
@@ -3143,7 +3147,7 @@ function renderDesktopContactsTab(
     modal.kind === "none" && state.conflicts.length === 0 && !busy;
 
   const sectionsHtml = enabledProviders
-    .map((p) => {
+    .map((p, pIdx) => {
       const pAccounts = state.accounts.filter((a) => a.providerId === p.id);
       const filtered = q
         ? pAccounts.filter(
@@ -3160,6 +3164,8 @@ function renderDesktopContactsTab(
       const groupKey = `provider:${p.id}`;
       const collapsed = !q && desktopCollapsedGroups.has(groupKey);
       const isSelectedProv = p.id === provider.id;
+      const canReorderProv = !q && canReorder && enabledProviders.length > 1;
+      const canReorderAccs = !q && canReorder && filtered.length > 1;
 
       return `
         <div class="wx-contact-section ${isSelectedProv ? "current-prov" : ""}">
@@ -3168,6 +3174,12 @@ function renderDesktopContactsTab(
             <span class="wx-group-logo-wrap">${renderProviderLogo(p, "wx-group-logo")}</span>
             <span class="wx-group-title">${escapeHtml(localizeProviderName(p))}</span>
             <span class="wx-group-count">${filtered.length}</span>
+            ${canReorderProv ? `
+              <div class="reorder-stack section-reorder-stack">
+                <button class="reorder-btn" data-move-provider-id="${escapeHtml(p.id)}" data-move-dir="up" title="${tHtml("上移")}" aria-label="${tHtml("上移")}" type="button" ${pIdx === 0 ? "disabled" : ""}>▲</button>
+                <button class="reorder-btn" data-move-provider-id="${escapeHtml(p.id)}" data-move-dir="down" title="${tHtml("下移")}" aria-label="${tHtml("下移")}" type="button" ${pIdx === enabledProviders.length - 1 ? "disabled" : ""}>▼</button>
+              </div>
+            ` : ""}
             ${p.isCustom ? `<button class="wx-group-add-btn danger" data-delete-custom-provider="${escapeHtml(p.id)}" title="${tHtml("删除自定义站点「{0}」", escapeHtml(localizeProviderName(p)))}" type="button">${ICON_TRASH}</button>` : ""}
             <button class="wx-group-add-btn" data-desktop-add-provider="${escapeHtml(p.id)}" title="${tHtml("新增 {0} 账号", escapeHtml(localizeProviderShortName(p)))}" type="button">${ICON_PLUS}</button>
           </div>
@@ -3179,7 +3191,7 @@ function renderDesktopContactsTab(
                     filtered.length === 0
                       ? `<div class="wx-contact-empty" data-desktop-add-provider="${escapeHtml(p.id)}">${tHtml("点击添加第一个 {0} 账号", escapeHtml(localizeProviderShortName(p)))}</div>`
                       : filtered
-                          .map((acc) => {
+                          .map((acc, aIdx) => {
                             const active = viewMode === "provider" && isSameKey(state.activeAccount, acc);
                             const switching = isSameKey(effectiveSwitchingKey(state), acc);
                             const quotaState = resolveQuotaState(acc);
@@ -3209,7 +3221,7 @@ function renderDesktopContactsTab(
                               usesNativeDirectStage(acc) ? t("⚡协议") : t("网页"),
                             ].filter(Boolean);
                             return `
-                              <div class="wx-contact-row account-row ${active ? "active" : ""} ${switching ? "switching" : ""} ${presence.state === "limited" ? "is-limited" : ""}" data-provider-id="${escapeHtml(acc.providerId)}" data-switch-uuid="${escapeHtml(acc.uuid)}" ${isSelectedProv && canReorder ? `draggable="true"` : ""}>
+                              <div class="wx-contact-row account-row ${active ? "active" : ""} ${switching ? "switching" : ""} ${presence.state === "limited" ? "is-limited" : ""}" data-provider-id="${escapeHtml(acc.providerId)}" data-switch-uuid="${escapeHtml(acc.uuid)}" ${canReorderAccs ? `draggable="true"` : ""}>
                                 <div class="wx-contact-avatar ${isAlertSub ? "warn" : ""}">
                                   ${(() => {
                                     const av = resolveAccountAvatarUrl(acc);
@@ -3225,6 +3237,12 @@ function renderDesktopContactsTab(
                                   ${renderSidebarQuotaStrip(acc, sidebarQuota)}
                                 </div>
                                 <div class="wx-row-ops row-ops">
+                                  ${canReorderAccs ? `
+                                    <div class="reorder-stack">
+                                      <button class="reorder-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-move-uuid="${escapeHtml(acc.uuid)}" data-move-dir="up" title="${tHtml("上移")}" aria-label="${tHtml("上移")}" type="button" ${aIdx === 0 ? "disabled" : ""}>▲</button>
+                                      <button class="reorder-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-move-uuid="${escapeHtml(acc.uuid)}" data-move-dir="down" title="${tHtml("下移")}" aria-label="${tHtml("下移")}" type="button" ${aIdx === filtered.length - 1 ? "disabled" : ""}>▼</button>
+                                    </div>
+                                  ` : ""}
                                   <button class="wx-row-op-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-rename-uuid="${escapeHtml(acc.uuid)}" title="${tHtml("编辑")}" type="button">${ICON_EDIT}</button>
                                   <button class="wx-row-op-btn danger" data-provider-id="${escapeHtml(acc.providerId)}" data-remove-uuid="${escapeHtml(acc.uuid)}" title="${tHtml("移除")}" type="button">${ICON_TRASH}</button>
                                 </div>
@@ -3315,10 +3333,11 @@ function renderDesktopContactsTab(
                 matchedGroups.length === 0
                   ? `<div class="wx-contact-empty" data-desktop-quick-action="create-group">${tHtml("点击发起第一个多 AI 群聊")}</div>`
                   : matchedGroups
-                      .map((g) => {
+                      .map((g, gIdx) => {
                         const active = viewMode === "groups" && state.activeGroupId === g.id;
+                        const canReorderGroups = !q && canReorder && matchedGroups.length > 1;
                         return `
-                          <div class="wx-contact-row ${active ? "active" : ""}" data-select-group-id="${escapeHtml(g.id)}">
+                          <div class="wx-contact-row group-row ${active ? "active" : ""}" data-select-group-id="${escapeHtml(g.id)}">
                             <div class="wx-contact-avatar wx-group-avatar-wrap">
                               ${renderGroupAvatarGrid(state, g, "mini")}
                             </div>
@@ -3328,6 +3347,14 @@ function renderDesktopContactsTab(
                               </div>
                               <div class="wx-contact-sub">${tHtml("{0} 个成员 · {1} 条消息", g.members.length, g.messages.length)}</div>
                             </div>
+                            ${canReorderGroups ? `
+                              <div class="wx-row-ops row-ops">
+                                <div class="reorder-stack">
+                                  <button class="reorder-btn" data-move-group-id="${escapeHtml(g.id)}" data-move-dir="up" title="${tHtml("上移")}" aria-label="${tHtml("上移")}" type="button" ${gIdx === 0 ? "disabled" : ""}>▲</button>
+                                  <button class="reorder-btn" data-move-group-id="${escapeHtml(g.id)}" data-move-dir="down" title="${tHtml("下移")}" aria-label="${tHtml("下移")}" type="button" ${gIdx === matchedGroups.length - 1 ? "disabled" : ""}>▼</button>
+                                </div>
+                              </div>
+                            ` : ""}
                           </div>
                         `;
                       })
@@ -3698,8 +3725,9 @@ function renderDesktopDetailDrawer(
   const lightweight = usesNativeDirectStage(acc);
   const presence = resolveAccountPresence(state, acc);
   const canToggleLightweight =
-    (acc.providerId === "hark" || acc.providerId === "muse") &&
-    (acc.authState === "authenticated" || Boolean(acc.lightweightChat));
+    acc.providerId === "dot" ||
+    ((acc.providerId === "hark" || acc.providerId === "muse") &&
+      (acc.authState === "authenticated" || Boolean(acc.lightweightChat)));
 
   return `
     <aside class="wx-detail-drawer">
@@ -3710,7 +3738,7 @@ function renderDesktopDetailDrawer(
             <span class="wx-drawer-name" title="${escapeHtml(localizeAccountAlias(acc.alias))}">${escapeHtml(localizeAccountAlias(acc.alias))}</span>
             <span class="wx-brand-tag">${escapeHtml(prov ? localizeProviderShortName(prov) : acc.providerId)}</span>
           </div>
-          <div class="wx-drawer-kv"><span>${tHtml("运行模式")}</span><strong>${acc.providerId === "cue" || acc.providerId === "xiaodou" || acc.providerId === "dot" ? t("⚡ 纯原生协议") : lightweight ? t("⚡ 轻量原生协议") : t("网页隔离模式")}</strong></div>
+          <div class="wx-drawer-kv"><span>${tHtml("运行模式")}</span><strong>${acc.providerId === "cue" || acc.providerId === "xiaodou" ? t("⚡ 纯原生协议") : lightweight ? t("⚡ 轻量原生协议") : t("网页隔离模式")}</strong></div>
           <div class="wx-drawer-kv"><span>${tHtml("账号状态")}</span><strong class="${presence.state === "offline" || presence.state === "limited" ? "text-warn" : ""}" title="${escapeHtml(`${presence.label}${presence.resetText ? ` (${presence.resetText})` : ""}`)}">${escapeHtml(presence.label)}${presence.resetText ? ` (${escapeHtml(presence.resetText)})` : ""}</strong></div>
           ${cookieExp ? `<div class="wx-drawer-kv"><span>Cookie</span><strong class="${cookieExp.tone === "critical" || cookieExp.tone === "expired" ? "text-warn" : ""}" title="${escapeHtml(cookieExp.tooltip)}">${escapeHtml(cookieExp.shortText)}</strong></div>` : ""}
         </div>
@@ -3761,7 +3789,7 @@ function renderDesktopDetailDrawer(
               : ""
           }
           ${
-            acc.providerId === "dot"
+            acc.providerId === "dot" && lightweight
               ? `<button id="dot-browser-login-btn" class="wx-drawer-btn" type="button" ${cueStageBusy ? "disabled" : ""}>${tHtml("重新授权登录")}</button>
                  <button id="dot-toggle-paste-btn" class="wx-drawer-btn" type="button">${tHtml("粘贴回调 / Token")}</button>
                  <button id="dot-logout-btn" class="wx-drawer-btn danger" type="button" ${cueStageBusy ? "disabled" : ""}>${tHtml("退出当前账号")}</button>`
@@ -3817,8 +3845,9 @@ function renderDesktopStageArea(
         ? t("独立代理")
         : "";
     const supportsLightweight =
-      (activeAcc.providerId === "hark" || activeAcc.providerId === "muse") &&
-      (activeAcc.authState === "authenticated" || Boolean(activeAcc.lightweightChat));
+      activeAcc.providerId === "dot" ||
+      ((activeAcc.providerId === "hark" || activeAcc.providerId === "muse") &&
+        (activeAcc.authState === "authenticated" || Boolean(activeAcc.lightweightChat)));
     const modeHtml = supportsLightweight
       ? `
         <div class="wx-mode-seg" role="group" aria-label="${tHtml("对话模式切换")}">
@@ -4579,8 +4608,11 @@ function bindChatMessageScrollTracking(): void {
         return;
       }
       delete msgEl.dataset.progScrollExpected;
+      if (msgEl.dataset.userInteracted !== "1") {
+        return;
+      }
       msgEl.dataset.userScrolled = "1";
-      const atBottom = msgEl.scrollHeight - msgEl.scrollTop - msgEl.clientHeight <= 64;
+      const atBottom = msgEl.scrollHeight - msgEl.scrollTop - msgEl.clientHeight <= 96;
       chatScrollStates[key] = {
         scrollTop: msgEl.scrollTop,
         atBottom,
@@ -4611,6 +4643,14 @@ function bindChatMessageScrollTracking(): void {
     }
     img.addEventListener("load", recordDimAndReconcile);
   });
+
+  document.querySelectorAll<HTMLVideoElement>(".group-messages video.group-media-video").forEach((video) => {
+    const onVideoMeta = () => reconcileChatScrollAfterMediaLoad(video);
+    if (video.readyState >= 1) {
+      onVideoMeta();
+    }
+    video.addEventListener("loadedmetadata", onVideoMeta);
+  });
 }
 
 function saveChatMessageScrollPositions(): void {
@@ -4620,7 +4660,7 @@ function saveChatMessageScrollPositions(): void {
     if (chatScrollStates[key] && msgEl.dataset.userScrolled !== "1") {
       return;
     }
-    const atBottom = msgEl.scrollHeight - msgEl.scrollTop - msgEl.clientHeight <= 64;
+    const atBottom = msgEl.scrollHeight - msgEl.scrollTop - msgEl.clientHeight <= 96;
     chatScrollStates[key] = {
       scrollTop: msgEl.scrollTop,
       atBottom,
@@ -5700,7 +5740,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               <div class="modal-hint">${tHtml("已加密 {0} 个账号（{1} 个含 Cookie）。{2}", exportRes.accountCount, exportRes.cookieAccountCount, exportRes.savedPath ? `<br/>${tHtml("已保存：")}<code>${escapeHtml(exportRes.savedPath)}</code>` : "")}</div>
               <div class="sync-ops-row">
                 ${exportRes.downloadId != null ? `<button id="sync-file-reveal-btn" class="mini-btn" type="button">${tHtml("打开文件位置")}</button>` : ""}
-                <button id="sync-file-download-btn" class="mini-btn" type="button">${tHtml("保存 .maam 文件")}</button>
+                ${!exportRes.savedPath ? `<button id="sync-file-download-btn" class="mini-btn" type="button">${tHtml("保存 .maam 文件")}</button>` : ""}
                 <button id="sync-file-copy-btn" class="mini-btn" type="button">${tHtml("复制密文")}</button>
               </div>
             `
@@ -5835,6 +5875,16 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
         <span class="setting-label">${tHtml("关闭主窗口时最小化到系统托盘")}</span>
         <input id="modal-tray-checkbox" class="setting-checkbox" type="checkbox" ${modal.minimizeToTray ? "checked" : ""} ${saving ? "disabled" : ""} />
       </label>
+      <div class="setting-field">
+        <div class="setting-field-head">
+          <label class="modal-desc" for="modal-download-directory">${tHtml("文件下载位置")}</label>
+        </div>
+        <input id="modal-download-directory" class="modal-input" readonly value="${escapeHtml(modal.downloadDirectory || t("系统默认下载目录"))}" />
+        <div class="preset-chips">
+          <button id="modal-pick-download-directory" class="btn mini-test-btn" type="button" ${saving || modal.pickingDownloadDirectory ? "disabled" : ""}>${tHtml("选择文件夹")}</button>
+          <button id="modal-reset-download-directory" class="btn mini-test-btn" type="button" ${saving || modal.pickingDownloadDirectory || !modal.downloadDirectory ? "disabled" : ""}>${tHtml("恢复默认")}</button>
+        </div>
+      </div>
       <div class="setting-field">
         <div class="setting-field-head">
           <label class="modal-desc" for="modal-shortcut-input">${tHtml("全局呼出 / 隐藏快捷键")}</label>
@@ -6204,9 +6254,9 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                   </div>
                 `
                 : `
-                  <label class="modal-desc" for="modal-proxy-input">${tHtml("独立代理（HTTP / SOCKS5，留空使用系统网络）")}</label>
+                  <label class="modal-desc" for="modal-proxy-input">${tHtml("独立代理（HTTP / HTTPS / SOCKS5，留空使用系统网络）")}</label>
                   <div class="proxy-input-row">
-                    <input id="modal-proxy-input" class="modal-input" maxlength="512" placeholder="${tHtml("http://127.0.0.1:7890 或 socks5://user:pass@ip:port")}" value="${escapeHtml(modal.proxyDraft)}" autocomplete="off" spellcheck="false" ${saving ? "disabled" : ""} />
+                    <input id="modal-proxy-input" class="modal-input" maxlength="512" placeholder="${tHtml("http:// / https:// / socks5://user:pass@ip:port")}" value="${escapeHtml(modal.proxyDraft)}" autocomplete="off" spellcheck="false" ${saving ? "disabled" : ""} />
                     ${!creating && hasSessionTemplate ? `<button id="proxy-rotate-session-btn" class="btn mini-test-btn" type="button" ${saving || proxyTesting || proxyRotating ? "disabled" : ""}>${proxyRotating ? t("切换中...") : t("换 IP")}</button>` : ""}
                     <button id="proxy-test-btn" class="btn mini-test-btn" type="button" ${saving || proxyTesting || proxyRotating ? "disabled" : ""}>${proxyTesting ? t("探测中...") : t("测速查IP")}</button>
                   </div>
@@ -6257,7 +6307,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             <input id="modal-browser-user-agent-input" class="modal-input" maxlength="512" value="${escapeHtml(modal.browserUserAgentDraft ?? "")}" autocomplete="off" spellcheck="false" ${saving ? "disabled" : ""} />
             <div class="modal-hint">${tHtml("仅用于本机此账号的内嵌 Muse 网页，修改后会重新加载网页。")}</div>
           ` : ""}
-          ${!creating && (currentAcc?.providerId === "hark" || currentAcc?.providerId === "muse") ? `
+          ${!creating && (currentAcc?.providerId === "hark" || currentAcc?.providerId === "muse" || (currentAcc?.providerId === "dot" && !isMobilePlatform(platform))) ? `
             <label class="modal-check-row">
               <input id="modal-lightweight-toggle" class="setting-checkbox" type="checkbox" ${modal.lightweightChat ? "checked" : ""} ${saving ? "disabled" : ""} />
               <span>${tHtml("原生轻量单聊模式（直接用协议卡片对话并释放右侧 WebView 内存；遇到授权确认或复杂网页操作时可随时切回网页端）")}</span>
@@ -6756,7 +6806,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     const poolAccounts = state.accounts;
     const providerMap = new Map(state.providers.map((p) => [p.id, localizeProviderShortName(p)]));
     const isDesktop = !isMobilePlatform(platform);
-    const activeTab: "sub" | "manual" = isDesktop ? ppModal.sourceTab : "manual";
+    const activeTab = ppModal.sourceTab;
     const testTargetProviderId = resolveProxyPoolTestProviderId(
       ppModal.selectedAccounts,
       provider.id,
@@ -6865,7 +6915,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                         : `
                           <div>
                             <label class="modal-desc" for="relay-manual-url-input">${tHtml("手填节点地址")}</label>
-                            <input id="relay-manual-url-input" class="modal-input" maxlength="512" placeholder="http://127.0.0.1:7890 / socks5://..." value="${escapeHtml(ppModal.relayManualUrlDraft)}" autocomplete="off" spellcheck="false" ${relayBusy ? "disabled" : ""} />
+                            <input id="relay-manual-url-input" class="modal-input" maxlength="512" placeholder="http:// / https:// / socks5://..." value="${escapeHtml(ppModal.relayManualUrlDraft)}" autocomplete="off" spellcheck="false" ${relayBusy ? "disabled" : ""} />
                           </div>
                         `
                     }
@@ -6873,6 +6923,10 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                   <label class="pool-bypass-tun-row" style="margin-top:0">
                     <input id="relay-bypass-tun-checkbox" type="checkbox" ${ppModal.relayBypassTunDraft ? "checked" : ""} ${relayBusy ? "disabled" : ""} />
                     <span>${tHtml("绕过系统 TUN 直连节点（避免与小火箭/Clash 双层代理）")}</span>
+                  </label>
+                  <label class="pool-bypass-tun-row" style="margin-top:0">
+                    <input id="relay-enable-ipv6-checkbox" type="checkbox" ${ppModal.relayEnableIpv6Draft ? "checked" : ""} ${relayBusy ? "disabled" : ""} />
+                    <span>${tHtml("开启 IPv6 双栈支持（允许节点与 DNS 解析 IPv6）")}</span>
                   </label>
                   ${ppModal.relayError ? `<div class="update-error-box" role="alert">${escapeHtml(tBackend(ppModal.relayError))}</div>` : ""}
                   ${ppModal.relaySavedMsg ? `<div class="relay-proxy-status">${escapeHtml(tBackend(ppModal.relaySavedMsg))}</div>` : ""}
@@ -6895,16 +6949,10 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               <input id="pool-name-input" class="modal-input" maxlength="40" placeholder="${tHtml("例如：美西住宅池")}" value="${escapeHtml(ppModal.nameDraft)}" ${saving ? "disabled" : ""} />
               <div class="pool-source-box">
                 <div class="pool-source-header">
-                  ${
-                    isDesktop
-                      ? `
-                        <div class="pool-source-tabs" role="tablist">
-                          <button class="pool-source-tab ${activeTab === "sub" ? "active" : ""}" data-pool-source-tab="sub" type="button" role="tab" aria-selected="${activeTab === "sub"}" ${busyPool ? "disabled" : ""}>${tHtml("订阅节点")} <span>(${enabledSubCount})</span></button>
-                          <button class="pool-source-tab ${activeTab === "manual" ? "active" : ""}" data-pool-source-tab="manual" type="button" role="tab" aria-selected="${activeTab === "manual"}" ${busyPool ? "disabled" : ""}>${tHtml("手动节点")} <span id="pool-manual-count">(${manualCount})</span></button>
-                        </div>
-                      `
-                      : `<span class="modal-desc">${tHtml("手动节点列表（HTTP / SOCKS5）")}</span>`
-                  }
+                  <div class="pool-source-tabs" role="tablist">
+                    <button class="pool-source-tab ${activeTab === "sub" ? "active" : ""}" data-pool-source-tab="sub" type="button" role="tab" aria-selected="${activeTab === "sub"}" ${busyPool ? "disabled" : ""}>${tHtml("订阅节点")} <span>(${enabledSubCount})</span></button>
+                    <button class="pool-source-tab ${activeTab === "manual" ? "active" : ""}" data-pool-source-tab="manual" type="button" role="tab" aria-selected="${activeTab === "manual"}" ${busyPool ? "disabled" : ""}>${tHtml("手动节点")} <span id="pool-manual-count">(${manualCount})</span></button>
+                  </div>
                   <button id="pool-test-btn" class="btn mini-test-btn" type="button" title="${escapeHtml(t("按「{0}」入口真实测速", testTargetShortName))}" ${busyPool ? "disabled" : ""}>${testing ? t("测速中...") : t("测速")}</button>
                 </div>
                 ${
@@ -6952,7 +7000,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                       }
                     `
                     : `
-                      <textarea id="pool-proxies-input" class="modal-input pool-textarea" rows="4" placeholder="http://{account}:TOKEN@127.0.0.1:2260&#10;http://127.0.0.1:17891-17895&#10;socks5://user:pass@1.2.3.4:1080" spellcheck="false" ${saving ? "disabled" : ""}>${escapeHtml(ppModal.proxiesDraft)}</textarea>
+                      <textarea id="pool-proxies-input" class="modal-input pool-textarea" rows="4" placeholder="http://{account}:TOKEN@127.0.0.1:2260&#10;https://user:pass@proxy.example.com:8443&#10;http://127.0.0.1:17891-17895&#10;socks5://user:pass@1.2.3.4:1080" spellcheck="false" ${saving ? "disabled" : ""}>${escapeHtml(ppModal.proxiesDraft)}</textarea>
                       <div class="modal-hint">${tHtml("支持纯动态入口（如 socks5://user:pass@host:1000）及模板占位符：{0}（按账号粘性会话，可一键换 IP）、{1}（按连接随机换 IP）", "<code>{session}</code>", "<code>{rand}</code>")}</div>
                       ${
                         ppModal.testResults && ppModal.testResults.length > 0
@@ -6978,10 +7026,13 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                     `<button class="preset-chip" data-pool-timezone-preset="${escapeHtml(p.value)}" type="button" ${saving ? "disabled" : ""}>${escapeHtml(t(p.label))}</button>`
                 ).join("")}
               </div>
-              <label class="pool-bypass-tun-row">
+              ${isDesktop ? `<label class="pool-bypass-tun-row">
                 <input id="pool-bypass-tun-checkbox" type="checkbox" ${ppModal.bypassTunDraft ? "checked" : ""} ${saving ? "disabled" : ""} />
                 <span>${tHtml("绕过系统 TUN 直连节点（避免与小火箭/Clash 双层代理）")}</span>
-              </label>
+              </label>` : `<label class="pool-bypass-tun-row">
+                <input id="pool-enable-ipv6-checkbox" type="checkbox" ${ppModal.relayEnableIpv6Draft ? "checked" : ""} ${saving ? "disabled" : ""} />
+                <span>${tHtml("开启 IPv6 双栈支持（允许节点与 DNS 解析 IPv6）")}</span>
+              </label>`}
               <label class="pool-bypass-tun-row">
                 <input id="pool-dynamic-rotating-checkbox" type="checkbox" ${ppModal.dynamicRotatingDraft ? "checked" : ""} ${saving ? "disabled" : ""} />
                 <span>${tHtml("动态轮换模式（按请求/连接自动换 IP，适配住宅动态代理；同代理保活不冲突）")}</span>
@@ -7793,8 +7844,8 @@ function renderAccountRowHtml(
         <div class="row-ops">
           ${canReorder ? `
             <div class="reorder-stack">
-              <button class="reorder-btn" data-move-uuid="${escapeHtml(acc.uuid)}" data-move-dir="up" title="${tHtml("上移")}" aria-label="${tHtml("上移")}" type="button" ${idx === 0 ? "disabled" : ""}>▲</button>
-              <button class="reorder-btn" data-move-uuid="${escapeHtml(acc.uuid)}" data-move-dir="down" title="${tHtml("下移")}" aria-label="${tHtml("下移")}" type="button" ${idx === totalCount - 1 ? "disabled" : ""}>▼</button>
+              <button class="reorder-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-move-uuid="${escapeHtml(acc.uuid)}" data-move-dir="up" title="${tHtml("上移")}" aria-label="${tHtml("上移")}" type="button" ${idx === 0 ? "disabled" : ""}>▲</button>
+              <button class="reorder-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-move-uuid="${escapeHtml(acc.uuid)}" data-move-dir="down" title="${tHtml("下移")}" aria-label="${tHtml("下移")}" type="button" ${idx === totalCount - 1 ? "disabled" : ""}>▼</button>
             </div>
           ` : ""}
           ${!isMobile ? `
@@ -8176,9 +8227,10 @@ function renderMobileContactsTab(state: ManagerSnapshot): string {
                 filteredGroups.length === 0
                   ? `<div class="qq-empty-hint">${query ? t("无匹配群聊") : t("暂无群聊，点击右侧 + 创建")}</div>`
                   : filteredGroups
-                      .map((g) => {
+                      .map((g, gIdx) => {
                         const active = state.activeGroupId === g.id;
                         const hasNeedsAuth = groupHasNeedsAuth(g);
+                        const canReorderMobGroups = !query && filteredGroups.length > 1;
                         const avatarStack = g.members
                           .slice(0, 3)
                           .map((m) => {
@@ -8205,6 +8257,12 @@ function renderMobileContactsTab(state: ManagerSnapshot): string {
                               </div>
                             </div>
                             <div class="row-ops">
+                              ${canReorderMobGroups ? `
+                                <div class="reorder-stack">
+                                  <button class="reorder-btn" data-move-group-id="${escapeHtml(g.id)}" data-move-dir="up" title="${tHtml("上移")}" aria-label="${tHtml("上移")}" type="button" ${gIdx === 0 ? "disabled" : ""}>▲</button>
+                                  <button class="reorder-btn" data-move-group-id="${escapeHtml(g.id)}" data-move-dir="down" title="${tHtml("下移")}" aria-label="${tHtml("下移")}" type="button" ${gIdx === filteredGroups.length - 1 ? "disabled" : ""}>▼</button>
+                                </div>
+                              ` : ""}
                               <button class="action-icon-btn" data-edit-group-id="${escapeHtml(g.id)}" title="${tHtml("编辑群成员与名称")}" type="button">${ICON_EDIT}</button>
                               <button class="action-icon-btn danger" data-delete-group-id="${escapeHtml(g.id)}" title="${tHtml("删除群聊")}" type="button">${ICON_TRASH}</button>
                             </div>
@@ -8219,7 +8277,7 @@ function renderMobileContactsTab(state: ManagerSnapshot): string {
   `;
 
   const providerSectionsHtml = enabledProviders
-    .map((p) => {
+    .map((p, pIdx) => {
       const groupKey = `provider:${p.id}`;
       const allProviderAccs = state.accounts.filter((a) => a.providerId === p.id);
       const filteredAccs = query
@@ -8234,6 +8292,8 @@ function renderMobileContactsTab(state: ManagerSnapshot): string {
       const authedCount = allProviderAccs.filter((a) => a.authState === "authenticated").length;
       const countText =
         allProviderAccs.length > 0 ? `${authedCount}/${allProviderAccs.length}` : "0";
+      const canReorderMobProv = !query && enabledProviders.length > 1;
+      const canReorderMobAccs = !query && state.conflicts.length === 0 && filteredAccs.length > 1;
       return `
         <div class="qq-section">
           <div class="qq-section-head" data-toggle-qq-group="${escapeHtml(groupKey)}">
@@ -8241,6 +8301,12 @@ function renderMobileContactsTab(state: ManagerSnapshot): string {
             <span class="qq-section-logo">${renderProviderLogo(p, "qq-logo-img")}</span>
             <span class="qq-section-title">${escapeHtml(localizeProviderName(p))}</span>
             <span class="qq-section-count">${countText}</span>
+            ${canReorderMobProv ? `
+              <div class="reorder-stack section-reorder-stack">
+                <button class="reorder-btn" data-move-provider-id="${escapeHtml(p.id)}" data-move-dir="up" title="${tHtml("上移")}" aria-label="${tHtml("上移")}" type="button" ${pIdx === 0 ? "disabled" : ""}>▲</button>
+                <button class="reorder-btn" data-move-provider-id="${escapeHtml(p.id)}" data-move-dir="down" title="${tHtml("下移")}" aria-label="${tHtml("下移")}" type="button" ${pIdx === enabledProviders.length - 1 ? "disabled" : ""}>▼</button>
+              </div>
+            ` : ""}
             ${p.isCustom ? `<button class="qq-head-add-btn danger" data-delete-custom-provider="${escapeHtml(p.id)}" type="button" title="${tHtml("删除自定义站点")}">${ICON_TRASH}</button>` : ""}
             <button class="qq-head-add-btn" data-quick-add-provider="${escapeHtml(p.id)}" type="button" title="${tHtml("新增 {0} 账号", escapeHtml(localizeProviderShortName(p)))}" aria-label="${tHtml("新增账号")}">${ICON_PLUS}</button>
           </div>
@@ -8260,7 +8326,7 @@ function renderMobileContactsTab(state: ManagerSnapshot): string {
                               filteredAccs.length,
                               true,
                               false,
-                              false,
+                              canReorderMobAccs,
                               false
                             )
                           )
@@ -8527,12 +8593,10 @@ function renderDownloadToast(): string {
 
 function usesNativeDirectStage(acc: AccountRecord | undefined): boolean {
   if (!acc) return false;
-  if (acc.providerId === "xiaodou" || acc.providerId === "dot") return true;
+  if (acc.providerId === "cue" || acc.providerId === "xiaodou") return true;
+  if (acc.providerId === "dot") return Boolean(acc.lightweightChat) || isMobilePlatform(snapshot?.platform);
   if (acc.authState !== "authenticated") return false;
-  return (
-    acc.providerId === "cue" ||
-    ((acc.providerId === "hark" || acc.providerId === "muse") && Boolean(acc.lightweightChat))
-  );
+  return (acc.providerId === "hark" || acc.providerId === "muse") && Boolean(acc.lightweightChat);
 }
 
 type DirectShellConfig = {
@@ -9087,6 +9151,7 @@ function renderNativeDirectStageCard(
   const isXiaodou = acc.providerId === "xiaodou";
   const isDot = acc.providerId === "dot";
   const isPureNative = isCue || isXiaodou || isDot;
+  const canSwitchWebView = !isPureNative || (isDot && !isMobilePlatform(state.platform));
   const supportsNativeSheet =
     state.platform === "macos" ||
     state.platform === "windows" ||
@@ -9190,7 +9255,7 @@ function renderNativeDirectStageCard(
     `;
     const presence = resolveAccountPresence(state, acc);
     const presenceDotHtml = `<span class="wx-hdr-presence ${presence.state}" title="${escapeHtml(presence.label)}"></span>`;
-    const modeSegHtml = isPureNative
+    const modeSegHtml = !canSwitchWebView
       ? `<span class="wx-stage-mode-pill proto" title="${tHtml("{0} 原生协议通道", isCue ? "Cue" : isDot ? "Dot" : t("小豆"))}">${tHtml("⚡ 原生协议")}</span>`
       : `
         <div class="wx-mode-seg" role="group" aria-label="${tHtml("对话模式切换")}">
@@ -9318,7 +9383,7 @@ function renderNativeDirectStageCard(
             ? t("已通过 OpenAI 官方 OAuth 授权直连 ChatGPT Dot，支持实时流式单聊与多 AI 群聊协同；无需打开网页。")
             : t("当前已关闭右侧网页视图以节省内存并避免跳转遮挡；涉及授权确认或复杂网页操作时，可随时点击右上角「切回网页端」。"),
       isModal,
-      canSwitchWebView: !isPureNative,
+      canSwitchWebView,
       logoutBtnHtml: isDesktopBar
         ? ""
         : isCue
@@ -9366,6 +9431,7 @@ function renderNativeDirectStageCard(
               : `<button id="dot-browser-login-btn" class="btn primary" type="button" ${cueStageBusy ? "disabled" : ""}>${cueStageBusy ? t("正在发起授权...") : t("打开系统浏览器授权登录")}</button>
                  <button id="dot-toggle-paste-btn" class="btn" type="button">${tHtml("手动粘贴回调 / Token")}</button>`
           }
+          ${canSwitchWebView ? `<button class="btn" data-provider-id="${escapeHtml(acc.providerId)}" data-toggle-lightweight-uuid="${escapeHtml(acc.uuid)}" data-lightweight-enabled="1" type="button">${tHtml("切换网页隔离模式")}</button>` : ""}
         </div>
         ${isWaiting && !dotShowManualPaste ? `<div class="cue-stage-actions"><button id="dot-toggle-paste-btn" class="mini-link-btn" type="button">${tHtml("浏览器未自动跳回？手动粘贴回调链接 / Token")}</button></div>` : ""}
         ${dotPasteSection}
@@ -9562,8 +9628,7 @@ function renderRightStage(state: ManagerSnapshot, provider: ProviderInfo): strin
               <div class="progress-track"><div class="progress-bar"></div></div>
               ${cueStageError ? `<div class="update-error-box" role="alert">${escapeHtml(tBackend(cueStageError))}</div>` : ""}
               <div class="cue-stage-actions">
-                <button id="cue-cancel-waiting-btn" class="btn primary" type="button" ${cueStageBusy ? "disabled" : ""}>${tHtml("返回登录页")}</button>
-                <button id="cue-browser-login-btn" class="btn" type="button" ${cueStageBusy ? "disabled" : ""}>${tHtml("重新打开默认浏览器")}</button>
+                <button id="cue-cancel-waiting-btn" class="btn primary" type="button">${tHtml("返回登录页")}</button>
                 <button id="cue-toggle-paste-btn" class="btn" type="button">${tHtml("粘贴 Token")}</button>
               </div>
               ${
@@ -9587,6 +9652,7 @@ function renderRightStage(state: ManagerSnapshot, provider: ProviderInfo): strin
           </main>
         `;
       }
+      return `<main class="right-placeholder">${renderNativeDirectStageCard(state, provider, activeCue, false)}</main>`;
     }
   }
 
@@ -9636,7 +9702,7 @@ function renderRightStage(state: ManagerSnapshot, provider: ProviderInfo): strin
     const activeDot = state.accounts.find(
       (a) => a.providerId === "dot" && a.uuid === state.activeAccount?.uuid
     );
-    if (activeDot) {
+    if (activeDot && usesNativeDirectStage(activeDot)) {
       if (activeDot.authState === "authenticated") {
         return renderNativeDirectStageCard(state, provider, activeDot, false);
       }
@@ -10906,7 +10972,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
               class="group-chat-input"
               rows="${isMobilePlatform(state.platform) ? 1 : 2}"
               maxlength="4000"
-              placeholder="${isMobilePlatform(state.platform) ? t("输入消息，@ 点名，/ 调出模板…") : t("输入消息，输入 @ 可点名成员，输入 / 可调出提示词模板（Enter 发送，Shift+Enter 换行）")}"
+              placeholder="${isMobilePlatform(state.platform) ? t("输入消息，@ 点名…") : t("输入消息，输入 @ 可点名成员，输入 / 可调出提示词模板（Enter 发送，Shift+Enter 换行）")}"
             >${escapeHtml(draftVal)}</textarea>
             <button id="group-send-btn" class="btn primary group-send-btn" type="button" ${groupSending ? "disabled" : ""}>${groupSending ? t("发送中…") : t("发送")}</button>
           </div>
@@ -11244,7 +11310,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   });
 
   document.querySelectorAll<HTMLElement>("[data-toggle-qq-group]").forEach((head) => {
-    head.addEventListener("click", () => {
+    head.addEventListener("click", (ev) => {
+      if ((ev.target as HTMLElement | null)?.closest(".reorder-stack")) return;
       const groupKey = head.dataset.toggleQqGroup;
       if (!groupKey) return;
       if (mobileCollapsedGroups.has(groupKey)) {
@@ -11434,7 +11501,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   });
 
   document.querySelectorAll<HTMLElement>("[data-toggle-desktop-group]").forEach((head) => {
-    head.addEventListener("click", () => {
+    head.addEventListener("click", (ev) => {
+      if ((ev.target as HTMLElement | null)?.closest(".reorder-stack")) return;
       const groupKey = head.dataset.toggleDesktopGroup;
       if (!groupKey) return;
       toggleDesktopCollapsedGroup(groupKey);
@@ -11813,7 +11881,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   });
 
   document.querySelectorAll<HTMLElement>("[data-select-group-id]").forEach((row) => {
-    row.addEventListener("click", async () => {
+    row.addEventListener("click", async (ev) => {
+      if ((ev.target as HTMLElement | null)?.closest(".reorder-stack")) return;
       if (modal.kind !== "none") return;
       const gid = row.dataset.selectGroupId;
       if (!gid) return;
@@ -12013,7 +12082,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           cacheFile,
           suggestedName,
         });
-        showInlineNotice(t("已保存到下载目录：{0}", savedPath));
+        showInlineNotice(t("已保存：{0}", savedPath));
       } catch (err) {
         showInlineNotice(String(err));
       }
@@ -12997,6 +13066,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       silentSyncIntervalMins: state.settings.silentSyncIntervalMins ?? 15,
       enableProtocolTransport: state.settings.enableProtocolTransport ?? true,
       uiZoomPercent: clampUiZoomPercent(state.settings.uiZoomPercent),
+      downloadDirectory: state.settings.downloadDirectory ?? "",
       replyNotificationEnabled: state.settings.replyNotificationEnabled ?? true,
       replySoundEnabled: state.settings.replySoundEnabled ?? true,
       replySoundPreset: resolveReplySoundPreset(state.settings.replySoundPreset).id,
@@ -13071,6 +13141,31 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     void syncNativeLanguage();
     rerenderPreservingScroll();
     document.querySelector<HTMLSelectElement>("#modal-language-select")?.focus({ preventScroll: true });
+  });
+
+  document.querySelector("#modal-pick-download-directory")?.addEventListener("click", async () => {
+    const currentModal = modal;
+    if (currentModal.kind !== "settings" || currentModal.saving || currentModal.pickingDownloadDirectory) return;
+    currentModal.pickingDownloadDirectory = true;
+    currentModal.error = undefined;
+    rerenderPreservingScroll();
+    try {
+      const directory = await invoke<string | null>("pick_download_directory", {
+        currentDirectory: currentModal.downloadDirectory || null,
+      });
+      if (directory) currentModal.downloadDirectory = directory;
+    } catch (err) {
+      currentModal.error = String(err);
+    } finally {
+      currentModal.pickingDownloadDirectory = false;
+      if (modal === currentModal) rerenderPreservingScroll();
+    }
+  });
+  document.querySelector("#modal-reset-download-directory")?.addEventListener("click", () => {
+    if (modal.kind !== "settings" || modal.saving || modal.pickingDownloadDirectory) return;
+    modal.downloadDirectory = "";
+    modal.error = undefined;
+    rerenderPreservingScroll();
   });
 
   const syncZoomControlsDom = (zoomVal: number) => {
@@ -14183,7 +14278,6 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   });
 
   const defaultProxyPoolSourceTab = (pool?: ProxyPool): "sub" | "manual" => {
-    if (isMobilePlatform(state.platform)) return "manual";
     if (!pool) return "sub";
     const hasSub =
       (pool.subscriptionNodes?.length ?? 0) > 0 || Boolean(pool.subscriptionUrl?.trim());
@@ -14218,6 +14312,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       relayNodeIdDraft: relayCfg?.nodeId ?? "",
       relayManualUrlDraft: relayCfg?.manualUrl ?? "",
       relayBypassTunDraft: relayCfg?.bypassTun ?? true,
+      relayEnableIpv6Draft: Boolean(relayCfg?.enableIpv6),
     });
   };
 
@@ -14258,6 +14353,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       modal.relayError = undefined;
       modal.relaySavedMsg = undefined;
     });
+    document.querySelector<HTMLInputElement>("#relay-enable-ipv6-checkbox")?.addEventListener("change", (ev) => {
+      if (modal.kind !== "proxy-pool" || modal.relaySaving) return;
+      modal.relayEnableIpv6Draft = (ev.currentTarget as HTMLInputElement).checked;
+      modal.relayError = undefined;
+      modal.relaySavedMsg = undefined;
+    });
     document.querySelector("#relay-save-btn")?.addEventListener("click", async () => {
       const cur = modal;
       if (cur.kind !== "proxy-pool" || cur.relaySaving) return;
@@ -14272,6 +14373,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           nodeId: cur.relayPoolIdDraft.trim() ? (cur.relayNodeIdDraft.trim() || null) : null,
           manualUrl: cur.relayPoolIdDraft.trim() ? null : (cur.relayManualUrlDraft.trim() || null),
           bypassTun: cur.relayBypassTunDraft,
+          enableIpv6: cur.relayEnableIpv6Draft,
         });
         snapshot = nextState;
         if (modal === cur) {
@@ -14315,6 +14417,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           relayNodeIdDraft: modal.relayNodeIdDraft,
           relayManualUrlDraft: modal.relayManualUrlDraft,
           relayBypassTunDraft: modal.relayBypassTunDraft,
+          relayEnableIpv6Draft: modal.relayEnableIpv6Draft,
           relaySavedMsg: modal.relaySavedMsg,
         };
         render();
@@ -14341,6 +14444,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         relayNodeIdDraft: modal.relayNodeIdDraft,
         relayManualUrlDraft: modal.relayManualUrlDraft,
         relayBypassTunDraft: modal.relayBypassTunDraft,
+        relayEnableIpv6Draft: modal.relayEnableIpv6Draft,
         relaySavedMsg: modal.relaySavedMsg,
       };
       render();
@@ -14385,7 +14489,18 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       cur.error = undefined;
       render();
       try {
-        const fetched = await invoke<SubscriptionNode[]>("fetch_subscription_nodes", { source });
+        let timerId: ReturnType<typeof setTimeout> | undefined;
+        const fetched = await Promise.race([
+          invoke<SubscriptionNode[]>("fetch_subscription_nodes", { source }),
+          new Promise<never>((_, reject) => {
+            timerId = setTimeout(
+              () => reject(new Error(t("拉取订阅超时（30秒），请检查网络或订阅链接"))),
+              30000
+            );
+          }),
+        ]).finally(() => {
+          if (timerId !== undefined) clearTimeout(timerId);
+        });
         const terms = cur.subFilterDraft
           .split(/[|,，\s]+/)
           .map((s) => s.trim().toLowerCase())
@@ -14498,6 +14613,13 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         }
       });
     document
+      .querySelector<HTMLInputElement>("#pool-enable-ipv6-checkbox")
+      ?.addEventListener("change", (e) => {
+        if (modal.kind === "proxy-pool") {
+          modal.relayEnableIpv6Draft = (e.currentTarget as HTMLInputElement).checked;
+        }
+      });
+    document
       .querySelector<HTMLInputElement>("#pool-dynamic-rotating-checkbox")
       ?.addEventListener("change", (e) => {
         if (modal.kind === "proxy-pool") {
@@ -14555,7 +14677,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     document.querySelector("#pool-test-btn")?.addEventListener("click", async () => {
       const cur = modal;
       if (cur.kind !== "proxy-pool" || cur.testing || cur.subFetching) return;
-      const targetTab: "sub" | "manual" = isMobilePlatform(state.platform) ? "manual" : cur.sourceTab;
+      const targetTab = cur.sourceTab;
       if (targetTab === "sub") {
         if (!cur.subNodes.some((n) => n.enabled)) {
           cur.subError = t("请先勾选至少 1 个订阅节点");
@@ -14592,6 +14714,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             rawProxies: [],
             subscriptionNodes: cur.subNodes,
             bypassTun: cur.bypassTunDraft,
+            enableIpv6: cur.relayEnableIpv6Draft,
           });
           if (modal === cur) {
             const nextMap: Record<string, ProxyPoolSubLatency> = {};
@@ -14613,6 +14736,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             rawProxies: lines,
             subscriptionNodes: null,
             bypassTun: cur.bypassTunDraft,
+            enableIpv6: cur.relayEnableIpv6Draft,
           });
           if (modal === cur) {
             cur.testResults = res;
@@ -15143,12 +15267,16 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       rerenderPreservingScroll();
     });
 
-    document.querySelector("#cue-cancel-waiting-btn")?.addEventListener("click", () => {
-      void runCueStageAction(async () => {
+    document.querySelector("#cue-cancel-waiting-btn")?.addEventListener("click", async () => {
+      try {
         snapshot = await invoke<ManagerSnapshot>("cancel_cue_browser_waiting", {
           uuid: activeCueUuid,
         });
-      });
+        cueStageError = "";
+      } catch (err) {
+        cueStageError = String(err);
+      }
+      rerenderPreservingScroll();
     });
 
     document.querySelector("#cue-toggle-paste-btn-close")?.addEventListener("click", () => {
@@ -15786,6 +15914,45 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
   });
 
+  document.querySelectorAll<HTMLButtonElement>("[data-move-provider-id]").forEach((btn) => {
+    btn.addEventListener("click", async (ev) => {
+      ev.stopPropagation();
+      if (modal.kind !== "none" || state.conflicts.length > 0) return;
+      const pid = btn.dataset.moveProviderId;
+      const dir = btn.dataset.moveDir;
+      if (!pid || (dir !== "up" && dir !== "down")) return;
+      const enabledIds = state.providers.filter((p) => p.enabled).map((p) => p.id);
+      const disabledIds = state.providers.filter((p) => !p.enabled).map((p) => p.id);
+      const idx = enabledIds.indexOf(pid as ProviderId);
+      if (idx === -1) return;
+      const targetIdx = dir === "up" ? idx - 1 : idx + 1;
+      if (targetIdx < 0 || targetIdx >= enabledIds.length) return;
+      [enabledIds[idx], enabledIds[targetIdx]] = [enabledIds[targetIdx], enabledIds[idx]];
+      await callCommand("reorder_providers", {
+        orderedProviderIds: [...enabledIds, ...disabledIds],
+      });
+    });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-move-group-id]").forEach((btn) => {
+    btn.addEventListener("click", async (ev) => {
+      ev.stopPropagation();
+      if (modal.kind !== "none" || state.conflicts.length > 0) return;
+      const gid = btn.dataset.moveGroupId;
+      const dir = btn.dataset.moveDir;
+      if (!gid || (dir !== "up" && dir !== "down")) return;
+      const ordered = state.groupChats.map((g) => g.id);
+      const idx = ordered.indexOf(gid);
+      if (idx === -1) return;
+      const targetIdx = dir === "up" ? idx - 1 : idx + 1;
+      if (targetIdx < 0 || targetIdx >= ordered.length) return;
+      [ordered[idx], ordered[targetIdx]] = [ordered[targetIdx], ordered[idx]];
+      await callCommand("reorder_group_chats", {
+        orderedGroupIds: ordered,
+      });
+    });
+  });
+
   document.querySelectorAll<HTMLButtonElement>("[data-move-uuid]").forEach((btn) => {
     btn.addEventListener("click", async (ev) => {
       ev.stopPropagation();
@@ -15793,8 +15960,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const uuid = btn.dataset.moveUuid;
       const dir = btn.dataset.moveDir;
       if (!uuid || (dir !== "up" && dir !== "down")) return;
+      const targetPid = resolveElementProviderId(btn, provider.id);
       const ordered = state.accounts
-        .filter((a) => a.providerId === provider.id)
+        .filter((a) => a.providerId === targetPid)
         .map((a) => a.uuid);
       const idx = ordered.indexOf(uuid);
       if (idx === -1) return;
@@ -15802,7 +15970,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       if (targetIdx < 0 || targetIdx >= ordered.length) return;
       [ordered[idx], ordered[targetIdx]] = [ordered[targetIdx], ordered[idx]];
       await callCommand("reorder_accounts", {
-        providerId: provider.id,
+        providerId: targetPid,
         orderedUuids: ordered,
       });
     });
@@ -15826,6 +15994,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         return;
       }
       draggingAccountUuid = uuid;
+      draggingAccountProviderId = resolveElementProviderId(row, provider.id);
       if (ev.dataTransfer) {
         ev.dataTransfer.effectAllowed = "move";
         ev.dataTransfer.setData("text/plain", uuid);
@@ -15834,9 +16003,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
 
     row.addEventListener("dragover", (ev) => {
-      if (!draggingAccountUuid) return;
+      if (!draggingAccountUuid || !draggingAccountProviderId) return;
       const targetUuid = row.dataset.switchUuid;
-      if (!targetUuid || targetUuid === draggingAccountUuid) return;
+      const targetPid = resolveElementProviderId(row, provider.id);
+      if (!targetUuid || targetUuid === draggingAccountUuid || targetPid !== draggingAccountProviderId) return;
       ev.preventDefault();
       if (ev.dataTransfer) {
         ev.dataTransfer.dropEffect = "move";
@@ -15853,16 +16023,18 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
 
     row.addEventListener("drop", async (ev) => {
-      if (!draggingAccountUuid) return;
+      if (!draggingAccountUuid || !draggingAccountProviderId) return;
       ev.preventDefault();
       ev.stopPropagation();
       const srcUuid = draggingAccountUuid;
+      const targetPid = draggingAccountProviderId;
       const targetUuid = row.dataset.switchUuid;
+      const rowPid = resolveElementProviderId(row, provider.id);
       const insertBefore = row.classList.contains("drag-over-top");
       row.classList.remove("drag-over-top", "drag-over-bottom");
-      if (!targetUuid || targetUuid === srcUuid) return;
+      if (!targetUuid || targetUuid === srcUuid || rowPid !== targetPid) return;
       const ordered = state.accounts
-        .filter((a) => a.providerId === provider.id)
+        .filter((a) => a.providerId === targetPid)
         .map((a) => a.uuid);
       const fromIdx = ordered.indexOf(srcUuid);
       if (fromIdx === -1) return;
@@ -15871,14 +16043,16 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       if (toIdx === -1) return;
       ordered.splice(insertBefore ? toIdx : toIdx + 1, 0, srcUuid);
       draggingAccountUuid = null;
+      draggingAccountProviderId = null;
       await callCommand("reorder_accounts", {
-        providerId: provider.id,
+        providerId: targetPid,
         orderedUuids: ordered,
       });
     });
 
     row.addEventListener("dragend", () => {
       draggingAccountUuid = null;
+      draggingAccountProviderId = null;
       document
         .querySelectorAll<HTMLElement>(".account-row.dragging, .account-row.drag-over-top, .account-row.drag-over-bottom")
         .forEach((el) => {
@@ -15918,7 +16092,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     row.addEventListener("mouseleave", clearHoverPrewarmTimer);
     row.addEventListener("mousedown", clearHoverPrewarmTimer);
 
-    row.addEventListener("click", async () => {
+    row.addEventListener("click", async (ev) => {
+      if ((ev.target as HTMLElement | null)?.closest(".reorder-stack")) return;
       clearHoverPrewarmTimer();
       const uuid = row.dataset.switchUuid;
       if (!uuid) return;
@@ -17146,7 +17321,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         await setModal({ kind: "none" });
       }
     } else if (currentModal.kind === "settings") {
-      if (currentModal.saving) return;
+      if (currentModal.saving || currentModal.pickingDownloadDirectory) return;
       currentModal.error = undefined;
       currentModal.saving = true;
       render();
@@ -17183,6 +17358,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             : currentModal.replySoundCustomDataUrl,
           clearReplySoundCustom: currentModal.clearReplySoundCustom,
           notifyOnlyWhenBackground: currentModal.notifyOnlyWhenBackground,
+          downloadDirectory: !isMobilePlatform(state.platform) &&
+            currentModal.downloadDirectory !== (snapshot?.settings.downloadDirectory ?? "")
+            ? currentModal.downloadDirectory
+            : undefined,
         });
         if (saved && bridgeChanged) {
           try {
@@ -17333,6 +17512,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             currentModal.subNodes.length > 0 ? currentModal.subNodes : null,
           bypassTun: currentModal.bypassTunDraft,
           dynamicRotating: currentModal.dynamicRotatingDraft,
+          enableIpv6: currentModal.relayEnableIpv6Draft,
         });
       } finally {
         currentModal.saving = false;
@@ -17511,7 +17691,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     cur.error = undefined;
     render();
     try {
-      await invoke("export_note_markdown", { noteId: cur.noteId });
+      const res = await invoke<{ savedPath: string | null }>("export_note_markdown", { noteId: cur.noteId });
+      if (res.savedPath) showInlineNotice(t("已导出至：{0}", res.savedPath));
     } catch (err) {
       if (modal === cur) cur.error = String(err);
     } finally {

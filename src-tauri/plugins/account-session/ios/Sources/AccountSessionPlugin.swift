@@ -506,7 +506,8 @@ public class AccountSessionPlugin: Plugin {
         continue
       }
       let domain = cookie.domain.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
-      if domain.isEmpty || entryHost == domain || entryHost.hasSuffix("." + domain) {
+      if domain.isEmpty || entryHost == domain ||
+          (cookie.domain.hasPrefix(".") && entryHost.hasSuffix("." + domain)) {
         pairs.append("\(cookie.name)=\(cookie.value)")
       }
     }
@@ -536,7 +537,7 @@ public class AccountSessionPlugin: Plugin {
       }
       var sameSite: String? = nil
       if let ss = cookie.sameSitePolicy?.rawValue.lowercased() {
-        if ss == "lax" || ss == "strict" {
+        if ss == "lax" || ss == "strict" || ss == "none" {
           sameSite = ss
         }
       }
@@ -557,20 +558,21 @@ public class AccountSessionPlugin: Plugin {
   private static func parseIncomingCookies(
     args: ImportProfileCookiesArgs,
     defaultUrl: URL
-  ) -> ([HTTPCookie], [(String, String)]) {
+  ) -> ([HTTPCookie], [(String, String, String)], Int) {
     var parsedCookies: [HTTPCookie] = []
-    var replaceConflicts: [(String, String)] = []
+    var invalidSpecCount = 0
     if let specs = args.cookieSpecs, !specs.isEmpty {
       for spec in specs {
         let name = spec.name.trimmingCharacters(in: .whitespacesAndNewlines)
-        if name.isEmpty { continue }
+        if name.isEmpty {
+          invalidSpecCount += 1
+          continue
+        }
         let path = spec.path.isEmpty ? "/" : spec.path
         let domain = spec.domain.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if domain.isEmpty { continue }
-        if domain.hasPrefix(".") {
-          replaceConflicts.append((name, String(domain.dropFirst())))
-        } else {
-          replaceConflicts.append((name, "." + domain))
+        if domain.isEmpty {
+          invalidSpecCount += 1
+          continue
         }
         let ttl = min(max(spec.maxAgeSecs ?? 604800, 60), 365 * 86400)
         var props: [HTTPCookiePropertyKey: Any] = [
@@ -587,14 +589,14 @@ public class AccountSessionPlugin: Plugin {
           props[HTTPCookiePropertyKey("HttpOnly")] = "TRUE"
         }
         if let ss = spec.sameSite?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-          if ss == "lax" {
-            props[.sameSitePolicy] = HTTPCookieStringPolicy.sameSiteLax
-          } else if ss == "strict" {
-            props[.sameSitePolicy] = HTTPCookieStringPolicy.sameSiteStrict
+          if ss == "lax" || ss == "strict" || ss == "none" {
+            props[.sameSitePolicy] = HTTPCookieStringPolicy(rawValue: ss)
           }
         }
         if let ck = HTTPCookie(properties: props) {
           parsedCookies.append(ck)
+        } else {
+          invalidSpecCount += 1
         }
       }
     } else {
@@ -606,21 +608,40 @@ public class AccountSessionPlugin: Plugin {
         parsedCookies.append(contentsOf: list)
       }
     }
-    return (parsedCookies, replaceConflicts)
+    var dedupedCookies: [HTTPCookie] = []
+    var seenIndices: [String: Int] = [:]
+    for cookie in parsedCookies {
+      let scopeKey = "\(cookie.name)\u{0}\(cookie.domain.lowercased())\u{0}\(cookie.path)"
+      if let existingIdx = seenIndices[scopeKey] {
+        dedupedCookies[existingIdx] = cookie
+      } else {
+        seenIndices[scopeKey] = dedupedCookies.count
+        dedupedCookies.append(cookie)
+      }
+    }
+    let replaceConflicts = dedupedCookies.compactMap { cookie -> (String, String, String)? in
+      let domain = cookie.domain.lowercased()
+      let oppositeDomain = domain.hasPrefix(".") ? String(domain.dropFirst()) : "." + domain
+      guard !dedupedCookies.contains(where: {
+        $0.name == cookie.name && $0.domain.lowercased() == oppositeDomain && $0.path == cookie.path
+      }) else { return nil }
+      return (cookie.name, oppositeDomain, cookie.path)
+    }
+    return (dedupedCookies, replaceConflicts, invalidSpecCount)
   }
 
   private static func applyCookiesToStore(
     _ store: WKHTTPCookieStore,
     parsedCookies: [HTTPCookie],
-    replaceConflicts: [(String, String)],
-    completion: @escaping () -> Void
+    replaceConflicts: [(String, String, String)],
+    completion: @escaping (Bool) -> Void
   ) {
     store.getAllCookies { existing in
       let deleteGroup = DispatchGroup()
       for old in existing {
         let oldName = old.name
         let oldDom = old.domain.lowercased()
-        if replaceConflicts.contains(where: { $0.0 == oldName && $0.1 == oldDom }) {
+        if replaceConflicts.contains(where: { $0.0 == oldName && $0.1 == oldDom && $0.2 == old.path }) {
           deleteGroup.enter()
           store.delete(old) {
             deleteGroup.leave()
@@ -636,8 +657,22 @@ public class AccountSessionPlugin: Plugin {
           }
         }
         setGroup.notify(queue: .main) {
-          store.getAllCookies { _ in
-            completion()
+          store.getAllCookies { written in
+            let now = Date()
+            let activeExpected = parsedCookies.filter { expected in
+              guard let exp = expected.expiresDate else { return true }
+              return exp > now
+            }
+            completion(activeExpected.allSatisfy { expected in
+              written.contains { actual in
+                actual.name == expected.name &&
+                actual.domain.lowercased() == expected.domain.lowercased() &&
+                actual.path == expected.path &&
+                actual.value == expected.value &&
+                actual.isSecure == expected.isSecure &&
+                actual.isHTTPOnly == expected.isHTTPOnly
+              }
+            })
           }
         }
       }
@@ -709,38 +744,52 @@ public class AccountSessionPlugin: Plugin {
       let normUuid = args.uuid.lowercased()
 
       DispatchQueue.main.async {
-        let (parsedCookies, replaceConflicts) = Self.parseIncomingCookies(args: args, defaultUrl: defaultUrl)
-        if parsedCookies.isEmpty {
+        let (parsedCookies, replaceConflicts, invalidSpecCount) = Self.parseIncomingCookies(args: args, defaultUrl: defaultUrl)
+        if parsedCookies.isEmpty || invalidSpecCount > 0 {
           invoke.reject(AccountSessionLanguage.text("未生成可写入 iOS 容器的 Cookie，请检查粘贴格式", "No valid cookies found for iOS profile. Check format."))
           return
         }
 
+        let finish: (Bool) -> Void = { written in
+          if written {
+            invoke.resolve()
+          } else {
+            invoke.reject(AccountSessionLanguage.text(
+              "部分 Cookie 未写入 iOS 隔离资料",
+              "Some cookies could not be saved to the iOS profile."
+            ))
+          }
+        }
         if #available(iOS 17.0, *) {
           let store = WKWebsiteDataStore(forIdentifier: parsedUuid)
           Self.applyCookiesToStore(
             store.httpCookieStore,
             parsedCookies: parsedCookies,
             replaceConflicts: replaceConflicts
-          ) {
+          ) { written in
             _ = store
-            invoke.resolve()
+            finish(written)
           }
         } else {
-          LegacyCookieVault.shared.mergeAndSaveCookies(
-            uuid: normUuid,
-            incoming: parsedCookies,
-            replaceConflicts: replaceConflicts
-          )
+          do {
+            try LegacyCookieVault.shared.mergeAndSaveCookies(
+              uuid: normUuid,
+              incoming: parsedCookies,
+              replaceConflicts: replaceConflicts
+            )
+          } catch {
+            finish(false)
+            return
+          }
           if let activeWv = AccountSessionCoordinator.shared.activeWebViewIfMatching(uuid: normUuid) {
             Self.applyCookiesToStore(
               activeWv.configuration.websiteDataStore.httpCookieStore,
               parsedCookies: parsedCookies,
-              replaceConflicts: replaceConflicts
-            ) {
-              invoke.resolve()
-            }
+              replaceConflicts: replaceConflicts,
+              completion: finish
+            )
           } else {
-            invoke.resolve()
+            finish(true)
           }
         }
       }

@@ -467,6 +467,30 @@ pub async fn scan_qr_code(app: &AppHandle) -> Result<MobileScanQrResponse, Strin
 }
 
 #[cfg(target_os = "android")]
+pub async fn save_download(
+  app: &AppHandle,
+  source: &std::path::Path,
+  filename: &str,
+  mime_type: &str,
+) -> Result<String, String> {
+  #[derive(Deserialize)]
+  struct SavedDownload {
+    location: String,
+  }
+
+  let bridge = app.state::<MobileSessionBridge<tauri::Wry>>();
+  let saved: SavedDownload = bridge
+    .0
+    .run_mobile_plugin_async(
+      "saveDownload",
+      serde_json::json!({ "source": source, "filename": filename, "mimeType": mime_type }),
+    )
+    .await
+    .map_err(|err| err.to_string())?;
+  Ok(saved.location)
+}
+
+#[cfg(target_os = "android")]
 pub async fn download_and_install_apk(
   app: &AppHandle,
   url: &str,

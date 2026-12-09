@@ -4,7 +4,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
@@ -143,6 +143,8 @@ pub struct RelayProxyConfig {
   pub manual_url: Option<String>,
   #[serde(default = "default_true")]
   pub bypass_tun: bool,
+  #[serde(default)]
+  pub enable_ipv6: bool,
 }
 
 impl Default for RelayProxyConfig {
@@ -153,6 +155,7 @@ impl Default for RelayProxyConfig {
       node_id: None,
       manual_url: None,
       bypass_tun: true,
+      enable_ipv6: false,
     }
   }
 }
@@ -367,6 +370,8 @@ pub struct AppSettings {
   pub global_shortcut: String,
   #[serde(default = "default_ui_zoom_percent")]
   pub ui_zoom_percent: u16,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub download_directory: Option<PathBuf>,
   #[serde(default)]
   pub auto_approve: bool,
   #[serde(default)]
@@ -403,6 +408,8 @@ pub struct AppSettings {
   pub browser_bridge: BrowserBridgeConfig,
   #[serde(default)]
   pub im_channels: Vec<ImChannelConfig>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub provider_order: Vec<String>,
 }
 
 impl Default for AppSettings {
@@ -411,6 +418,7 @@ impl Default for AppSettings {
       minimize_to_tray: true,
       global_shortcut: default_global_shortcut(),
       ui_zoom_percent: default_ui_zoom_percent(),
+      download_directory: None,
       auto_approve: false,
       isolate_same_proxy_keep_alive: false,
       max_warm_desktop_views: default_max_warm_desktop_views(),
@@ -429,6 +437,7 @@ impl Default for AppSettings {
       webdav: WebDavConfig::default(),
       browser_bridge: BrowserBridgeConfig::default(),
       im_channels: Vec::new(),
+      provider_order: Vec::new(),
     }
   }
 }
@@ -1448,6 +1457,11 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
 
   let mut settings = AppSettings::default();
   if let Some(settings_obj) = obj.get("settings").and_then(|v| v.as_object()) {
+    settings.download_directory = settings_obj
+      .get("downloadDirectory")
+      .and_then(|value| value.as_str())
+      .map(PathBuf::from)
+      .filter(|path| path.is_absolute());
     if let Some(minimize) = settings_obj
       .get("minimizeToTray")
       .or_else(|| settings_obj.get("minimize_to_tray"))
@@ -1585,6 +1599,7 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
           node_id: parsed_relay.node_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
           manual_url: parsed_relay.manual_url.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
           bypass_tun: parsed_relay.bypass_tun,
+          enable_ipv6: parsed_relay.enable_ipv6,
         };
       }
     }
@@ -1787,6 +1802,28 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
             .filter(|s| !s.is_empty())
             .collect();
           settings.im_channels.push(ch);
+        } else {
+          dirty = true;
+        }
+      }
+    }
+    if let Some(order_arr) = settings_obj
+      .get("providerOrder")
+      .or_else(|| settings_obj.get("provider_order"))
+      .and_then(|v| v.as_array())
+    {
+      let mut seen_provider_ids = HashSet::new();
+      for item in order_arr {
+        if let Some(id) = item
+          .as_str()
+          .map(|s| s.trim().to_ascii_lowercase())
+          .filter(|s| !s.is_empty())
+        {
+          if seen_provider_ids.insert(id.clone()) {
+            settings.provider_order.push(id);
+          } else {
+            dirty = true;
+          }
         } else {
           dirty = true;
         }

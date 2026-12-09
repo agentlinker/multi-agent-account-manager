@@ -571,19 +571,34 @@ pub async fn fetch_gateway_creds(
 ) -> ProtocolOutcome<MuseGatewayCreds> {
   let mut leased: Option<(String, String, String)> = None;
   let mut fatal_status: Option<String> = None;
+  let mut last_lease_err: Option<String> = None;
+  let deadline = tokio::time::Instant::now() + Duration::from_secs(50);
+  let mut consecutive_net_errs = 0usize;
 
-  'wake_loop: for round in 0..8usize {
-    if round == 0 || round == 3 || round == 6 {
+  'wake_loop: for round in 0..14usize {
+    let rem_secs = deadline
+      .saturating_duration_since(tokio::time::Instant::now())
+      .as_secs();
+    if rem_secs < 2 {
+      break 'wake_loop;
+    }
+    if round % 3 == 0 {
       let _ = client
         .post(format!("{MUSE_ORIGIN}/api/hatch/vm/wake"))
         .headers(muse_headers(cookie_header))
-        .timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(rem_secs.min(4)))
         .json(&serde_json::json!({ "retry_count": round }))
         .send()
         .await;
     }
 
     for vm_type in ["standard", "hatch_vm"] {
+      let step_rem_secs = deadline
+        .saturating_duration_since(tokio::time::Instant::now())
+        .as_secs();
+      if step_rem_secs < 2 {
+        break 'wake_loop;
+      }
       let lease_url = format!("{MUSE_ORIGIN}/api/hatch/lease-vm");
       let lease_body = serde_json::json!({ "vmType": vm_type });
       let resp = match post_muse_json_with_retry(
@@ -592,12 +607,22 @@ pub async fn fetch_gateway_creds(
         &lease_url,
         cookie_header,
         &lease_body,
-        30,
+        step_rem_secs.min(15),
       )
       .await
       {
-        Ok(r) => r,
-        Err(e) => return ProtocolOutcome::FallbackWebView(format!("Muse lease-vm 失败: {e}")),
+        Ok(r) => {
+          consecutive_net_errs = 0;
+          r
+        }
+        Err(e) => {
+          consecutive_net_errs += 1;
+          last_lease_err = Some(e);
+          if consecutive_net_errs >= 3 {
+            break 'wake_loop;
+          }
+          continue;
+        }
       };
       if resp.status().as_u16() == 401 || resp.status().as_u16() == 403 {
         return ProtocolOutcome::NeedsAuth("Muse 登录已过期".to_string());
@@ -633,14 +658,19 @@ pub async fn fetch_gateway_creds(
       }
     }
 
-    if round < 7 {
-      tokio::time::sleep(Duration::from_millis(1800)).await;
+    if round < 13 {
+      let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+      if rem <= Duration::from_millis(200) {
+        break 'wake_loop;
+      }
+      tokio::time::sleep(rem.min(Duration::from_millis(1800))).await;
     }
   }
 
   let Some((vm_id, vm_name, gateway_url)) = leased else {
     let msg = fatal_status
       .map(|s| format!("Muse VM 状态异常 ({s})，回退 WebView"))
+      .or_else(|| last_lease_err.map(|e| format!("Muse lease-vm 失败: {e}")))
       .unwrap_or_else(|| "Muse VM 暂未分配，回退 WebView".to_string());
     return ProtocolOutcome::FallbackWebView(msg);
   };
@@ -1766,7 +1796,10 @@ async fn connect_muse_noise(
 ) -> ProtocolOutcome<MuseNoiseConn> {
   let mut connected_ws = None;
   let mut last_ws_err = None;
-  for attempt in 0..2 {
+  for attempt in 0..3 {
+    if attempt > 0 {
+      tokio::time::sleep(Duration::from_millis(800)).await;
+    }
     let creds = match get_cached_or_fetch_creds(client, cookie_header, proxy_url, attempt > 0).await {
       ProtocolOutcome::Ok(c) => c,
       ProtocolOutcome::NeedsAuth(m) => return ProtocolOutcome::NeedsAuth(m),
@@ -1848,7 +1881,7 @@ async fn connect_muse_noise(
     return ProtocolOutcome::FallbackWebView("Muse Noise Msg1 发送失败".to_string());
   }
 
-  let msg2 = match tokio::time::timeout(Duration::from_secs(10), ws.next()).await {
+  let msg2 = match tokio::time::timeout(Duration::from_secs(15), ws.next()).await {
     Ok(Some(Ok(Message::Binary(b)))) => b,
     _ => return ProtocolOutcome::FallbackWebView("Muse Noise Msg2 读取失败".to_string()),
   };
@@ -2983,31 +3016,33 @@ fn strip_muse_sandbox_markdown_placeholders(text: &str) -> String {
 }
 
 async fn fetch_muse_http_media_data_url(
-  client: &reqwest::Client,
+  proxy_url: Option<&url::Url>,
   cookie_header: &str,
   url: &str,
   fallback_mime: &str,
 ) -> Option<String> {
-  let is_first_party =
-    crate::protocol_client::is_provider_first_party_media_url(&crate::providers::ProviderId::muse(), url);
-  if url.contains("media_grant=") || !is_first_party {
-    if let Some(data_url) = fetch_media_as_data_url(client, "", url, fallback_mime, 12 * 1024 * 1024).await {
-      return Some(data_url);
-    }
-  }
-  if is_first_party && !cookie_header.trim().is_empty() {
+  let provider_id = crate::providers::ProviderId::muse();
+  if url.contains("media_grant=") {
     if let Some(data_url) =
-      fetch_media_as_data_url(client, cookie_header, url, fallback_mime, 12 * 1024 * 1024).await
+      fetch_media_as_data_url(proxy_url, &provider_id, "", url, fallback_mime, 12 * 1024 * 1024).await
     {
       return Some(data_url);
     }
+    if cookie_header.trim().is_empty()
+      || !crate::protocol_client::is_provider_first_party_media_url(&provider_id, url)
+    {
+      return None;
+    }
   }
-  None
+  fetch_media_as_data_url(
+    proxy_url, &provider_id, cookie_header, url, fallback_mime, 12 * 1024 * 1024,
+  )
+  .await
 }
 
 async fn resolve_muse_media_candidates(
   conn: &mut MuseNoiseConn,
-  client: &reqwest::Client,
+  proxy_url: Option<&url::Url>,
   cookie_header: &str,
   candidates: Vec<MuseMediaCandidate>,
   state: &mut MuseStreamState,
@@ -3081,7 +3116,7 @@ async fn resolve_muse_media_candidates(
             .or_else(|| infer_mime_from_ext(&path))
             .unwrap_or("image/png");
           let final_url = if cand.kind == "image" {
-            fetch_muse_http_media_data_url(client, cookie_header, fallback_url, fallback_mime)
+            fetch_muse_http_media_data_url(proxy_url, cookie_header, fallback_url, fallback_mime)
               .await
               .unwrap_or_else(|| fallback_url.clone())
           } else {
@@ -3105,7 +3140,7 @@ async fn resolve_muse_media_candidates(
       MuseMediaSource::HttpUrl(url) => {
         let final_url = if cand.kind == "image" {
           let fallback_mime = cand.mime_type.as_deref().unwrap_or("image/png");
-          fetch_muse_http_media_data_url(client, cookie_header, &url, fallback_mime)
+          fetch_muse_http_media_data_url(proxy_url, cookie_header, &url, fallback_mime)
             .await
             .unwrap_or(url)
         } else {
@@ -3261,14 +3296,14 @@ fn extract_current_turn_history_media_candidates(
 
 async fn finalize_muse_reply_media(
   conn: &mut MuseNoiseConn,
-  client: &reqwest::Client,
+  proxy_url: Option<&url::Url>,
   cookie_header: &str,
   state: &mut MuseStreamState,
 ) {
   let mut text_cands = collect_markdown_relative_daemon_images(&state.reply_text);
   text_cands.extend(collect_muse_bracket_media_tags(&state.reply_text));
   if !text_cands.is_empty() {
-    resolve_muse_media_candidates(conn, client, cookie_header, text_cands, state).await;
+    resolve_muse_media_candidates(conn, proxy_url, cookie_header, text_cands, state).await;
   }
   for item in crate::protocol_client::extract_markdown_media(&state.reply_text) {
     if state.media.len() >= 12 {
@@ -3291,7 +3326,7 @@ async fn finalize_muse_reply_media(
       );
       let cand_count = hist_cands.len();
       if !hist_cands.is_empty() {
-        resolve_muse_media_candidates(conn, client, cookie_header, hist_cands, state).await;
+        resolve_muse_media_candidates(conn, proxy_url, cookie_header, hist_cands, state).await;
       }
       eprintln!(
         "[muse-media] /chat/history fallback candidates={} resolved_media={}",
@@ -3479,7 +3514,7 @@ async fn try_handle_muse_approval(
 
 async fn process_muse_event_line(
   conn: &mut MuseNoiseConn,
-  client: &reqwest::Client,
+  proxy_url: Option<&url::Url>,
   cookie_header: &str,
   line: &str,
   state: &mut MuseStreamState,
@@ -3772,7 +3807,7 @@ async fn process_muse_event_line(
       }
       if !media_candidates.is_empty() {
         eprintln!("[muse-media] delta.message_done candidates={}", media_candidates.len());
-        resolve_muse_media_candidates(conn, client, cookie_header, media_candidates, state).await;
+        resolve_muse_media_candidates(conn, proxy_url, cookie_header, media_candidates, state).await;
       }
       if is_subagent {
         state.settle_deadline = None;
@@ -3923,7 +3958,7 @@ async fn process_muse_event_line(
       }
       if !media_cands.is_empty() {
         eprintln!("[muse-media] message.assistant candidates={}", media_cands.len());
-        resolve_muse_media_candidates(conn, client, cookie_header, media_cands, state).await;
+        resolve_muse_media_candidates(conn, proxy_url, cookie_header, media_cands, state).await;
       }
       if is_subagent {
         state.settle_deadline = None;
@@ -4001,7 +4036,7 @@ async fn process_muse_event_line(
         }
         if !extra_cands.is_empty() {
           eprintln!("[muse-media] event={} candidates={}", ev_name, extra_cands.len());
-          resolve_muse_media_candidates(conn, client, cookie_header, extra_cands, state).await;
+          resolve_muse_media_candidates(conn, proxy_url, cookie_header, extra_cands, state).await;
         }
       }
       let payload_hint = payload
@@ -4100,7 +4135,7 @@ async fn process_muse_event_line(
 
 async fn drain_muse_queued_sub_lines(
   conn: &mut MuseNoiseConn,
-  client: &reqwest::Client,
+  proxy_url: Option<&url::Url>,
   cookie_header: &str,
   state: &mut MuseStreamState,
   progress_tx: &Option<tokio::sync::mpsc::UnboundedSender<String>>,
@@ -4114,7 +4149,7 @@ async fn drain_muse_queued_sub_lines(
   while let Some(line) = conn.queued_sub_lines.pop_front() {
     if let Some(res) = process_muse_event_line(
       conn,
-      client,
+      proxy_url,
       cookie_header,
       &line,
       state,
@@ -4146,7 +4181,7 @@ async fn drain_muse_queued_sub_lines(
 
 async fn stream_muse_reply(
   conn: &mut MuseNoiseConn,
-  client: &reqwest::Client,
+  proxy_url: Option<&url::Url>,
   cookie_header: &str,
   sent_node_id: String,
   progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
@@ -4186,7 +4221,7 @@ async fn stream_muse_reply(
   while tokio::time::Instant::now() < idle_deadline && tokio::time::Instant::now() < hard_deadline {
     if let Some(res) = drain_muse_queued_sub_lines(
       conn,
-      client,
+      proxy_url,
       cookie_header,
       &mut state,
       &progress_tx,
@@ -4228,7 +4263,7 @@ async fn stream_muse_reply(
         }
         if let Some(res) = drain_muse_queued_sub_lines(
           conn,
-          client,
+          proxy_url,
           cookie_header,
           &mut state,
           &progress_tx,
@@ -4244,7 +4279,7 @@ async fn stream_muse_reply(
           return res;
         }
         if !state.reply_text.trim().is_empty() || !state.media.is_empty() {
-          finalize_muse_reply_media(conn, client, cookie_header, &mut state).await;
+          finalize_muse_reply_media(conn, proxy_url, cookie_header, &mut state).await;
           eprintln!(
             "[muse-stream] exit reason=settle elapsed={}s text_len={} media={}",
             started_at.elapsed().as_secs(),
@@ -4284,7 +4319,7 @@ async fn stream_muse_reply(
       }
       if let Some(res) = drain_muse_queued_sub_lines(
         conn,
-        client,
+        proxy_url,
         cookie_header,
         &mut state,
         &progress_tx,
@@ -4342,7 +4377,7 @@ async fn stream_muse_reply(
             }
             continue;
           }
-          finalize_muse_reply_media(conn, client, cookie_header, &mut state).await;
+          finalize_muse_reply_media(conn, proxy_url, cookie_header, &mut state).await;
           eprintln!(
             "[muse-stream] exit reason=quiet_timeout elapsed={}s bubbles={} text_len={} media={}",
             started_at.elapsed().as_secs(),
@@ -4376,7 +4411,7 @@ async fn stream_muse_reply(
               continue;
             }
             if !state.reply_text.trim().is_empty() || !state.media.is_empty() {
-              finalize_muse_reply_media(conn, client, cookie_header, &mut state).await;
+              finalize_muse_reply_media(conn, proxy_url, cookie_header, &mut state).await;
               eprintln!(
                 "[muse-stream] exit reason=settle_after_timeout elapsed={}s text_len={} media={}",
                 started_at.elapsed().as_secs(),
@@ -4474,7 +4509,7 @@ async fn stream_muse_reply(
 
     if let Some(res) = drain_muse_queued_sub_lines(
       conn,
-      client,
+      proxy_url,
       cookie_header,
       &mut state,
       &progress_tx,
@@ -4513,7 +4548,7 @@ async fn stream_muse_reply(
   }
 
   if !state.reply_text.trim().is_empty() || !state.media.is_empty() {
-    finalize_muse_reply_media(conn, client, cookie_header, &mut state).await;
+    finalize_muse_reply_media(conn, proxy_url, cookie_header, &mut state).await;
     eprintln!(
       "[muse-stream] exit reason=loop_end elapsed={}s bubbles={} text_len={} media={}",
       started_at.elapsed().as_secs(),
@@ -4614,7 +4649,7 @@ pub async fn send_and_stream_reply_with_auto_approve(
 
   stream_muse_reply(
     &mut conn,
-    &client,
+    proxy_url,
     cookie_header,
     node_id,
     progress_tx,
@@ -4694,7 +4729,7 @@ pub async fn resolve_approval_and_resume(
   ignored_ids.insert(clean_aid.to_string());
   stream_muse_reply(
     &mut conn,
-    &client,
+    proxy_url,
     cookie_header,
     String::new(),
     progress_tx,

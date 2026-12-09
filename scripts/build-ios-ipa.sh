@@ -64,6 +64,12 @@ if "- sdk: AVFoundation.framework" not in text:
     anchor = "      - sdk: Network.framework\n"
     if anchor in text:
         text = text.replace(anchor, anchor + "      - sdk: AVFoundation.framework\n", 1)
+for sdk_dep in ("CoreFoundation.framework", "SystemConfiguration.framework", "libresolv.tbd"):
+    dep_line = f"- sdk: {sdk_dep}"
+    if dep_line not in text:
+        anchor = "      - sdk: AVFoundation.framework\n"
+        if anchor in text:
+            text = text.replace(anchor, f"{anchor}      {dep_line}\n", 1)
 
 text = text.replace("      PRODUCT_NAME: 叠号\n", "      PRODUCT_NAME: AccountManager\n")
 if "        CFBundleDisplayName:" not in text:
@@ -72,6 +78,10 @@ if "        CFBundleDisplayName:" not in text:
         "        CFBundleDisplayName: 叠号\n        LSRequiresIPhoneOS: true\n",
         1,
     )
+for key in ("LSSupportsOpeningDocumentsInPlace", "UIFileSharingEnabled"):
+    if f"        {key}:" not in text:
+        anchor = "        LSRequiresIPhoneOS: true\n"
+        text = text.replace(anchor, f"{anchor}        {key}: true\n", 1)
 if "        NSLocalNetworkUsageDescription:" not in text:
     text = text.replace(
         "        LSRequiresIPhoneOS: true\n",

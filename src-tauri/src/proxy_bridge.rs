@@ -2,7 +2,7 @@ use base64::Engine as _;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -14,7 +14,20 @@ const MAX_HEADER_BYTES: usize = 32 * 1024;
 const POOL_FAIL_THRESHOLD: u8 = 2;
 const POOL_COOLDOWN: Duration = Duration::from_secs(60);
 
-static BRIDGE_MAP: OnceLock<Mutex<HashMap<String, url::Url>>> = OnceLock::new();
+struct BridgeEntry {
+  local_url: url::Url,
+  shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+  last_used_ms: Arc<AtomicU64>,
+}
+
+const MAX_WEBVIEW_BRIDGE_ENTRIES: usize = 48;
+const MAX_MEDIA_BRIDGE_ENTRIES: usize = 32;
+
+static BRIDGE_MAP: OnceLock<Mutex<HashMap<(String, bool), BridgeEntry>>> = OnceLock::new();
+
+trait ProxyStream: AsyncRead + AsyncWrite + Unpin + Send {}
+
+impl<Stream: AsyncRead + AsyncWrite + Unpin + Send> ProxyStream for Stream {}
 
 pub fn hash_pool_node_index(account_uuid: &str, len: usize) -> usize {
   if len == 0 {
@@ -389,7 +402,7 @@ pub fn sync_pool_routes(pool_id: &str, proxies: &[url::Url], dynamic_rotating: b
 fn needs_local_bridge(proxy: &url::Url) -> bool {
   match proxy.scheme() {
     "http" => !proxy.username().is_empty() || proxy.password().is_some(),
-    "socks5" | "socks5h" => true,
+    "https" | "socks5" | "socks5h" => true,
     _ => false,
   }
 }
@@ -398,12 +411,24 @@ pub fn resolve_local_http_proxy(upstream: &url::Url) -> Result<url::Url, String>
   if !needs_local_bridge(upstream) {
     return Ok(upstream.clone());
   }
+  resolve_http_proxy_bridge(upstream, false)
+}
 
-  let key = upstream.as_str().to_string();
+pub(crate) fn resolve_media_http_proxy(upstream: &url::Url) -> Result<url::Url, String> {
+  if !matches!(upstream.scheme(), "http" | "https" | "socks5" | "socks5h") {
+    return Err("媒体下载代理协议不受支持".to_string());
+  }
+  resolve_http_proxy_bridge(upstream, true)
+}
+
+fn resolve_http_proxy_bridge(upstream: &url::Url, public_only: bool) -> Result<url::Url, String> {
+  let key = (upstream.as_str().to_string(), public_only);
+  let now = crate::storage::now_ms();
   let map = BRIDGE_MAP.get_or_init(|| Mutex::new(HashMap::new()));
   let mut guard = map.lock().map_err(|_| "代理桥接缓存锁异常".to_string())?;
-  if let Some(existing) = guard.get(&key) {
-    return Ok(existing.clone());
+  if let Some(existing) = guard.get_mut(&key) {
+    existing.last_used_ms.store(now, Ordering::Relaxed);
+    return Ok(existing.local_url.clone());
   }
 
   let std_listener = std::net::TcpListener::bind("127.0.0.1:0")
@@ -417,23 +442,60 @@ pub fn resolve_local_http_proxy(upstream: &url::Url) -> Result<url::Url, String>
   let local_url = url::Url::parse(&format!("http://127.0.0.1:{}", local_addr.port()))
     .map_err(|e| format!("生成本地代理地址失败: {e}"))?;
 
+  let max_entries = if public_only {
+    MAX_MEDIA_BRIDGE_ENTRIES
+  } else {
+    MAX_WEBVIEW_BRIDGE_ENTRIES
+  };
+  while guard.keys().filter(|(_, p)| *p == public_only).count() >= max_entries {
+    let Some(oldest_key) = guard
+      .iter()
+      .filter(|((_, p), _)| *p == public_only)
+      .min_by_key(|(_, entry)| entry.last_used_ms.load(Ordering::Relaxed))
+      .map(|(k, _)| k.clone())
+    else {
+      break;
+    };
+    if let Some(mut evicted) = guard.remove(&oldest_key) {
+      if let Some(tx) = evicted.shutdown.take() {
+        let _ = tx.send(());
+      }
+    }
+  }
+
+  let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
   let upstream_owned = upstream.clone();
+  let last_used_ms = Arc::new(AtomicU64::new(now));
+  let last_used_for_task = Arc::clone(&last_used_ms);
   tauri::async_runtime::spawn(async move {
     let Ok(listener) = TcpListener::from_std(std_listener) else {
       return;
     };
     loop {
-      let Ok((stream, _)) = listener.accept().await else {
-        break;
-      };
-      let upstream_clone = upstream_owned.clone();
-      tauri::async_runtime::spawn(async move {
-        let _ = handle_client(stream, upstream_clone).await;
-      });
+      tokio::select! {
+        _ = &mut shutdown_rx => break,
+        res = listener.accept() => {
+          let Ok((stream, _)) = res else {
+            break;
+          };
+          last_used_for_task.store(crate::storage::now_ms(), Ordering::Relaxed);
+          let upstream_clone = upstream_owned.clone();
+          tauri::async_runtime::spawn(async move {
+            let _ = handle_client(stream, upstream_clone, public_only).await;
+          });
+        }
+      }
     }
   });
 
-  guard.insert(key, local_url.clone());
+  guard.insert(
+    key,
+    BridgeEntry {
+      local_url: local_url.clone(),
+      shutdown: Some(shutdown_tx),
+      last_used_ms,
+    },
+  );
   Ok(local_url)
 }
 
@@ -511,13 +573,49 @@ fn split_host_port(authority: &str, default_port: u16) -> Result<(String, u16), 
 async fn connect_upstream_tcp(upstream: &url::Url) -> Result<TcpStream, String> {
   let host = upstream.host_str().ok_or_else(|| "代理缺少主机".to_string())?;
   let port = upstream.port_or_known_default().ok_or_else(|| "代理缺少端口".to_string())?;
-  let addr = format!("{}:{}", host.trim_matches(['[', ']']), port);
-  let stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&addr))
+  let address = (host.trim_matches(['[', ']']), port);
+  let stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(address))
     .await
     .map_err(|_| "连接代理服务器超时".to_string())?
     .map_err(|e| format!("连接代理服务器失败: {e}"))?;
   let _ = stream.set_nodelay(true);
   Ok(stream)
+}
+
+async fn connect_upstream(upstream: &url::Url) -> Result<Box<dyn ProxyStream>, String> {
+  let stream = connect_upstream_tcp(upstream).await?;
+  if upstream.scheme() != "https" {
+    return Ok(Box::new(stream));
+  }
+  let host = upstream.host_str().ok_or_else(|| "代理缺少主机".to_string())?.trim_matches(['[', ']']);
+  #[cfg(not(mobile))]
+  let handshake = async {
+    let tls = native_tls::TlsConnector::new().map_err(|err| err.to_string())?;
+    tokio_native_tls::TlsConnector::from(tls).connect(host, stream).await.map_err(|err| err.to_string())
+  };
+  #[cfg(mobile)]
+  let handshake = async {
+    static CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+    let config = CONFIG.get_or_init(|| {
+      let mut roots = rustls::RootCertStore::empty();
+      roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+      Arc::new(rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+      ))
+      .with_safe_default_protocol_versions()
+      .expect("valid TLS versions")
+      .with_root_certificates(roots)
+      .with_no_client_auth())
+    });
+    let server_name = rustls::pki_types::ServerName::try_from(host.to_string())
+      .map_err(|err| err.to_string())?;
+    tokio_rustls::TlsConnector::from(Arc::clone(config))
+      .connect(server_name, stream).await.map_err(|err| err.to_string())
+  };
+  let stream = tokio::time::timeout(CONNECT_TIMEOUT, handshake)
+    .await
+    .map_err(|_| "HTTPS 代理握手超时".to_string())??;
+  Ok(Box::new(stream))
 }
 
 async fn socks5_handshake_connect<S: AsyncRead + AsyncWrite + Unpin>(
@@ -667,14 +765,18 @@ async fn connect_upstream_for_request(
   method: &str,
   target: &str,
   version: &str,
-) -> Result<(TcpStream, bool, Vec<u8>), String> {
+) -> Result<(Box<dyn ProxyStream>, bool, Vec<u8>), String> {
   let effective_upstream = expand_per_connection_rand_placeholder(upstream);
   let upstream = effective_upstream.as_ref();
   if method.eq_ignore_ascii_case("CONNECT") {
     let (target_host, target_port) = split_host_port(target, 443)?;
-    let mut remote = connect_upstream_tcp(upstream).await?;
-    if upstream.scheme() == "http" {
-      let mut req = format!("CONNECT {target_host}:{target_port} HTTP/1.1\r\nHost: {target_host}:{target_port}\r\n");
+    let mut remote = connect_upstream(upstream).await?;
+    if matches!(upstream.scheme(), "http" | "https") {
+      let authority = match target_host.parse::<std::net::Ipv6Addr>() {
+        Ok(ip) => format!("[{ip}]:{target_port}"),
+        Err(_) => format!("{target_host}:{target_port}"),
+      };
+      let mut req = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
       if let Some(auth) = build_basic_auth_header(upstream) {
         req.push_str(&format!("Proxy-Authorization: {auth}\r\n"));
       }
@@ -710,11 +812,11 @@ async fn connect_upstream_for_request(
     .ok_or_else(|| "明文请求缺少目标主机".to_string())?
     .to_string();
   let target_port = parsed_target.port_or_known_default().unwrap_or(80);
-  let mut remote = connect_upstream_tcp(upstream).await?;
+  let mut remote = connect_upstream(upstream).await?;
   let mut lines = head_str.split("\r\n");
   let _ = lines.next();
 
-  if upstream.scheme() == "http" {
+  if matches!(upstream.scheme(), "http" | "https") {
     let mut rebuilt = format!("{method} {target} {version}\r\n");
     for line in lines {
       if line.is_empty() {
@@ -757,7 +859,7 @@ async fn connect_upstream_for_request(
 
 async fn finish_tunnel(
   mut client: TcpStream,
-  mut remote: TcpStream,
+  mut remote: Box<dyn ProxyStream>,
   send_200: bool,
   extra_downstream: Vec<u8>,
   extra_upstream: &[u8],
@@ -778,9 +880,11 @@ async fn finish_tunnel(
   Ok(())
 }
 
-async fn handle_client(mut client: TcpStream, upstream: url::Url) -> Result<(), String> {
+async fn handle_client(mut client: TcpStream, upstream: url::Url, public_only: bool) -> Result<(), String> {
   let _ = client.set_nodelay(true);
-  let (buf, head_end) = read_http_head(&mut client).await?;
+  let (buf, head_end) = tokio::time::timeout(CONNECT_TIMEOUT, read_http_head(&mut client))
+    .await
+    .map_err(|_| "读取代理请求超时".to_string())??;
   let head_str = std::str::from_utf8(&buf[..head_end]).map_err(|_| "HTTP 请求头非 UTF-8".to_string())?;
   let request_line = head_str.split("\r\n").next().ok_or_else(|| "缺少 HTTP 请求行".to_string())?;
   let mut parts = request_line.split_whitespace();
@@ -788,6 +892,10 @@ async fn handle_client(mut client: TcpStream, upstream: url::Url) -> Result<(), 
   let target = parts.next().ok_or_else(|| "缺少请求目标".to_string())?;
   let version = parts.next().unwrap_or("HTTP/1.1");
   let extra_bytes = &buf[head_end..];
+
+  if public_only {
+    return handle_public_media_request(client, &upstream, head_str, method, target, extra_bytes).await;
+  }
 
   match connect_upstream_for_request(&upstream, head_str, method, target, version).await {
     Ok((remote, send_200, extra_downstream)) => {
@@ -799,6 +907,136 @@ async fn handle_client(mut client: TcpStream, upstream: url::Url) -> Result<(), 
       }
       Err(err)
     }
+  }
+}
+
+async fn handle_public_media_request(
+  mut client: TcpStream,
+  upstream: &url::Url,
+  head: &str,
+  method: &str,
+  target: &str,
+  buffered: &[u8],
+) -> Result<(), String> {
+  let plain_url = match method {
+    "CONNECT" => None,
+    "GET" if buffered.is_empty() => Some(
+      url::Url::parse(target)
+        .ok()
+        .filter(|url| url.scheme() == "http" && url.username().is_empty() && url.password().is_none())
+        .ok_or_else(|| "无效的媒体代理请求".to_string())?,
+    ),
+    _ => return Err("不支持的媒体代理请求".to_string()),
+  };
+  let (host, port) = if let Some(url) = &plain_url {
+    let host = url.host_str().ok_or_else(|| "媒体地址缺少主机".to_string())?;
+    (host.trim_matches(['[', ']']).to_string(), url.port().unwrap_or(80))
+  } else {
+    split_host_port(target, 443)?
+  };
+  let addresses_res = tokio::time::timeout(
+    CONNECT_TIMEOUT,
+    crate::protocol_client::resolve_public_media_addrs(&host, port, Some(upstream)),
+  )
+  .await;
+  let Ok(Ok(addresses)) = addresses_res else {
+    let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await;
+    return Err("媒体代理无法解析公网地址".to_string());
+  };
+
+  let mut tunnel_conn: Option<(Box<dyn ProxyStream>, Vec<u8>)> = None;
+  let mut target_ip_authority: Option<String> = None;
+  let mut direct_http_auth_header: Option<String> = None;
+  if let Ok(Some(found)) = tokio::time::timeout(CONNECT_TIMEOUT, async {
+    for address in &addresses {
+      if let Ok((remote, _, pending)) =
+        connect_upstream_for_request(upstream, "", "CONNECT", &address.to_string(), "HTTP/1.1").await
+      {
+        return Some((remote, pending, address.to_string()));
+      }
+    }
+    None
+  })
+  .await
+  {
+    tunnel_conn = Some((found.0, found.1));
+    target_ip_authority = Some(found.2);
+  } else if plain_url.is_some() && matches!(upstream.scheme(), "http" | "https") {
+    if let Some(first_addr) = addresses.first() {
+      let effective_upstream = expand_per_connection_rand_placeholder(upstream);
+      if let Ok(Ok(remote)) = tokio::time::timeout(
+        CONNECT_TIMEOUT,
+        connect_upstream(effective_upstream.as_ref()),
+      )
+      .await
+      {
+        tunnel_conn = Some((remote, Vec::new()));
+        target_ip_authority = Some(first_addr.to_string());
+        direct_http_auth_header = Some(
+          build_basic_auth_header(effective_upstream.as_ref()).unwrap_or_default(),
+        );
+      }
+    }
+  }
+
+  let Some((mut remote, pending)) = tunnel_conn else {
+    let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await;
+    return Err("媒体代理无法连接到公网地址".to_string());
+  };
+  if let Some(url) = plain_url {
+    let via_http_proxy = direct_http_auth_header.is_some() && target_ip_authority.is_some();
+    let mut path_and_query = url.path().to_string();
+    if let Some(query) = url.query() {
+      path_and_query.push('?');
+      path_and_query.push_str(query);
+    }
+    let req_target = if via_http_proxy {
+      format!("http://{}{}", target_ip_authority.as_deref().unwrap_or_default(), path_and_query)
+    } else {
+      path_and_query
+    };
+    let mut request = format!("GET {req_target} HTTP/1.1\r\n");
+    if let Some(ref auth) = direct_http_auth_header {
+      if !auth.is_empty() {
+        request.push_str(&format!("Proxy-Authorization: {auth}\r\n"));
+      }
+    }
+    let mut has_host_header = false;
+    for line in head.split("\r\n").skip(1).take_while(|line| !line.is_empty()) {
+      let Some((name, _)) = line.split_once(':') else { continue };
+      let lower = name.to_ascii_lowercase();
+      if matches!(
+        lower.as_str(),
+        "connection" | "proxy-connection" | "proxy-authorization" | "cookie"
+          | "content-length" | "transfer-encoding" | "upgrade"
+      ) {
+        continue;
+      }
+      if lower == "host" {
+        has_host_header = true;
+      }
+      request.push_str(line);
+      request.push_str("\r\n");
+    }
+    if !has_host_header {
+      let host_hdr = match host.parse::<std::net::Ipv6Addr>() {
+        Ok(v6) if port == 80 => format!("[{v6}]"),
+        Ok(v6) => format!("[{v6}]:{port}"),
+        Err(_) if port == 80 => host.clone(),
+        Err(_) => format!("{host}:{port}"),
+      };
+      request.push_str(&format!("Host: {host_hdr}\r\n"));
+    }
+    request.push_str("Connection: close\r\n\r\n");
+    remote.write_all(request.as_bytes()).await.map_err(|err| err.to_string())?;
+    client.write_all(&pending).await.map_err(|err| err.to_string())?;
+    tokio::time::timeout(Duration::from_secs(30), tokio::io::copy(&mut remote, &mut client))
+      .await
+      .map_err(|_| "读取媒体响应超时".to_string())?
+      .map_err(|err| err.to_string())?;
+    Ok(())
+  } else {
+    finish_tunnel(client, remote, true, pending, buffered).await
   }
 }
 

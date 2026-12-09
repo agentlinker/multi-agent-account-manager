@@ -61,6 +61,8 @@ pub struct SyncBundlePayload {
   pub notes: Vec<NoteRecord>,
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
   pub proxy_pools: Vec<ProxyPool>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub provider_order: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2412,6 +2414,7 @@ mod tests {
         dynamic_rotating: false,
         updated_at_ms: 1700000000000,
       }],
+      provider_order: Vec::new(),
     };
 
     let encrypted = encrypt_sync_bundle(&payload, "pass1234").expect("encrypt ok");

@@ -1178,18 +1178,7 @@ pub(crate) fn parse_socketio_event_payload(text: &str) -> Option<(&str, Value)> 
 type CueWsStream = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
 fn cue_should_send_cookie(target_url: &str) -> bool {
-  let Ok(parsed) = url::Url::parse(target_url) else {
-    return false;
-  };
-  let Some(host) = parsed.host_str().map(|h| h.to_ascii_lowercase()) else {
-    return false;
-  };
-  host == "manus.im"
-    || host.ends_with(".manus.im")
-    || host == "cue.ai"
-    || host.ends_with(".cue.ai")
-    || host == "cue.im"
-    || host.ends_with(".cue.im")
+  crate::protocol_client::is_provider_first_party_media_url(&crate::providers::ProviderId::cue(), target_url)
 }
 
 fn classify_cue_attachment_kind(
@@ -1221,7 +1210,7 @@ fn classify_cue_attachment_kind(
 }
 
 pub async fn convert_attachments_to_media(
-  client: &reqwest::Client,
+  proxy_url: Option<&url::Url>,
   cookie_header: &str,
   text: &str,
   attachments: Vec<(String, Option<String>, Option<String>)>,
@@ -1236,7 +1225,8 @@ pub async fn convert_attachments_to_media(
         ""
       };
       fetch_media_as_data_url(
-        client,
+        proxy_url,
+        &crate::providers::ProviderId::cue(),
         fetch_cookie,
         &url,
         mime.as_deref().unwrap_or("image/png"),
@@ -1621,7 +1611,7 @@ pub async fn send_and_stream_reply_with_meta(
 
   let last_event_id = acc.last_event_id.clone();
   let assistant_remote_id = acc.assistant_msg_ids.last().cloned();
-  let media = convert_attachments_to_media(&client, cookie_header, &text, acc.attachments).await;
+  let media = convert_attachments_to_media(proxy_url, cookie_header, &text, acc.attachments).await;
 
   ProtocolOutcome::Ok(CueSendResult {
     reply: ProtocolReply {

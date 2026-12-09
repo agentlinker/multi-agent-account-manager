@@ -8,8 +8,8 @@ pub(crate) struct RouteEvents(AsyncFd<OwnedFd>);
 
 impl RouteEvents {
   pub(crate) fn open() -> io::Result<Self> {
-    // A read-only routing socket subscribes to IPv4 route and interface messages.
-    let fd = unsafe { libc::socket(libc::PF_ROUTE, libc::SOCK_RAW, libc::AF_INET) };
+    // A read-only routing socket subscribes to IPv4 and IPv6 route and interface messages.
+    let fd = unsafe { libc::socket(libc::PF_ROUTE, libc::SOCK_RAW, libc::AF_UNSPEC) };
     if fd < 0 {
       return Err(io::Error::last_os_error());
     }

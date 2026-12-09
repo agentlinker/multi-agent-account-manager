@@ -114,6 +114,13 @@ class CloseSessionArgs {
 }
 
 @InvokeArg
+class SaveDownloadArgs {
+    var source: String = ""
+    var filename: String = ""
+    var mimeType: String = ""
+}
+
+@InvokeArg
 class DeleteProfileArgs {
     var uuid: String = ""
 }
@@ -966,6 +973,33 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
             return conn
         }
         throw IllegalStateException(AccountSessionLanguage.text("网络重定向次数过多", "Too many network redirects"))
+    }
+
+    @Command
+    fun saveDownload(invoke: Invoke) {
+        val args = invoke.parseArgs(SaveDownloadArgs::class.java)
+        val context = activity.applicationContext
+        thread {
+            try {
+                val mediaCache = File(context.applicationInfo.dataDir, "media_cache").canonicalFile
+                val staging = File(context.cacheDir, "download_staging").canonicalFile
+                val source = File(args.source).canonicalFile
+                require((source.parentFile == mediaCache || source.parentFile == staging) && source.isFile) {
+                    AccountSessionLanguage.text("缓存文件不存在", "Cached file not found")
+                }
+                val saved = AndroidDownloads.save(context, args.filename, args.mimeType) { out ->
+                    source.inputStream().use { input -> input.copyTo(out) }
+                }
+                val location = if (saved.publicDownloads) {
+                    "Download/${saved.filename}"
+                } else {
+                    saved.directory?.resolve(saved.filename)?.absolutePath ?: saved.filename
+                }
+                invoke.resolve(JSObject().apply { put("location", location) })
+            } catch (error: Exception) {
+                invoke.reject(error.message ?: AccountSessionLanguage.text("保存文件失败", "Could not save file"))
+            }
+        }
     }
 
     @Command

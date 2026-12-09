@@ -186,6 +186,7 @@ export interface RelayProxyConfig {
   nodeId?: string | null;
   manualUrl?: string | null;
   bypassTun?: boolean;
+  enableIpv6?: boolean;
 }
 
 export interface AppSettings {
@@ -198,6 +199,7 @@ export interface AppSettings {
   silentSyncIntervalMins: number;
   enableProtocolTransport?: boolean;
   uiZoomPercent?: number;
+  downloadDirectory?: string;
   replyNotificationEnabled?: boolean;
   replySoundEnabled?: boolean;
   replySoundPreset?: string;
@@ -210,6 +212,7 @@ export interface AppSettings {
   webdav?: WebDavConfig;
   browserBridge?: BrowserBridgeConfig;
   imChannels?: ImChannelConfig[];
+  providerOrder?: string[];
 }
 
 export interface AiReplyNotificationPayload {
