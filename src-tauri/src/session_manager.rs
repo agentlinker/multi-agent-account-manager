@@ -6912,6 +6912,8 @@ impl SessionManager {
   async fn sync_singbox_runtime(&self, app: &AppHandle) -> Result<(), String> {
     #[cfg(desktop)]
     {
+      static SYNC: Mutex<()> = Mutex::const_new(());
+      let _sync = SYNC.lock().await;
       let (pools, relay_proxy, accounts) = {
         let locked = self.inner.lock().await;
         (
@@ -6932,6 +6934,35 @@ impl SessionManager {
     #[cfg(not(desktop))]
     let _ = app;
     Ok(())
+  }
+
+  #[cfg(all(desktop, target_os = "macos"))]
+  async fn watch_singbox_routes(
+    &self,
+    app: &AppHandle,
+    events: crate::macos_route_events::RouteEvents,
+  ) {
+    loop {
+      if let Err(err) = events.next_change().await {
+        eprintln!("macOS 路由通知读取失败: {err}");
+        return;
+      }
+      let uses_bypass = {
+        let locked = self.inner.lock().await;
+        let store = &locked.store;
+        store.proxy_pools.iter().any(|pool| {
+          pool.bypass_tun && pool.subscription_nodes.iter().any(|node| node.enabled)
+        }) || crate::singbox_sidecar::resolve_relay_outbound(
+          &store.settings.relay_proxy,
+          &store.proxy_pools,
+        ).is_some_and(|relay| relay.bypass_tun)
+      };
+      if uses_bypass && crate::singbox_sidecar::macos_bypass_binding_changed() {
+        if self.sync_singbox_runtime(app).await.is_err() {
+          eprintln!("macOS 路由变化后无法刷新 sing-box");
+        }
+      }
+    }
   }
 
   fn emit_snapshot(&self, app: &AppHandle, snap: &ManagerSnapshot) {
@@ -6969,9 +7000,22 @@ impl SessionManager {
         }
       }
       drop(locked);
+      #[cfg(target_os = "macos")]
+      let route_events = crate::macos_route_events::RouteEvents::open();
       if let Err(err) = self.sync_singbox_runtime(app).await {
         let mut locked = self.inner.lock().await;
         locked.notice = Some(err);
+      }
+      #[cfg(target_os = "macos")]
+      match route_events {
+        Ok(events) => {
+          let manager = Arc::clone(self);
+          let app = app.clone();
+          tauri::async_runtime::spawn(async move {
+            manager.watch_singbox_routes(&app, events).await;
+          });
+        }
+        Err(err) => eprintln!("macOS 路由通知订阅失败: {err}"),
       }
       #[cfg(any(target_os = "macos", windows))]
       {

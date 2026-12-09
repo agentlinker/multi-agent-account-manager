@@ -2,6 +2,8 @@
 mod browser_bridge;
 mod group_orchestrator;
 mod group_transport;
+#[cfg(all(desktop, target_os = "macos"))]
+mod macos_route_events;
 #[cfg(desktop)]
 mod im_channel;
 #[cfg(any(desktop, test))]

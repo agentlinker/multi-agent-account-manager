@@ -1444,6 +1444,8 @@ mod desktop_runtime {
 
   struct ManagedChild {
     config_hash: String,
+    bypass_iface: Option<String>,
+    ports: Vec<u16>,
     child: Child,
   }
 
@@ -1638,16 +1640,7 @@ mod desktop_runtime {
   fn detect_physical_bypass_interface() -> Option<String> {
     #[cfg(target_os = "macos")]
     {
-      let out = Command::new("netstat")
-        .args(["-rn", "-f", "inet"])
-        .stdin(Stdio::null())
-        .output()
-        .ok()?;
-      if !out.status.success() {
-        return None;
-      }
-      let stdout = String::from_utf8_lossy(&out.stdout);
-      return parse_macos_bypass_interface(&stdout);
+      return read_macos_bypass_interface().ok().flatten();
     }
     #[cfg(target_os = "windows")]
     {
@@ -1689,6 +1682,32 @@ mod desktop_runtime {
     }
   }
 
+  #[cfg(target_os = "macos")]
+  fn read_macos_bypass_interface() -> std::io::Result<Option<String>> {
+    let out = Command::new("netstat")
+      .args(["-rn", "-f", "inet"])
+      .stdin(Stdio::null())
+      .output()?;
+    let routes = String::from_utf8_lossy(&out.stdout);
+    if !out.status.success() || !routes.lines().any(|line| {
+      line.split_whitespace().next() == Some("default")
+    }) {
+      return Err(std::io::Error::other("macOS IPv4 routes unavailable"));
+    }
+    Ok(parse_macos_bypass_interface(&routes))
+  }
+
+  #[cfg(target_os = "macos")]
+  pub fn macos_bypass_binding_changed() -> bool {
+    let Ok(next) = read_macos_bypass_interface() else {
+      return false;
+    };
+    CHILD_STATE
+      .get_or_init(|| Mutex::new(None))
+      .lock()
+      .is_ok_and(|state| state.as_ref().is_none_or(|child| child.bypass_iface != next))
+  }
+
   #[allow(dead_code)]
   pub async fn sync_pools(app: &AppHandle, pools: &[ProxyPool]) -> Result<(), String> {
     sync_runtime(
@@ -1705,6 +1724,29 @@ mod desktop_runtime {
     pools: &[ProxyPool],
     relay: &crate::storage::RelayProxyConfig,
     accounts: &[crate::storage::AccountRecord],
+  ) -> Result<(), String> {
+    sync_runtime_at(&runtime_dir(app)?, pools, relay, accounts, runtime_bypass_interface).await
+  }
+
+  fn runtime_bypass_interface() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+      read_macos_bypass_interface().unwrap_or_else(|_| {
+        CHILD_STATE.get().and_then(|state| {
+          state.lock().ok()?.as_ref()?.bypass_iface.clone()
+        })
+      })
+    }
+    #[cfg(not(target_os = "macos"))]
+    detect_physical_bypass_interface()
+  }
+
+  async fn sync_runtime_at(
+    directory: &std::path::Path,
+    pools: &[ProxyPool],
+    relay: &crate::storage::RelayProxyConfig,
+    accounts: &[crate::storage::AccountRecord],
+    detect_bypass: impl FnOnce() -> Option<String>,
   ) -> Result<(), String> {
     let mut flat_items: Vec<(String, &SubscriptionNode, bool)> = Vec::new();
     for pool in pools {
@@ -1749,15 +1791,9 @@ mod desktop_runtime {
 
     let any_bypass = flat_items.iter().any(|(_, _, bypass)| *bypass)
       || relay_spec.as_ref().is_some_and(|r| r.bypass_tun);
-    let bypass_iface = if any_bypass {
-      detect_physical_bypass_interface()
-    } else {
-      None
-    };
+    let bypass_iface = any_bypass.then(detect_bypass).flatten();
 
     let mut hasher = Sha256::new();
-    hasher.update(bypass_iface.as_deref().unwrap_or("").as_bytes());
-    hasher.update(b"\n");
     for (pid, node, bypass) in &flat_items {
       hasher.update(pid.as_bytes());
       hasher.update(b"|");
@@ -1784,25 +1820,28 @@ mod desktop_runtime {
     }
     let next_hash = format!("{:x}", hasher.finalize());
 
-    {
+    let reusable_ports = {
       let lock = CHILD_STATE.get_or_init(|| Mutex::new(None));
-      if let Ok(mut guard) = lock.lock() {
-        if let Some(ref mut existing) = *guard {
-          if existing.config_hash == next_hash && matches!(existing.child.try_wait(), Ok(None)) {
+      let mut guard = lock.lock().map_err(|_| "无法访问 sing-box 运行状态".to_string())?;
+      match guard.as_mut() {
+        Some(existing) if existing.config_hash == next_hash => {
+          if existing.bypass_iface == bypass_iface && matches!(existing.child.try_wait(), Ok(None)) {
             return Ok(());
           }
-          let _ = existing.child.kill();
-          let _ = existing.child.wait();
-          *guard = None;
+          Some(existing.ports.clone())
         }
+        _ => None,
       }
-    }
+    };
 
     let total_ports = flat_items.len()
       + if relay_spec.is_some() { 1 } else { 0 }
       + chained_specs.len();
     let bin = resolve_singbox_binary()?;
-    let ports = allocate_free_ports(total_ports)?;
+    let ports = match reusable_ports {
+      Some(ports) => ports,
+      None => allocate_free_ports(total_ports)?,
+    };
 
     let pool_ports = &ports[..flat_items.len()];
     let mut cursor = flat_items.len();
@@ -1832,12 +1871,20 @@ mod desktop_runtime {
       &chained_entries,
       bypass_iface.as_deref(),
     );
-    let cfg_path = runtime_dir(app)?.join("sing-box-runtime.json");
+    let cfg_path = directory.join("sing-box-runtime.json");
     let cfg_bytes =
       serde_json::to_vec_pretty(&cfg_json).map_err(|e| format!("序列化 sing-box 配置失败: {e}"))?;
     std::fs::write(&cfg_path, cfg_bytes)
       .map_err(|e| format!("写入 sing-box 配置失败: {e}"))?;
 
+    {
+      let lock = CHILD_STATE.get_or_init(|| Mutex::new(None));
+      let mut guard = lock.lock().map_err(|_| "无法访问 sing-box 运行状态".to_string())?;
+      if let Some(existing) = guard.as_mut() {
+        let _ = existing.child.kill();
+        let _ = existing.child.wait();
+      }
+    }
     let mut child = spawn_singbox_process(&bin, &cfg_path)?;
     if let Err(err) = wait_port_ready(ports[0], &mut child).await {
       let _ = child.kill();
@@ -1881,11 +1928,53 @@ mod desktop_runtime {
     if let Ok(mut guard) = child_lock.lock() {
       *guard = Some(ManagedChild {
         config_hash: next_hash,
+        bypass_iface,
+        ports,
         child,
       });
     }
 
     Ok(())
+  }
+
+  #[cfg(all(test, target_os = "macos"))]
+  #[tokio::test]
+  async fn route_rebind_keeps_ports_and_unchanged_binding_keeps_child() {
+    let dir = std::env::temp_dir().join(format!("maam-rebind-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+      fn drop(&mut self) {
+        shutdown_all();
+        let _ = std::fs::remove_dir_all(&self.0);
+      }
+    }
+    let _cleanup = Cleanup(dir.clone());
+    let mut pool: ProxyPool = serde_json::from_value(json!({"id": "test", "name": "test"})).unwrap();
+    pool.subscription_nodes =
+      parse_subscription_content("ss://YWVzLTEyOC1nY206cGFzcw@127.0.0.1:31337#test").unwrap();
+    let pools = [pool];
+    let relay = crate::storage::RelayProxyConfig::default();
+    let child_snapshot = || {
+      let guard = CHILD_STATE.get().unwrap().lock().unwrap();
+      let child = guard.as_ref().unwrap();
+      (child.child.id(), child.ports.clone())
+    };
+    sync_runtime_at(&dir, &pools, &relay, &[], || None).await.unwrap();
+    let (old_pid, old_ports) = child_snapshot();
+    let routes = "default 192.168.1.1 UGScg en1\n128.0/1 198.18.0.1 UGSc utun5\n";
+    sync_runtime_at(&dir, &pools, &relay, &[], || parse_macos_bypass_interface(routes))
+      .await.unwrap();
+    let (new_pid, new_ports) = child_snapshot();
+    assert_ne!(old_pid, new_pid);
+    assert_eq!(old_ports, new_ports);
+    let config: Value = serde_json::from_slice(
+      &std::fs::read(dir.join("sing-box-runtime.json")).unwrap(),
+    ).unwrap();
+    assert_eq!(config["outbounds"][0]["bind_interface"], "en1");
+    sync_runtime_at(&dir, &pools, &relay, &[], || parse_macos_bypass_interface(routes))
+      .await.unwrap();
+    assert_eq!(child_snapshot(), (new_pid, new_ports));
   }
 
   pub async fn probe_chained_proxy_temp(
@@ -2075,6 +2164,8 @@ pub use desktop_runtime::{
   get_chained_account_proxy, get_pool_local_nodes, get_pool_local_proxies, get_relay_local_proxy,
   probe_chained_proxy_temp, shutdown_all, sync_pools, sync_runtime, test_subscription_nodes_temp,
 };
+#[cfg(all(desktop, target_os = "macos"))]
+pub use desktop_runtime::macos_bypass_binding_changed;
 
 #[cfg(not(desktop))]
 pub fn get_pool_local_nodes(_pool_id: &str) -> Vec<PoolLocalNode> {
