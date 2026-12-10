@@ -58,6 +58,8 @@
     "allow-export-protocol-capture",
     "allow-remove-account",
     "allow-reorder-accounts",
+    "allow-reorder-providers",
+    "allow-reorder-group-chats",
     "allow-reload-account",
     "allow-clear-account-data",
     "allow-reveal-downloaded-file",
@@ -142,6 +144,18 @@
     "allow-save-im-channel",
     "allow-delete-im-channel",
     "allow-start-wechat-ilink-qr-login",
-    "allow-poll-wechat-ilink-qr-login"
+    "allow-poll-wechat-ilink-qr-login",
+    "allow-fetch-openai-models",
+    "allow-check-desktop-control-permissions",
+    "allow-open-desktop-permission-settings",
+    "allow-update-computer-use-settings",
+    "allow-stop-desktop-control",
+    "allow-resolve-desktop-approval",
+    "allow-get-local-mcp-status",
+    "allow-update-local-mcp-server",
+    "allow-upsert-mcp-server",
+    "allow-delete-mcp-server",
+    "allow-test-mcp-server",
+    "allow-pick-local-attachment-files"
   ]
 }

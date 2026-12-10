@@ -338,3 +338,76 @@ test("ALLOW_REGISTER=true enforces INVITE_CODE", async () => {
   });
   assert.equal(good.status, 200);
 });
+
+test("login reuses requested deviceId and cleans offline duplicate same-platform sessions", async () => {
+  const { req, openWs } = createMockHarness({ ALLOW_REGISTER: "first_only" });
+
+  const reg = await (
+    await req("POST", "/v1/auth/register", {
+      json: {
+        username: "alice",
+        password: "secret-password-1",
+        deviceId: "mac-fixed-device-1",
+        deviceName: "Diehao macOS",
+        platform: "macos",
+      },
+    })
+  ).json();
+  assert.equal(reg.deviceId, "mac-fixed-device-1");
+
+  const relogin = await (
+    await req("POST", "/v1/auth/login", {
+      json: {
+        username: "alice",
+        password: "secret-password-1",
+        deviceId: "mac-fixed-device-1",
+        deviceName: "Diehao macOS",
+        platform: "macos",
+      },
+    })
+  ).json();
+  assert.equal(relogin.deviceId, "mac-fixed-device-1");
+
+  // First Android login (stays offline)
+  const and1 = await (
+    await req("POST", "/v1/auth/login", {
+      json: {
+        username: "alice",
+        password: "secret-password-1",
+        deviceName: "Diehao Android",
+        platform: "android",
+      },
+    })
+  ).json();
+
+  // Second recent Android login without deviceId keeps both recent Android devices (only >7d offline cleaned)
+  const and2 = await (
+    await req("POST", "/v1/auth/login", {
+      json: {
+        username: "alice",
+        password: "secret-password-1",
+        deviceName: "Diehao Android",
+        platform: "android",
+      },
+    })
+  ).json();
+  assert.notEqual(and1.deviceId, and2.deviceId);
+
+  // If Android 2 has an active WS connection, another Android with same name is NOT deleted
+  await openWs(and2.accessToken);
+  const and3 = await (
+    await req("POST", "/v1/auth/login", {
+      json: {
+        username: "alice",
+        password: "secret-password-1",
+        deviceId: "android-second-phone",
+        deviceName: "Diehao Android",
+        platform: "android",
+      },
+    })
+  ).json();
+  assert.equal(and3.deviceId, "android-second-phone");
+
+  const devs = await (await req("GET", "/v1/auth/devices", { token: relogin.accessToken })).json();
+  assert.equal(devs.devices.length, 4);
+});

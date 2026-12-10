@@ -90,6 +90,22 @@ pub struct WebDavConfig {
   pub last_sync_status: String,
 }
 
+impl WebDavConfig {
+  pub fn ensure_device_id(&mut self) -> String {
+    let clean = self.sync_device_id.trim();
+    if clean.len() >= 8 {
+      let id = clean.to_string();
+      if self.sync_device_id != id {
+        self.sync_device_id = id.clone();
+      }
+      return id;
+    }
+    let id = Uuid::new_v4().hyphenated().to_string();
+    self.sync_device_id = id.clone();
+    id
+  }
+}
+
 impl Default for WebDavConfig {
   fn default() -> Self {
     Self {
@@ -361,6 +377,162 @@ pub struct ImWechatQrPollResult {
   pub message: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ComputerUseApprovalMode {
+  AlwaysAsk,
+  AutoGuiAskShell,
+  AutoAll,
+}
+
+impl Default for ComputerUseApprovalMode {
+  fn default() -> Self {
+    Self::AutoGuiAskShell
+  }
+}
+
+pub fn default_computer_use_blocklist() -> Vec<String> {
+  vec![
+    "Keychain Access".to_string(),
+    "1Password".to_string(),
+    "Bitwarden".to_string(),
+    "Passwords".to_string(),
+    "System Settings".to_string(),
+    "com.apple.keychainaccess".to_string(),
+    "com.apple.Passwords".to_string(),
+  ]
+}
+
+pub fn default_computer_use_max_steps() -> u8 {
+  0
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ComputerUseSettings {
+  #[serde(default)]
+  pub enabled: bool,
+  #[serde(default)]
+  pub approval_mode: ComputerUseApprovalMode,
+  #[serde(default = "default_computer_use_max_steps")]
+  pub max_steps: u8,
+  #[serde(default = "default_computer_use_blocklist")]
+  pub app_blocklist: Vec<String>,
+  #[serde(default)]
+  pub app_allowlist: Vec<String>,
+  #[serde(default)]
+  pub allow_remote_control: bool,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub local_brain_agent_id: Option<String>,
+}
+
+impl Default for ComputerUseSettings {
+  fn default() -> Self {
+    Self {
+      enabled: false,
+      approval_mode: ComputerUseApprovalMode::AutoGuiAskShell,
+      max_steps: default_computer_use_max_steps(),
+      app_blocklist: default_computer_use_blocklist(),
+      app_allowlist: Vec::new(),
+      allow_remote_control: false,
+      local_brain_agent_id: None,
+    }
+  }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteHostPresence {
+  pub device_id: String,
+  pub device_name: String,
+  pub platform: String,
+  pub remote_control_enabled: bool,
+  #[serde(default)]
+  pub hosted_agent_ids: Vec<String>,
+  pub last_seen_ms: u64,
+}
+
+pub fn default_local_mcp_port() -> u16 {
+  19732
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum McpTransportKind {
+  #[default]
+  Stdio,
+  Http,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpServerConfig {
+  pub id: String,
+  pub name: String,
+  #[serde(default = "default_true")]
+  pub enabled: bool,
+  #[serde(default)]
+  pub transport: McpTransportKind,
+  #[serde(default)]
+  pub command: String,
+  #[serde(default)]
+  pub args: Vec<String>,
+  #[serde(default)]
+  pub url: String,
+  #[serde(default, skip_serializing_if = "String::is_empty")]
+  pub bearer_token: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalMcpServerConfig {
+  #[serde(default)]
+  pub enabled: bool,
+  #[serde(default = "default_local_mcp_port")]
+  pub port: u16,
+  #[serde(default)]
+  pub token: String,
+}
+
+impl Default for LocalMcpServerConfig {
+  fn default() -> Self {
+    Self {
+      enabled: false,
+      port: default_local_mcp_port(),
+      token: String::new(),
+    }
+  }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalMcpStatus {
+  pub supported: bool,
+  pub enabled: bool,
+  pub running: bool,
+  pub port: u16,
+  pub token: String,
+  pub endpoint: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpDiscoveredToolInfo {
+  pub name: String,
+  pub description: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpToolTestResult {
+  pub ok: bool,
+  pub tools: Vec<McpDiscoveredToolInfo>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub error: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
@@ -407,7 +579,13 @@ pub struct AppSettings {
   #[serde(default)]
   pub browser_bridge: BrowserBridgeConfig,
   #[serde(default)]
+  pub computer_use: ComputerUseSettings,
+  #[serde(default)]
   pub im_channels: Vec<ImChannelConfig>,
+  #[serde(default)]
+  pub mcp_servers: Vec<McpServerConfig>,
+  #[serde(default)]
+  pub local_mcp: LocalMcpServerConfig,
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
   pub provider_order: Vec<String>,
 }
@@ -436,7 +614,10 @@ impl Default for AppSettings {
       relay_proxy: RelayProxyConfig::default(),
       webdav: WebDavConfig::default(),
       browser_bridge: BrowserBridgeConfig::default(),
+      computer_use: ComputerUseSettings::default(),
       im_channels: Vec::new(),
+      mcp_servers: Vec::new(),
+      local_mcp: LocalMcpServerConfig::default(),
       provider_order: Vec::new(),
     }
   }
@@ -679,9 +860,60 @@ pub struct ExternalAgentRecord {
   pub workdir: Option<String>,
   #[serde(default)]
   pub created_at_ms: u64,
+  #[serde(default)]
+  pub provider_preset: String,
+  #[serde(default)]
+  pub supports_vision: bool,
+  #[serde(default)]
+  pub enable_computer_use: bool,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub host_device_id: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub host_device_name: Option<String>,
 }
 
 impl ExternalAgentRecord {
+  pub fn is_local_only_endpoint(base_url: &str) -> bool {
+    let raw = base_url.trim();
+    if raw.is_empty() {
+      return false;
+    }
+    let candidate = if raw.contains("://") {
+      raw.to_string()
+    } else {
+      format!("https://{raw}")
+    };
+    let Ok(parsed) = url::Url::parse(&candidate) else {
+      return false;
+    };
+    let Some(host) = parsed.host_str().map(|s| {
+      s.trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase()
+    }) else {
+      return false;
+    };
+    if matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1" | "0.0.0.0")
+      || host.ends_with(".local")
+      || host.ends_with(".localhost")
+    {
+      return true;
+    }
+    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+      return ip.is_private() || ip.is_loopback() || ip.is_link_local();
+    }
+    if let Ok(ip6) = host.parse::<std::net::Ipv6Addr>() {
+      return ip6.is_loopback();
+    }
+    false
+  }
+
+  pub fn requires_host_binding(&self) -> bool {
+    self.kind == ExternalAgentKind::LocalCli
+      || self.enable_computer_use
+      || Self::is_local_only_endpoint(&self.base_url)
+  }
+
   pub fn account_key(&self) -> AccountKey {
     AccountKey {
       provider_id: match self.kind {
@@ -822,6 +1054,8 @@ pub struct GroupChatMessage {
   pub remote_id: Option<String>,
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
   pub note_actions: Vec<AiNoteActionRecord>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub reply_to_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -849,6 +1083,8 @@ pub struct GroupChatRecord {
   pub commander: Option<AccountKey>,
   #[serde(default)]
   pub thread_bindings: Vec<GroupThreadBinding>,
+  #[serde(default = "default_true")]
+  pub cross_member_context: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1778,6 +2014,65 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         settings.browser_bridge.require_approval_for_sensitive = v;
       }
     }
+    if let Some(cu_val) = settings_obj
+      .get("computerUse")
+      .or_else(|| settings_obj.get("computer_use"))
+    {
+      if let Ok(mut parsed_cu) = serde_json::from_value::<ComputerUseSettings>(cu_val.clone()) {
+        parsed_cu.max_steps = parsed_cu.max_steps.clamp(0, 100);
+        parsed_cu.app_blocklist = parsed_cu
+          .app_blocklist
+          .into_iter()
+          .map(|s| s.trim().to_string())
+          .filter(|s| !s.is_empty())
+          .collect();
+        parsed_cu.app_allowlist = parsed_cu
+          .app_allowlist
+          .into_iter()
+          .map(|s| s.trim().to_string())
+          .filter(|s| !s.is_empty())
+          .collect();
+        settings.computer_use = parsed_cu;
+        settings.computer_use.local_brain_agent_id = settings
+          .computer_use
+          .local_brain_agent_id
+          .as_deref()
+          .and_then(normalize_uuid);
+      }
+    }
+    if let Some(mcp_arr) = settings_obj
+      .get("mcpServers")
+      .or_else(|| settings_obj.get("mcp_servers"))
+      .and_then(|v| v.as_array())
+    {
+      let mut seen_mcp = HashSet::new();
+      for item in mcp_arr {
+        if let Ok(mut srv) = serde_json::from_value::<McpServerConfig>(item.clone()) {
+          srv.id = srv.id.trim().to_string();
+          srv.name = srv.name.trim().to_string();
+          srv.command = srv.command.trim().to_string();
+          srv.url = srv.url.trim().to_string();
+          srv.bearer_token = srv.bearer_token.trim().to_string();
+          if srv.id.is_empty() || srv.name.is_empty() || !seen_mcp.insert(srv.id.clone()) {
+            dirty = true;
+            continue;
+          }
+          settings.mcp_servers.push(srv);
+        }
+      }
+    }
+    if let Some(lm_val) = settings_obj
+      .get("localMcp")
+      .or_else(|| settings_obj.get("local_mcp"))
+    {
+      if let Ok(mut parsed_lm) = serde_json::from_value::<LocalMcpServerConfig>(lm_val.clone()) {
+        if parsed_lm.port < 1024 {
+          parsed_lm.port = default_local_mcp_port();
+        }
+        parsed_lm.token = parsed_lm.token.trim().to_string();
+        settings.local_mcp = parsed_lm;
+      }
+    }
     if let Some(im_arr) = settings_obj
       .get("imChannels")
       .or_else(|| settings_obj.get("im_channels"))
@@ -1916,6 +2211,36 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         .or_else(|| ext_obj.get("created_at_ms"))
         .and_then(|v| v.as_u64())
         .unwrap_or_else(now_ms);
+      let provider_preset = ext_obj
+        .get("providerPreset")
+        .or_else(|| ext_obj.get("provider_preset"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+      let supports_vision = ext_obj
+        .get("supportsVision")
+        .or_else(|| ext_obj.get("supports_vision"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+      let enable_computer_use = ext_obj
+        .get("enableComputerUse")
+        .or_else(|| ext_obj.get("enable_computer_use"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+      let host_device_id = ext_obj
+        .get("hostDeviceId")
+        .or_else(|| ext_obj.get("host_device_id"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+      let host_device_name = ext_obj
+        .get("hostDeviceName")
+        .or_else(|| ext_obj.get("host_device_name"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
       external_agents.push(ExternalAgentRecord {
         id: ext_id,
         kind,
@@ -1927,6 +2252,11 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         args,
         workdir,
         created_at_ms: ext_created,
+        provider_preset,
+        supports_vision,
+        enable_computer_use,
+        host_device_id,
+        host_device_name,
       });
     }
   }
@@ -2126,6 +2456,12 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
             .and_then(|v| v.as_str())
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
+          let reply_to_id = msg_obj
+            .get("replyToId")
+            .or_else(|| msg_obj.get("reply_to_id"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
           let status = if status == GroupReplyStatus::WaitingApproval && pending_approval.is_none() {
             dirty = true;
             error.get_or_insert_with(|| "上次授权请求状态不完整".to_string());
@@ -2150,6 +2486,7 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
             pending_approval,
             remote_id,
             note_actions,
+            reply_to_id,
           });
         }
       }
@@ -2343,6 +2680,12 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         }
       }
 
+      let cross_member_context = item_obj
+        .get("crossMemberContext")
+        .or_else(|| item_obj.get("cross_member_context"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+
       group_chats.push(GroupChatRecord {
         id,
         name,
@@ -2356,6 +2699,7 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         max_relay_hops,
         commander,
         thread_bindings,
+        cross_member_context,
       });
     }
   }
@@ -3392,5 +3736,17 @@ mod tests {
     assert!(store.settings.webdav.auto_pull_on_resume);
     assert_eq!(store.notes.len(), 1);
     assert_eq!(store.notes[0].id, "n1");
+  }
+
+  #[test]
+  fn external_agent_local_only_endpoint_detection() {
+    use super::ExternalAgentRecord;
+    assert!(ExternalAgentRecord::is_local_only_endpoint("http://127.0.0.1:3425/v1"));
+    assert!(ExternalAgentRecord::is_local_only_endpoint("http://localhost:11434/v1"));
+    assert!(ExternalAgentRecord::is_local_only_endpoint("http://192.168.1.10:8080/v1"));
+    assert!(ExternalAgentRecord::is_local_only_endpoint("http://mac.local:3000/v1"));
+    assert!(!ExternalAgentRecord::is_local_only_endpoint("https://api.openai.com/v1"));
+    assert!(!ExternalAgentRecord::is_local_only_endpoint("https://openrouter.ai/api/v1"));
+    assert!(!ExternalAgentRecord::is_local_only_endpoint(""));
   }
 }

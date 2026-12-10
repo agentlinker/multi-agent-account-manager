@@ -217,3 +217,89 @@ async fn first_only_lock_login_devices_snapshot_events_ws_and_blobs() {
 
   let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn login_dedups_same_device_id_and_stale_offline_same_platform() {
+  let (base, dir) = spawn_test_server(RegisterMode::FirstOnly, None).await;
+  let http = reqwest::Client::new();
+
+  let reg: Value = http
+    .post(format!("{base}/v1/auth/register"))
+    .json(&json!({
+      "username": "alice",
+      "password": "secret123",
+      "deviceId": "dev-mac-fixed-1",
+      "deviceName": "Diehao macOS",
+      "platform": "macos"
+    }))
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+  assert_eq!(reg["deviceId"], json!("dev-mac-fixed-1"));
+  let mac_tok = reg["accessToken"].as_str().unwrap().to_string();
+
+  let l_same: Value = http
+    .post(format!("{base}/v1/auth/login"))
+    .json(&json!({
+      "username": "alice",
+      "password": "secret123",
+      "deviceId": "dev-mac-fixed-1",
+      "deviceName": "Diehao macOS",
+      "platform": "macos"
+    }))
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+  assert_eq!(l_same["deviceId"], json!("dev-mac-fixed-1"));
+  let mac_tok_2 = l_same["accessToken"].as_str().unwrap().to_string();
+  assert_ne!(mac_tok, mac_tok_2);
+
+  let a1: Value = http
+    .post(format!("{base}/v1/auth/login"))
+    .json(&json!({
+      "username": "alice",
+      "password": "secret123",
+      "deviceName": "Diehao Android",
+      "platform": "android"
+    }))
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+  let a2: Value = http
+    .post(format!("{base}/v1/auth/login"))
+    .json(&json!({
+      "username": "alice",
+      "password": "secret123",
+      "deviceName": "Diehao Android",
+      "platform": "android"
+    }))
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+  assert_ne!(a1["deviceId"], a2["deviceId"]);
+
+  let devs: Value = http
+    .get(format!("{base}/v1/auth/devices"))
+    .bearer_auth(&mac_tok_2)
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+  assert_eq!(devs["devices"].as_array().unwrap().len(), 3);
+
+  let _ = std::fs::remove_dir_all(&dir);
+}

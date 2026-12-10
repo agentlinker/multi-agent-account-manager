@@ -1050,6 +1050,9 @@ fn is_virtual_tun_iface(name: &str) -> bool {
     "nekoray",
     "v2ray",
     "tap-windows",
+    "meta",
+    "verge",
+    "flclash",
     "virtual",
     "loopback",
   ];
@@ -1070,12 +1073,21 @@ pub fn parse_macos_bypass_interface(netstat_output: &str) -> Option<String> {
     }
     if *destination == "default" {
       default_routes.push((*gateway, *iface));
-    } else if iface.starts_with("utun") {
-      if let Some((network, prefix)) = destination.split_once('/') {
+    } else if is_virtual_tun_iface(iface) {
+      if destination.starts_with("198.18.") || destination.starts_with("198.18/") {
+        has_split_tun_route = true;
+      } else if let Some((network, prefix)) = destination.split_once('/') {
         if let Some(first_octet) = network.split('.').next() {
           has_split_tun_route |= matches!(
             (first_octet, prefix),
-            ("0" | "128", "1") | ("0" | "64" | "128" | "192", "2")
+            ("0" | "128", "1")
+              | ("0" | "64" | "128" | "192", "2")
+              | ("1", "8")
+              | ("2", "7")
+              | ("4", "6")
+              | ("8", "5")
+              | ("16", "4")
+              | ("32", "3")
           );
         }
       }
@@ -1117,11 +1129,26 @@ pub fn parse_windows_bypass_interface(json_output: &str) -> Option<String> {
     is_virt || is_virtual_tun_iface(name) || is_virtual_tun_iface(desc)
   };
   let first = *items.first()?;
-  if !is_virtual_item(first) {
+  let has_prefix_info = items
+    .iter()
+    .any(|item| item.get("Prefix").and_then(|v| v.as_str()).is_some_and(|s| !s.trim().is_empty()));
+  let has_tun_takeover = if has_prefix_info {
+    items.iter().any(|item| {
+      let prefix = item.get("Prefix").and_then(|v| v.as_str()).map(str::trim).unwrap_or("");
+      is_virtual_item(item) && matches!(prefix, "" | "0.0.0.0/0" | "0.0.0.0/1" | "128.0.0.0/1")
+    })
+  } else {
+    is_virtual_item(first)
+  };
+  if !has_tun_takeover {
     return None;
   }
-  for item in items.into_iter().skip(1) {
+  for item in items {
     if is_virtual_item(item) {
+      continue;
+    }
+    let prefix = item.get("Prefix").and_then(|v| v.as_str()).map(str::trim).unwrap_or("");
+    if !prefix.is_empty() && prefix != "0.0.0.0/0" {
       continue;
     }
     let name = item.get("Name").and_then(|v| v.as_str()).map(str::trim).unwrap_or("");
@@ -1160,7 +1187,7 @@ fn resolve_domain_strategy(enable_ipv6: bool, ipv4_route: bool) -> &'static str 
 fn build_dns_block(detour: &str, enable_ipv6: bool, ipv4_route: bool) -> Value {
   let strategy = resolve_domain_strategy(enable_ipv6, ipv4_route);
   let (tag, address) = if ipv4_route {
-    ("direct_dns", "223.5.5.5")
+    ("direct_dns", "https://223.5.5.5/dns-query")
   } else {
     ("direct_dns_v6", "2400:3200::1")
   };
@@ -1460,7 +1487,7 @@ pub fn build_singbox_config_full(
   if let Some(obj) = root.as_object_mut() {
     if any_bypass && bypass_iface.is_some() {
       obj.insert("dns".to_string(), build_bypass_dns_block(enable_ipv6, ipv4_route));
-    } else if cfg!(mobile) || enable_ipv6 || !ipv4_route {
+    } else {
       obj.insert("dns".to_string(), build_direct_dns_block(enable_ipv6, ipv4_route));
     }
   }
@@ -1528,7 +1555,7 @@ pub fn build_singbox_test_config(
   if let Some(obj) = root.as_object_mut() {
     if bypass_iface.is_some() {
       obj.insert("dns".to_string(), build_bypass_dns_block(enable_ipv6, ipv4_route));
-    } else if cfg!(mobile) || enable_ipv6 || !ipv4_route {
+    } else {
       obj.insert("dns".to_string(), build_direct_dns_block(enable_ipv6, ipv4_route));
     }
   }
@@ -1766,7 +1793,7 @@ mod desktop_runtime {
       use std::os::windows::process::CommandExt;
       const CREATE_NO_WINDOW: u32 = 0x0800_0000;
       let script = r#"
-        $routes = Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Sort-Object RouteMetric, InterfaceMetric
+        $routes = Get-NetRoute -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.DestinationPrefix -in @('0.0.0.0/0', '0.0.0.0/1', '128.0.0.0/1') } | Sort-Object { $_.RouteMetric + $_.InterfaceMetric }
         $adapters = @{}
         Get-NetAdapter -ErrorAction SilentlyContinue | ForEach-Object { $adapters[$_.ifIndex] = $_ }
         $items = @()
@@ -1778,6 +1805,7 @@ mod desktop_runtime {
               Desc = [string]$a.InterfaceDescription
               Virtual = [bool]$a.Virtual
               Gw = [string]$r.NextHop
+              Prefix = [string]$r.DestinationPrefix
             }
           }
         }
@@ -2194,6 +2222,117 @@ mod desktop_runtime {
     Ok(result)
   }
 
+  async fn run_singbox_test_batch(
+    app: &AppHandle,
+    bin: &PathBuf,
+    active: &[&SubscriptionNode],
+    bypass_iface: Option<&str>,
+    enable_ipv6: bool,
+  ) -> Result<Vec<(String, String, Result<(u64, String), String>)>, String> {
+    const PROBE_PRIMARY: &str = "http%3A%2F%2Fwww.gstatic.com%2Fgenerate_204";
+    const PROBE_FALLBACK: &str = "http%3A%2F%2Fcp.cloudflare.com%2Fgenerate_204";
+
+    let clash_api_port = *allocate_free_ports(1)?
+      .first()
+      .ok_or_else(|| "分配本地测速端口失败".to_string())?;
+    let cfg_json = build_singbox_test_config(active, clash_api_port, bypass_iface, enable_ipv6);
+    let cfg_path = runtime_dir(app)?.join("sing-box-test.json");
+    let cfg_bytes =
+      serde_json::to_vec_pretty(&cfg_json).map_err(|e| format!("序列化测速配置失败: {e}"))?;
+    std::fs::write(&cfg_path, cfg_bytes)
+      .map_err(|e| format!("写入测速配置失败: {e}"))?;
+
+    let mut child = spawn_singbox_process(bin, &cfg_path)?;
+    if let Err(err) = wait_port_ready(clash_api_port, &mut child).await {
+      let _ = child.kill();
+      let _ = child.wait();
+      let _ = std::fs::remove_file(&cfg_path);
+      return Err(err);
+    }
+
+    let client = crate::platform::new_reqwest_client_builder()
+      .no_proxy()
+      .connect_timeout(Duration::from_secs(2))
+      .timeout(Duration::from_secs(7))
+      .build()
+      .map_err(|e| format!("初始化测速客户端失败: {e}"))?;
+
+    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(12));
+    let mut tasks = Vec::with_capacity(active.len());
+    let bypass_tag = if bypass_iface.is_some() {
+      "（已绕过 TUN）"
+    } else {
+      ""
+    };
+    for (idx, node) in active.iter().enumerate() {
+      let node_id = node.id.clone();
+      let label = format!("[{}] {}", node.protocol.to_ascii_uppercase(), node.name);
+      let cli = client.clone();
+      let permit_sem = std::sync::Arc::clone(&sem);
+      let suffix = bypass_tag.to_string();
+      tasks.push(tokio::spawn(async move {
+        let _permit = permit_sem.acquire_owned().await;
+        let mut final_res: Result<(u64, String), String> = Err("节点连接超时".to_string());
+        for probe_encoded in [PROBE_PRIMARY, PROBE_FALLBACK] {
+          let api_url = format!(
+            "http://127.0.0.1:{clash_api_port}/proxies/out_{idx}/delay?url={probe_encoded}&timeout=5000"
+          );
+          match cli.get(&api_url).send().await {
+            Ok(resp) => {
+              let status = resp.status();
+              let body: Value = resp.json().await.unwrap_or(Value::Null);
+              if status.is_success() {
+                if let Some(delay) = body.get("delay").and_then(|v| v.as_u64()).filter(|d| *d > 0) {
+                  final_res = Ok((delay, format!("节点连通 · 延迟 {delay}ms{suffix}")));
+                  break;
+                }
+                final_res = Err("测速未返回有效延迟".to_string());
+              } else {
+                let msg = body
+                  .get("message")
+                  .and_then(|v| v.as_str())
+                  .unwrap_or("");
+                final_res = if status.as_u16() == 504 || msg.eq_ignore_ascii_case("Timeout") {
+                  Err("节点连接超时".to_string())
+                } else if !msg.is_empty() {
+                  Err(format!("节点不可用: {msg}"))
+                } else {
+                  Err(format!("节点不可用 (HTTP {})", status.as_u16()))
+                };
+              }
+            }
+            Err(err) => {
+              let is_connect = err.is_connect();
+              final_res = if err.is_timeout() {
+                Err("本地测速响应超时".to_string())
+              } else if is_connect {
+                Err("本地测速进程连接失败".to_string())
+              } else {
+                Err(format!("测速请求失败: {}", err.without_url()))
+              };
+              if is_connect {
+                break;
+              }
+            }
+          }
+        }
+        (node_id, label, final_res)
+      }));
+    }
+
+    let mut results = Vec::with_capacity(tasks.len());
+    for t in tasks {
+      if let Ok(item) = t.await {
+        results.push(item);
+      }
+    }
+
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_file(&cfg_path);
+    Ok(results)
+  }
+
   pub async fn test_subscription_nodes_temp(
     app: &AppHandle,
     nodes: &[SubscriptionNode],
@@ -2209,99 +2348,22 @@ mod desktop_runtime {
     }
 
     let bin = resolve_singbox_binary()?;
-    let clash_api_port = *allocate_free_ports(1)?
-      .first()
-      .ok_or_else(|| "分配本地测速端口失败".to_string())?;
     let bypass_iface = if bypass_tun {
       detect_physical_bypass_interface()
     } else {
       None
     };
-    let cfg_json = build_singbox_test_config(
-      &active,
-      clash_api_port,
-      bypass_iface.as_deref(),
-      enable_ipv6,
-    );
-    let cfg_path = runtime_dir(app)?.join("sing-box-test.json");
-    let cfg_bytes =
-      serde_json::to_vec_pretty(&cfg_json).map_err(|e| format!("序列化测速配置失败: {e}"))?;
-    std::fs::write(&cfg_path, cfg_bytes)
-      .map_err(|e| format!("写入测速配置失败: {e}"))?;
-
-    let mut child = spawn_singbox_process(&bin, &cfg_path)?;
-    if let Err(err) = wait_port_ready(clash_api_port, &mut child).await {
-      let _ = child.kill();
-      let _ = child.wait();
-      let _ = std::fs::remove_file(&cfg_path);
-      return Err(err);
-    }
-
-    let client = crate::platform::new_reqwest_client_builder()
-      .no_proxy()
-      .connect_timeout(Duration::from_secs(2))
-      .timeout(Duration::from_secs(6))
-      .build()
-      .map_err(|e| format!("初始化测速客户端失败: {e}"))?;
-
-    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(12));
-    let mut tasks = Vec::with_capacity(active.len());
-    let bypass_tag = if bypass_iface.is_some() {
-      "（已绕过 TUN）"
-    } else {
-      ""
-    };
-    for (idx, node) in active.iter().enumerate() {
-      let node_id = node.id.clone();
-      let label = format!("[{}] {}", node.protocol.to_ascii_uppercase(), node.name);
-      let api_url = format!(
-        "http://127.0.0.1:{clash_api_port}/proxies/out_{idx}/delay?url=http%3A%2F%2Fwww.gstatic.com%2Fgenerate_204&timeout=5000"
-      );
-      let cli = client.clone();
-      let permit_sem = std::sync::Arc::clone(&sem);
-      let suffix = bypass_tag.to_string();
-      tasks.push(tokio::spawn(async move {
-        let _permit = permit_sem.acquire_owned().await;
-        let res = match cli.get(&api_url).send().await {
-          Ok(resp) => {
-            let status = resp.status();
-            let body: Value = resp.json().await.unwrap_or(Value::Null);
-            if status.is_success() {
-              if let Some(delay) = body.get("delay").and_then(|v| v.as_u64()).filter(|d| *d > 0) {
-                Ok((delay, format!("节点连通 · 延迟 {delay}ms{suffix}")))
-              } else {
-                Err("测速未返回有效延迟".to_string())
-              }
-            } else {
-              let msg = body
-                .get("message")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-              if status.as_u16() == 504 || msg.eq_ignore_ascii_case("Timeout") {
-                Err("节点连接超时".to_string())
-              } else if !msg.is_empty() {
-                Err(format!("节点不可用: {msg}"))
-              } else {
-                Err(format!("节点不可用 (HTTP {})", status.as_u16()))
-              }
-            }
-          }
-          Err(err) => Err(format!("测速请求失败: {err}")),
-        };
-        (node_id, label, res)
-      }));
-    }
-
-    let mut results = Vec::with_capacity(tasks.len());
-    for t in tasks {
-      if let Ok(item) = t.await {
-        results.push(item);
+    let results =
+      run_singbox_test_batch(app, &bin, &active, bypass_iface.as_deref(), enable_ipv6).await?;
+    if bypass_iface.is_some() && results.iter().all(|(_, _, r)| r.is_err()) {
+      if let Ok(fallback_results) =
+        run_singbox_test_batch(app, &bin, &active, None, enable_ipv6).await
+      {
+        if fallback_results.iter().any(|(_, _, r)| r.is_ok()) {
+          return Ok(fallback_results);
+        }
       }
     }
-
-    let _ = child.kill();
-    let _ = child.wait();
-    let _ = std::fs::remove_file(&cfg_path);
     Ok(results)
   }
 }
@@ -2501,6 +2563,17 @@ default                                 fe80::1%en0                     UGcIg   
       parse_macos_bypass_interface(with_ipv6_zone),
       Some("en0".to_string())
     );
+
+    let with_fakeip_route = "\
+Internet:
+Destination        Gateway            Flags               Netif Expire
+default            192.168.1.1        UGScIg                en0
+198.18/15          link#24            UCS                 utun6
+";
+    assert_eq!(
+      parse_macos_bypass_interface(with_fakeip_route),
+      Some("en0".to_string())
+    );
   }
 
   #[test]
@@ -2546,6 +2619,16 @@ default            192.168.1.1        UGScg                 en0
     assert_eq!(
       parse_windows_bypass_interface(with_wintun),
       Some("Ethernet".to_string())
+    );
+
+    let clash_verge_split = r#"[
+      {"Name":"WLAN","Desc":"Intel Wi-Fi 6E","Virtual":false,"Gw":"192.168.1.1","Prefix":"0.0.0.0/0"},
+      {"Name":"Meta","Desc":"Meta Virtual Adapter","Virtual":false,"Gw":"0.0.0.0","Prefix":"0.0.0.0/1"},
+      {"Name":"Meta","Desc":"Meta Virtual Adapter","Virtual":false,"Gw":"0.0.0.0","Prefix":"128.0.0.0/1"}
+    ]"#;
+    assert_eq!(
+      parse_windows_bypass_interface(clash_verge_split),
+      Some("WLAN".to_string())
     );
 
     let direct_only = r#"{"Name":"WLAN","Desc":"Intel Wi-Fi","Virtual":false,"Gw":"192.168.1.1"}"#;
@@ -2604,6 +2687,21 @@ default            192.168.1.1        UGScg                 en0
         .unwrap();
       let _ = std::fs::remove_file(&tmp);
       assert!(status.success(), "sing-box check failed for direct ipv6 config");
+    }
+
+    let cfg_direct_v4 = build_singbox_test_config(&refs, 19882, None, false);
+    assert!(cfg_direct_v4.get("dns").is_some(), "direct test config should include dns");
+    if let Ok(bin) = desktop_runtime::resolve_singbox_binary() {
+      let tmp = std::env::temp_dir().join(format!("singbox-direct-v4-{}.json", uuid::Uuid::new_v4()));
+      std::fs::write(&tmp, serde_json::to_vec_pretty(&cfg_direct_v4).unwrap()).unwrap();
+      let status = std::process::Command::new(&bin)
+        .arg("check")
+        .arg("-c")
+        .arg(&tmp)
+        .status()
+        .unwrap();
+      let _ = std::fs::remove_file(&tmp);
+      assert!(status.success(), "sing-box check failed for direct ipv4 config");
     }
   }
 

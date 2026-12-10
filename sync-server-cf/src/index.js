@@ -304,8 +304,7 @@ export class SyncHubDO {
     };
   }
 
-  async createDeviceSession(userId, deviceName, platform) {
-    const deviceId = crypto.randomUUID();
+  async createDeviceSession(userId, deviceName, platform, requestedDeviceId) {
     const token = generateAccessToken();
     const tokenHash = await sha256HexText(token);
     const cleanName =
@@ -316,7 +315,53 @@ export class SyncHubDO {
       typeof platform === "string" && platform.trim()
         ? Array.from(platform.trim()).slice(0, 32).join("")
         : "unknown";
+    const rawReqId = typeof requestedDeviceId === "string" ? requestedDeviceId.trim() : "";
+    const validReqId = /^[A-Za-z0-9_-]{8,64}$/.test(rawReqId) ? rawReqId : "";
     const ts = Date.now();
+
+    if (validReqId) {
+      const existingById = this.sql
+        .exec("SELECT id FROM devices WHERE id = ? AND user_id = ?", validReqId, userId)
+        .toArray();
+      if (existingById.length > 0) {
+        this.sql.exec(
+          "UPDATE devices SET name = ?, platform = ?, token_hash = ?, last_seen_ms = ? WHERE id = ? AND user_id = ?",
+          cleanName,
+          cleanPlatform,
+          tokenHash,
+          ts,
+          validReqId,
+          userId
+        );
+        return { deviceId: validReqId, token };
+      }
+    }
+
+    const staleCutoff = ts - 7 * 86_400_000;
+    const sameKindRows = this.sql
+      .exec(
+        "SELECT id FROM devices WHERE user_id = ? AND name = ? AND platform = ? AND last_seen_ms < ?",
+        userId,
+        cleanName,
+        cleanPlatform,
+        staleCutoff
+      )
+      .toArray();
+    for (const row of sameKindRows) {
+      const rowId = String(row.id);
+      if (this.ctx.getWebSockets(`device:${rowId}`).length === 0) {
+        this.sql.exec("DELETE FROM devices WHERE id = ? AND user_id = ?", rowId, userId);
+      }
+    }
+
+    let deviceId = crypto.randomUUID();
+    if (validReqId) {
+      const conflict = this.sql.exec("SELECT id FROM devices WHERE id = ?", validReqId).toArray();
+      if (conflict.length === 0) {
+        deviceId = validReqId;
+      }
+    }
+
     this.sql.exec(
       "INSERT INTO devices (id, user_id, name, platform, token_hash, created_at_ms, last_seen_ms) VALUES (?, ?, ?, ?, ?, ?, ?)",
       deviceId,
@@ -448,7 +493,12 @@ export class SyncHubDO {
         pwdHash,
         Date.now()
       );
-      const session = await this.createDeviceSession(userId, body.deviceName, body.platform);
+      const session = await this.createDeviceSession(
+        userId,
+        body.deviceName,
+        body.platform,
+        body.deviceId
+      );
       return jsonResp(200, {
         userId,
         username: normUser.username,
@@ -478,7 +528,12 @@ export class SyncHubDO {
         return jsonError(401, "invalid_credentials", "用户名或密码错误");
       }
       const userId = String(user.id);
-      const session = await this.createDeviceSession(userId, body.deviceName, body.platform);
+      const session = await this.createDeviceSession(
+        userId,
+        body.deviceName,
+        body.platform,
+        body.deviceId
+      );
       return jsonResp(200, {
         userId,
         username: normUser.username,

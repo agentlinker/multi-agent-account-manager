@@ -1,6 +1,6 @@
 [package]
 name = "multi-agent-account-manager"
-version = "0.6.2"
+version = "0.7.0"
 edition = "2021"
 rust-version = "1.85"
 
@@ -38,10 +38,14 @@ tauri = { version = "=2.12.6", features = ["unstable", "tray-icon", "image-png"]
 tauri-plugin-dialog = "2"
 tauri-plugin-global-shortcut = "2.3.2"
 open = "5"
+xcap = "0.8"
+enigo = "0.6"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 reqwest = { version = "0.13", default-features = false, features = ["native-tls", "http2", "system-proxy", "json", "query", "gzip", "deflate"] }
 native-tls = "0.2"
 tokio-native-tls = "0.3"
 tokio-tungstenite = { version = "0.26", features = ["native-tls"] }
+arboard = { version = "3.6.1", default-features = false, features = ["image-data"] }
 
 [target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "system-proxy", "json", "query", "gzip", "deflate"] }
@@ -52,9 +56,6 @@ webpki-roots = "1"
 
 [target.'cfg(target_os = "android")'.dependencies]
 libloading = "=0.7.4"
-
-[target.'cfg(any(target_os = "macos", windows))'.dependencies]
-arboard = { version = "3.6.1", default-features = false }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"

@@ -16,7 +16,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path as StdPath, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -438,13 +438,40 @@ fn authenticate_request(state: &AppState, headers: &HeaderMap, query_token: Opti
   })
 }
 
-fn insert_device_session(
+fn normalize_requested_device_id(raw: Option<&str>) -> Option<String> {
+  let clean = raw.map(str::trim).unwrap_or("");
+  if (8..=64).contains(&clean.len())
+    && clean
+      .bytes()
+      .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+  {
+    Some(clean.to_string())
+  } else {
+    None
+  }
+}
+
+fn active_device_ids_for_user(state: &AppState, user_id: &str) -> HashSet<String> {
+  state
+    .ws_clients
+    .lock()
+    .ok()
+    .and_then(|clients| {
+      clients
+        .get(user_id)
+        .map(|list| list.iter().map(|c| c.device_id.clone()).collect())
+    })
+    .unwrap_or_default()
+}
+
+fn upsert_device_session(
   conn: &Connection,
+  active_device_ids: &HashSet<String>,
   user_id: &str,
   device_name: Option<&str>,
   platform: Option<&str>,
+  requested_device_id: Option<&str>,
 ) -> Result<(String, String), rusqlite::Error> {
-  let device_id = Uuid::new_v4().to_string();
   let token = generate_access_token();
   let token_hash = sha256_hex(token.as_bytes());
   let clean_name = device_name
@@ -462,6 +489,52 @@ fn insert_device_session(
     .take(32)
     .collect::<String>();
   let ts = now_ms() as i64;
+  let req_id = normalize_requested_device_id(requested_device_id);
+
+  if let Some(ref existing_id) = req_id {
+    let updated = conn.execute(
+      "UPDATE devices SET name = ?1, platform = ?2, token_hash = ?3, last_seen_ms = ?4 WHERE id = ?5 AND user_id = ?6",
+      params![clean_name, clean_platform, token_hash, ts, existing_id, user_id],
+    )?;
+    if updated > 0 {
+      return Ok((existing_id.clone(), token));
+    }
+  }
+
+  let stale_cutoff = ts - 7 * 86_400_000;
+  let same_kind_ids: Vec<String> = {
+    let mut stmt = conn.prepare(
+      "SELECT id FROM devices WHERE user_id = ?1 AND name = ?2 AND platform = ?3 AND last_seen_ms < ?4",
+    )?;
+    let rows = stmt.query_map(
+      params![user_id, clean_name, clean_platform, stale_cutoff],
+      |r| r.get(0),
+    )?;
+    rows.flatten().collect()
+  };
+  for stale_id in same_kind_ids {
+    if !active_device_ids.contains(&stale_id) {
+      let _ = conn.execute(
+        "DELETE FROM devices WHERE id = ?1 AND user_id = ?2",
+        params![stale_id, user_id],
+      );
+    }
+  }
+
+  let device_id = match req_id {
+    Some(id) => {
+      let occupied: Option<String> = conn
+        .query_row("SELECT id FROM devices WHERE id = ?1", params![id], |r| r.get(0))
+        .optional()?;
+      if occupied.is_none() {
+        id
+      } else {
+        Uuid::new_v4().to_string()
+      }
+    }
+    None => Uuid::new_v4().to_string(),
+  };
+
   conn.execute(
     "INSERT INTO devices (id, user_id, name, platform, token_hash, created_at_ms, last_seen_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
     params![device_id, user_id, clean_name, clean_platform, token_hash, ts, ts],
@@ -498,6 +571,7 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> Response {
 struct RegisterReq {
   username: String,
   password: String,
+  device_id: Option<String>,
   device_name: Option<String>,
   platform: Option<String>,
   invite_code: Option<String>,
@@ -570,11 +644,14 @@ async fn register_handler(
   {
     return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_insert", "创建用户失败");
   }
-  let Ok((device_id, token)) = insert_device_session(
+  let empty_active = HashSet::new();
+  let Ok((device_id, token)) = upsert_device_session(
     &tx,
+    &empty_active,
     &user_id,
     req.device_name.as_deref(),
     req.platform.as_deref(),
+    req.device_id.as_deref(),
   ) else {
     return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_device", "签发设备令牌失败");
   };
@@ -596,6 +673,7 @@ async fn register_handler(
 struct LoginReq {
   username: String,
   password: String,
+  device_id: Option<String>,
   device_name: Option<String>,
   platform: Option<String>,
 }
@@ -627,11 +705,14 @@ async fn login_handler(
   if !verify_password(&req.password, &pwd_hash) {
     return json_error(StatusCode::UNAUTHORIZED, "invalid_credentials", "用户名或密码错误");
   }
-  let Ok((device_id, token)) = insert_device_session(
+  let active_ids = active_device_ids_for_user(&state, &user_id);
+  let Ok((device_id, token)) = upsert_device_session(
     &conn,
+    &active_ids,
     &user_id,
     req.device_name.as_deref(),
     req.platform.as_deref(),
+    req.device_id.as_deref(),
   ) else {
     return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_device", "签发设备令牌失败");
   };

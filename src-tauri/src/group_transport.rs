@@ -1,4 +1,14 @@
-use crate::storage::{now_ms, normalize_uuid, AccountKey, ExternalAgentKind, ExternalAgentRecord};
+use crate::storage::{
+  now_ms, normalize_uuid, AccountKey, ExternalAgentKind, ExternalAgentRecord,
+};
+#[cfg(desktop)]
+use crate::storage::{
+  ComputerUseApprovalMode, ComputerUseSettings, DirectApprovalOption, DirectApprovalRequest,
+};
+#[cfg(desktop)]
+use std::future::Future;
+#[cfg(desktop)]
+use std::pin::Pin;
 use url::Url;
 use uuid::Uuid;
 
@@ -28,6 +38,9 @@ pub fn normalize_external_agent_input(
   command: &str,
   args: Vec<String>,
   workdir: Option<&str>,
+  provider_preset: &str,
+  supports_vision: bool,
+  enable_computer_use: bool,
   created_at_ms: Option<u64>,
 ) -> Result<ExternalAgentRecord, String> {
   let clean_id = match id.map(str::trim).filter(|s| !s.is_empty()) {
@@ -75,6 +88,11 @@ pub fn normalize_external_agent_input(
         args: Vec::new(),
         workdir: None,
         created_at_ms: created_at_ms.unwrap_or_else(now_ms),
+        provider_preset: provider_preset.trim().chars().take(40).collect(),
+        supports_vision,
+        enable_computer_use,
+        host_device_id: None,
+        host_device_name: None,
       })
     }
     ExternalAgentKind::LocalCli => {
@@ -109,9 +127,87 @@ pub fn normalize_external_agent_input(
         args: clean_args,
         workdir: clean_workdir,
         created_at_ms: created_at_ms.unwrap_or_else(now_ms),
+        provider_preset: String::new(),
+        supports_vision: false,
+        enable_computer_use: false,
+        host_device_id: None,
+        host_device_name: None,
       })
     }
   }
+}
+
+pub fn build_openai_models_endpoint(base_url: &str) -> Result<String, String> {
+  let raw_url = base_url.trim();
+  if raw_url.is_empty() {
+    return Err("API Base URL 不能为空".to_string());
+  }
+  let candidate = if raw_url.contains("://") {
+    raw_url.to_string()
+  } else {
+    format!("https://{raw_url}")
+  };
+  let parsed = Url::parse(&candidate).map_err(|_| "API Base URL 格式无效".to_string())?;
+  let clean = parsed.to_string().trim_end_matches('/').to_string();
+  let root = clean
+    .strip_suffix("/chat/completions")
+    .unwrap_or(&clean)
+    .trim_end_matches('/');
+  if root.ends_with("/models") {
+    Ok(root.to_string())
+  } else {
+    Ok(format!("{root}/models"))
+  }
+}
+
+pub async fn fetch_openai_models(base_url: &str, api_key: &str) -> Result<Vec<String>, String> {
+  let endpoint = build_openai_models_endpoint(base_url)?;
+  let client = crate::platform::new_reqwest_client_builder()
+    .connect_timeout(Duration::from_secs(10))
+    .timeout(Duration::from_secs(15))
+    .build()
+    .map_err(|e| format!("初始化 HTTP 客户端失败: {e}"))?;
+  let mut req = client.get(&endpoint);
+  if !api_key.trim().is_empty() {
+    req = req.bearer_auth(api_key.trim());
+  }
+  let resp = req
+    .send()
+    .await
+    .map_err(|e| format!("拉取模型列表失败: {e}"))?;
+  let status = resp.status();
+  let raw = resp
+    .text()
+    .await
+    .map_err(|e| format!("读取模型列表响应失败: {e}"))?;
+  if !status.is_success() {
+    return Err(format!(
+      "拉取模型列表返回 HTTP {}: {}",
+      status.as_u16(),
+      raw.chars().take(180).collect::<String>().trim()
+    ));
+  }
+  let parsed: Value =
+    serde_json::from_str(&raw).map_err(|e| format!("解析模型列表 JSON 失败: {e}"))?;
+  let mut models: Vec<String> = parsed
+    .get("data")
+    .and_then(|v| v.as_array())
+    .map(|arr| {
+      arr
+        .iter()
+        .filter_map(|item| item.get("id").and_then(|v| v.as_str()))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .take(200)
+        .collect()
+    })
+    .unwrap_or_default();
+  models.sort();
+  models.dedup();
+  if models.is_empty() {
+    return Err("接口未返回可用模型列表".to_string());
+  }
+  Ok(models)
 }
 
 #[cfg_attr(not(desktop), allow(dead_code))]
@@ -184,6 +280,100 @@ where
   execute_openai_api_turn_with_attachments(agent, system_prompt, user_prompt, &[], on_progress).await
 }
 
+fn infer_attachment_mime(att: &crate::protocol_client::DirectUploadAttachment) -> String {
+  let raw = att.mime_type.trim();
+  if !raw.is_empty() && !raw.eq_ignore_ascii_case("application/octet-stream") {
+    return raw.to_string();
+  }
+  let ext = att
+    .name
+    .rsplit('.')
+    .next()
+    .map(|s| s.trim().to_ascii_lowercase())
+    .unwrap_or_default();
+  match ext.as_str() {
+    "png" => "image/png".to_string(),
+    "jpg" | "jpeg" => "image/jpeg".to_string(),
+    "gif" => "image/gif".to_string(),
+    "webp" => "image/webp".to_string(),
+    "bmp" => "image/bmp".to_string(),
+    "svg" => "image/svg+xml".to_string(),
+    "avif" => "image/avif".to_string(),
+    "ico" => "image/x-icon".to_string(),
+    "heic" => "image/heic".to_string(),
+    "heif" => "image/heif".to_string(),
+    "pdf" => "application/pdf".to_string(),
+    "mp3" => "audio/mpeg".to_string(),
+    "wav" => "audio/wav".to_string(),
+    "ogg" => "audio/ogg".to_string(),
+    "m4a" => "audio/mp4".to_string(),
+    "mp4" => "video/mp4".to_string(),
+    "webm" => "video/webm".to_string(),
+    _ => {
+      if raw.is_empty() {
+        "application/octet-stream".to_string()
+      } else {
+        raw.to_string()
+      }
+    }
+  }
+}
+
+fn build_openai_user_content(
+  user_prompt: &str,
+  attachments: &[crate::protocol_client::DirectUploadAttachment],
+) -> Value {
+  let mut parts: Vec<Value> = Vec::new();
+  if !user_prompt.trim().is_empty() {
+    parts.push(serde_json::json!({
+      "type": "text",
+      "text": user_prompt
+    }));
+  }
+  for att in attachments {
+    let b64 = att.data_base64.trim();
+    if b64.is_empty() {
+      if let Some(lp) = att
+        .local_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+      {
+        parts.push(serde_json::json!({
+          "type": "text",
+          "text": format!("[附件路径: {} ({})]", att.name, lp)
+        }));
+      }
+      continue;
+    }
+    let mime = infer_attachment_mime(att);
+    if mime.to_ascii_lowercase().starts_with("image/") {
+      parts.push(serde_json::json!({
+        "type": "image_url",
+        "image_url": { "url": format!("data:{mime};base64,{b64}") }
+      }));
+    } else {
+      parts.push(serde_json::json!({
+        "type": "file",
+        "file": {
+          "filename": att.name,
+          "file_data": format!("data:{mime};base64,{b64}")
+        }
+      }));
+    }
+  }
+  if parts.len() == 1
+    && !user_prompt.trim().is_empty()
+    && parts[0].get("type").and_then(|v| v.as_str()) == Some("text")
+  {
+    Value::String(user_prompt.to_string())
+  } else if parts.is_empty() {
+    Value::String(user_prompt.to_string())
+  } else {
+    Value::Array(parts)
+  }
+}
+
 pub async fn execute_openai_api_turn_with_attachments<F>(
   agent: &ExternalAgentRecord,
   system_prompt: &str,
@@ -208,49 +398,10 @@ where
       "content": system_prompt.trim()
     }));
   }
-  let mut image_parts: Vec<Value> = Vec::new();
-  let mut non_image_notes: Vec<String> = Vec::new();
-  for att in attachments {
-    let mime = att.mime_type.trim();
-    if mime.to_ascii_lowercase().starts_with("image/") && !att.data_base64.trim().is_empty() {
-      let data_url = format!("data:{mime};base64,{}", att.data_base64.trim());
-      image_parts.push(serde_json::json!({
-        "type": "image_url",
-        "image_url": { "url": data_url }
-      }));
-    } else {
-      non_image_notes.push(format!(
-        "[用户附件: {} ({}, {} bytes)]",
-        att.name,
-        if mime.is_empty() { "application/octet-stream" } else { mime },
-        att.size
-      ));
-    }
-  }
-  let effective_user_prompt = if non_image_notes.is_empty() {
-    user_prompt.to_string()
-  } else if user_prompt.trim().is_empty() {
-    non_image_notes.join("\n")
-  } else {
-    format!("{}\n\n{}", user_prompt.trim(), non_image_notes.join("\n"))
-  };
-  if image_parts.is_empty() {
-    messages.push(serde_json::json!({
-      "role": "user",
-      "content": effective_user_prompt
-    }));
-  } else {
-    let mut parts = Vec::with_capacity(image_parts.len() + 1);
-    parts.push(serde_json::json!({
-      "type": "text",
-      "text": effective_user_prompt
-    }));
-    parts.extend(image_parts);
-    messages.push(serde_json::json!({
-      "role": "user",
-      "content": parts
-    }));
-  }
+  messages.push(serde_json::json!({
+    "role": "user",
+    "content": build_openai_user_content(user_prompt, attachments)
+  }));
 
   let body = serde_json::json!({
     "model": agent.model,
@@ -370,6 +521,493 @@ where
     return Err("模型 API 未返回有效回复文本".to_string());
   }
   Ok(final_text)
+}
+
+#[cfg(desktop)]
+fn prune_old_screenshots(messages: &mut [Value], keep_latest: usize) {
+  let screenshot_indices: Vec<usize> = messages
+    .iter()
+    .enumerate()
+    .filter_map(|(idx, msg)| {
+      if idx <= 1 || msg.get("role").and_then(|r| r.as_str()) != Some("user") {
+        return None;
+      }
+      let has_img = msg
+        .get("content")
+        .and_then(|c| c.as_array())
+        .map(|arr| arr.iter().any(|p| p.get("type").and_then(|t| t.as_str()) == Some("image_url")))
+        .unwrap_or(false);
+      has_img.then_some(idx)
+    })
+    .collect();
+  if screenshot_indices.len() <= keep_latest {
+    return;
+  }
+  let drop_count = screenshot_indices.len() - keep_latest;
+  for idx in &screenshot_indices[..drop_count] {
+    messages[*idx] = serde_json::json!({
+      "role": "user",
+      "content": "[历史屏幕截图已省略，如需最新画面请重新调用 desktop_screenshot]"
+    });
+  }
+}
+
+#[cfg(desktop)]
+pub async fn execute_openai_computer_use_loop<FP, FA>(
+  agent: &ExternalAgentRecord,
+  system_prompt: &str,
+  user_prompt: &str,
+  attachments: &[crate::protocol_client::DirectUploadAttachment],
+  settings: &ComputerUseSettings,
+  mcp_servers: &[crate::storage::McpServerConfig],
+  mut on_progress: FP,
+  mut on_request_approval: FA,
+) -> Result<String, String>
+where
+  FP: FnMut(u8, u8, String, String),
+  FA: FnMut(DirectApprovalRequest) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send>>,
+{
+  use crate::desktop_tools::{
+    classify_tool_risk, desktop_tool_schemas, execute_desktop_tool, is_emergency_stopped,
+    reset_emergency_stop, summarize_tool_call, DesktopToolRisk,
+  };
+
+  reset_emergency_stop();
+  let endpoint = build_openai_endpoint(&agent.base_url);
+  let client = crate::platform::new_reqwest_client_builder()
+    .connect_timeout(Duration::from_secs(15))
+    .timeout(Duration::from_secs(120))
+    .build()
+    .map_err(|e| format!("初始化 API HTTP 客户端失败: {e}"))?;
+
+  let os_label = if cfg!(target_os = "macos") {
+    "macOS"
+  } else if cfg!(target_os = "windows") {
+    "Windows"
+  } else {
+    "Linux"
+  };
+  let base_sys = if system_prompt.trim().is_empty() {
+    "你是运行在「叠号」中的桌面智能控制助手。"
+  } else {
+    system_prompt.trim()
+  };
+  let full_sys = format!(
+    "{base_sys}\n\n当前操作系统：{os_label}。\n\
+    你可以使用桌面控制工具操作当前电脑。关键规范：\n\
+    1. 所有屏幕坐标均使用 0..1000 归一化坐标（左上角 0,0；右下角 1000,1000）。\n\
+    2. 非侵入优先：凡是能通过后台工具（desktop_browser、desktop_file、desktop_shell / CLI / AppleScript、desktop_clipboard 或已挂载的 MCP 扩展工具）完成的任务，优先后台完成，避免抢占用户当前鼠标、键盘与窗口焦点；仅在目标应用没有后台/CLI 接口时再使用 desktop_open / desktop_mouse / desktop_keyboard，并尽量用快捷键以最少步骤完成。\n\
+    3. 定位窗口按钮/输入框前，优先调用 desktop_ui_tree 获取原生控件树与精确坐标；需要视觉确认或控件树不足时再调用 desktop_screenshot。\n\
+    4. 查找网页文档、下载链接或搜索信息优先调用 desktop_browser（完全后台不弹窗）；目录浏览与文件读写优先使用 desktop_file，仅在必要时使用与 {os_label} 匹配的 desktop_shell 命令。\n\
+    5. 用户在当前聊天消息中发出的指令和附带的 [本地附件文件路径] 均已获得明确授权；不要仅因截图中看到叠号自身聊天窗口而向用户重复确认。需要往微信等软件发送用户附带的图片时，先用 desktop_clipboard(action=\"write_image\", path=\"本地图片路径\") 复制图片到剪贴板，再用 desktop_open 打开/切换目标应用（若尚未切到前台可再次激活），用快捷键（如 cmd+f 搜索联系人并回车）聚焦目标会话后粘贴（cmd+v / ctrl+v）并回车发送。\n\
+    6. 每次仅执行必要动作，完成后直接给出最终结果，不要复述工具调用轨迹。"
+  );
+
+  let mut messages: Vec<Value> = vec![
+    serde_json::json!({
+      "role": "system",
+      "content": full_sys
+    }),
+    serde_json::json!({
+      "role": "user",
+      "content": build_openai_user_content(user_prompt, attachments)
+    }),
+  ];
+
+  let (mcp_schemas, mcp_bindings) = crate::mcp_bridge::discover_enabled_mcp_tools(mcp_servers).await;
+  let tools = crate::mcp_bridge::build_openai_tool_schemas_with_mcp(
+    &desktop_tool_schemas(),
+    &mcp_schemas,
+  );
+  let format_step_label = |s: u32, lim: u32| -> String {
+    if lim == 0 {
+      format!("第 {s} 步")
+    } else {
+      format!("第 {s}/{lim} 步")
+    }
+  };
+  let mut current_limit: u32 = u32::from(settings.max_steps.min(100));
+  let mut step: u32 = 0;
+  let mut session_allow_gui = false;
+  let mut session_allow_high_risk = false;
+  let mut trace_log: Vec<String> = Vec::new();
+  let mut consecutive_failures: u32 = 0;
+  let mut last_call_sig: Option<String> = None;
+  let mut repeat_count: u32 = 0;
+
+  loop {
+    step += 1;
+    let step_u8 = step.min(255) as u8;
+    let lim_u8 = current_limit.min(255) as u8;
+    if is_emergency_stopped() {
+      return Ok("已触发急停，桌面控制任务已中止。".to_string());
+    }
+    if step > 1 {
+      let step_lbl = format_step_label(step, current_limit);
+      on_progress(
+        step_u8,
+        lim_u8,
+        "规划下一步操作…".to_string(),
+        format!("正在控制电脑（{step_lbl}）：规划下一步操作…"),
+      );
+    }
+
+    let body = serde_json::json!({
+      "model": agent.model,
+      "stream": false,
+      "messages": messages,
+      "tools": tools,
+      "tool_choice": "auto"
+    });
+    let body_bytes = serde_json::to_vec(&body).map_err(|e| format!("序列化请求失败: {e}"))?;
+    let mut req = client
+      .post(&endpoint)
+      .header(reqwest::header::CONTENT_TYPE, "application/json")
+      .body(body_bytes);
+    if !agent.api_key.trim().is_empty() {
+      req = req.bearer_auth(agent.api_key.trim());
+    }
+    let resp = req
+      .send()
+      .await
+      .map_err(|e| format!("请求模型 API 失败: {e}"))?;
+    let status = resp.status();
+    let raw_json = resp
+      .text()
+      .await
+      .map_err(|e| format!("读取模型响应失败: {e}"))?;
+    if !status.is_success() {
+      let msg = serde_json::from_str::<Value>(&raw_json)
+        .ok()
+        .and_then(|v| {
+          v.get("error")
+            .and_then(|e| e.get("message"))
+            .and_then(|m| m.as_str())
+            .map(|s| s.to_string())
+        })
+        .unwrap_or_else(|| raw_json.chars().take(240).collect());
+      return Err(format!("HTTP {}: {}", status.as_u16(), msg.trim()));
+    }
+
+    let parsed: Value =
+      serde_json::from_str(&raw_json).map_err(|e| format!("解析模型响应 JSON 失败: {e}"))?;
+    let msg_obj = parsed
+      .get("choices")
+      .and_then(|c| c.get(0))
+      .and_then(|c0| c0.get("message"))
+      .cloned()
+      .ok_or_else(|| "API 响应缺少 choices[0].message".to_string())?;
+    let text_content = msg_obj
+      .get("content")
+      .and_then(|v| v.as_str())
+      .unwrap_or("")
+      .trim()
+      .to_string();
+    let tool_calls = msg_obj
+      .get("tool_calls")
+      .and_then(|v| v.as_array())
+      .cloned()
+      .unwrap_or_default();
+
+    if tool_calls.is_empty() {
+      if text_content.is_empty() {
+        return Ok(if trace_log.is_empty() {
+          "操作已完成。".to_string()
+        } else {
+          trace_log.join("\n")
+        });
+      }
+      return Ok(text_content);
+    }
+
+    messages.push(msg_obj);
+    let mut pending_screenshots: Vec<Value> = Vec::new();
+    let mut has_new_image = false;
+
+    for tc in tool_calls {
+      if is_emergency_stopped() {
+        return Ok(format!(
+          "{}\n\n已触发急停，桌面控制任务已中止。",
+          trace_log.join("\n")
+        )
+        .trim()
+        .to_string());
+      }
+      let call_id = tc
+        .get("id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("call_0")
+        .to_string();
+      let func = tc.get("function").unwrap_or(&Value::Null);
+      let tool_name = func
+        .get("name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+      let raw_args = func
+        .get("arguments")
+        .and_then(|v| v.as_str())
+        .unwrap_or("{}");
+      let args_val: Value = serde_json::from_str(raw_args).unwrap_or_else(|_| serde_json::json!({}));
+
+      let mcp_binding = mcp_bindings.get(&tool_name).cloned();
+      let risk = if mcp_binding.is_some() {
+        DesktopToolRisk::Gui
+      } else {
+        classify_tool_risk(&tool_name, &args_val)
+      };
+      let summary = if let Some(ref b) = mcp_binding {
+        format!("MCP 工具 [{}]：{}", b.server.name, b.remote_name)
+      } else {
+        summarize_tool_call(&tool_name, &args_val)
+      };
+      let need_approval = match (settings.approval_mode, risk) {
+        (_, DesktopToolRisk::ReadOnly) => false,
+        (ComputerUseApprovalMode::AutoAll, _) => false,
+        (ComputerUseApprovalMode::AutoGuiAskShell, DesktopToolRisk::Gui) => false,
+        (ComputerUseApprovalMode::AutoGuiAskShell, DesktopToolRisk::HighRisk) => {
+          !session_allow_high_risk
+        }
+        (ComputerUseApprovalMode::AlwaysAsk, DesktopToolRisk::Gui) => !session_allow_gui,
+        (ComputerUseApprovalMode::AlwaysAsk, DesktopToolRisk::HighRisk) => {
+          !session_allow_high_risk
+        }
+      };
+
+      let mut approved = true;
+      if need_approval {
+        let step_lbl = format_step_label(step, current_limit);
+        on_progress(step_u8, lim_u8, format!("等待确认：{summary}"), trace_log.join("\n"));
+        let approval_req = DirectApprovalRequest {
+          provider: "desktop".to_string(),
+          approval_id: Uuid::new_v4().hyphenated().to_string(),
+          conversation_id: None,
+          dispatch_id: None,
+          display_hint: Some("电脑控制授权".to_string()),
+          message_revision: None,
+          allow_always_scope: None,
+          input_mode: None,
+          input_placeholder: None,
+          summary: format!("{step_lbl}：{summary}"),
+          options: vec![
+            DirectApprovalOption {
+              label: "允许本次".to_string(),
+              decision: "allow_once".to_string(),
+              destructive: false,
+            },
+            DirectApprovalOption {
+              label: "本轮允许同类".to_string(),
+              decision: "allow_session".to_string(),
+              destructive: false,
+            },
+            DirectApprovalOption {
+              label: "拒绝".to_string(),
+              decision: "deny".to_string(),
+              destructive: true,
+            },
+          ],
+        };
+        let decision = on_request_approval(approval_req).await?;
+        match decision.as_str() {
+          "allow_once" => approved = true,
+          "allow_session" => {
+            approved = true;
+            if risk == DesktopToolRisk::Gui {
+              session_allow_gui = true;
+            } else if risk == DesktopToolRisk::HighRisk {
+              session_allow_high_risk = true;
+            }
+          }
+          _ => approved = false,
+        }
+      }
+
+      if is_emergency_stopped() {
+        return Ok(format!(
+          "{}\n\n已触发急停，桌面控制任务已中止。",
+          trace_log.join("\n")
+        )
+        .trim()
+        .to_string());
+      }
+
+      let compact_summary = {
+        let collapsed = summary.split_whitespace().collect::<Vec<_>>().join(" ");
+        if collapsed.chars().count() > 80 {
+          format!("{}…", collapsed.chars().take(80).collect::<String>())
+        } else {
+          collapsed
+        }
+      };
+
+      if !approved {
+        trace_log.push(format!("• [步骤 {step}] 已拒绝：{compact_summary}"));
+        let step_lbl = format_step_label(step, current_limit);
+        on_progress(
+          step_u8,
+          lim_u8,
+          format!("已拒绝：{compact_summary}"),
+          format!("正在控制电脑（{step_lbl}）：已拒绝 {compact_summary}"),
+        );
+        messages.push(serde_json::json!({
+          "role": "tool",
+          "tool_call_id": call_id,
+          "content": "用户拒绝执行该操作，请停止该动作或尝试安全替代方案并回复用户。"
+        }));
+        continue;
+      }
+
+      let call_sig = format!("{tool_name}::{args_val}");
+      if last_call_sig.as_deref() == Some(call_sig.as_str()) {
+        repeat_count += 1;
+      } else {
+        last_call_sig = Some(call_sig);
+        repeat_count = 1;
+      }
+      if repeat_count >= 4 {
+        return Ok(format!(
+          "{}\n\n检测到连续 4 次重复调用同一动作（{}），已自动熔断防止死循环，请检查目标窗口状态或给出进一步指示。",
+          trace_log.join("\n"),
+          compact_summary
+        )
+        .trim()
+        .to_string());
+      }
+
+      let step_lbl = format_step_label(step, current_limit);
+      on_progress(
+        step_u8,
+        lim_u8,
+        compact_summary.clone(),
+        format!("正在控制电脑（{step_lbl}）：{compact_summary}"),
+      );
+      let exec_res = if let Some(ref b) = mcp_binding {
+        crate::mcp_bridge::call_server_tool(&b.server, &b.remote_name, args_val.clone())
+          .await
+          .map(|text| crate::desktop_tools::DesktopToolOutput {
+            text,
+            screenshot_jpeg_b64: None,
+          })
+      } else {
+        execute_desktop_tool(&tool_name, &args_val, settings).await
+      };
+      match exec_res {
+        Ok(out) => {
+          consecutive_failures = 0;
+          trace_log.push(format!("• [步骤 {step}] {compact_summary}"));
+          messages.push(serde_json::json!({
+            "role": "tool",
+            "tool_call_id": call_id,
+            "content": out.text
+          }));
+          if let Some(b64) = out.screenshot_jpeg_b64 {
+            if agent.supports_vision {
+              has_new_image = true;
+              pending_screenshots.push(serde_json::json!({
+                "role": "user",
+                "content": [
+                  { "type": "text", "text": format!("这是第 {step} 步的最新屏幕截图（归一化坐标 0..1000）：") },
+                  { "type": "image_url", "image_url": { "url": format!("data:image/jpeg;base64,{b64}") } }
+                ]
+              }));
+            } else {
+              pending_screenshots.push(serde_json::json!({
+                "role": "user",
+                "content": "当前模型未启用视觉识图能力，无法直接解析截屏图像，请优先依赖 desktop_ui_tree。"
+              }));
+            }
+          }
+        }
+        Err(err) => {
+          consecutive_failures += 1;
+          trace_log.push(format!("• [步骤 {step}] 失败：{compact_summary} ({err})"));
+          if consecutive_failures >= 5 {
+            return Ok(format!(
+              "{}\n\n连续 5 次工具执行失败（最近一次：{err}），已自动停下等待你的指示。",
+              trace_log.join("\n")
+            )
+            .trim()
+            .to_string());
+          }
+          messages.push(serde_json::json!({
+            "role": "tool",
+            "tool_call_id": call_id,
+            "content": format!("ERROR: {err}")
+          }));
+        }
+      }
+      on_progress(
+        step_u8,
+        lim_u8,
+        compact_summary.clone(),
+        format!("正在控制电脑（{step_lbl}）：{compact_summary}"),
+      );
+    }
+    if !pending_screenshots.is_empty() {
+      messages.extend(pending_screenshots);
+      if has_new_image {
+        prune_old_screenshots(&mut messages, 2);
+      }
+    }
+
+    if current_limit > 0 && step >= current_limit {
+      let batch: u8 = settings.max_steps.max(20);
+      on_progress(
+        step_u8,
+        lim_u8,
+        format!("已达 {step} 步上限，等待继续确认"),
+        trace_log.join("\n"),
+      );
+      let checkpoint_req = DirectApprovalRequest {
+        provider: "desktop".to_string(),
+        approval_id: Uuid::new_v4().hyphenated().to_string(),
+        conversation_id: None,
+        dispatch_id: None,
+        display_hint: Some("步数上限确认".to_string()),
+        message_revision: None,
+        allow_always_scope: None,
+        input_mode: None,
+        input_placeholder: None,
+        summary: format!("已执行 {step} 步，任务尚未完成，是否继续？"),
+        options: vec![
+          DirectApprovalOption {
+            label: format!("继续再跑 {batch} 步"),
+            decision: "continue_more".to_string(),
+            destructive: false,
+          },
+          DirectApprovalOption {
+            label: "本次不限步数".to_string(),
+            decision: "continue_unlimited".to_string(),
+            destructive: false,
+          },
+          DirectApprovalOption {
+            label: "停止任务".to_string(),
+            decision: "stop".to_string(),
+            destructive: true,
+          },
+        ],
+      };
+      let decision = on_request_approval(checkpoint_req).await?;
+      match decision.as_str() {
+        "continue_more" => {
+          current_limit = step + u32::from(batch);
+        }
+        "continue_unlimited" => {
+          current_limit = 0;
+        }
+        _ => {
+          return Ok(format!(
+            "{}\n\n已在第 {} 步暂停任务。",
+            trace_log.join("\n"),
+            step
+          )
+          .trim()
+          .to_string());
+        }
+      }
+    }
+  }
 }
 
 #[cfg(desktop)]
@@ -693,6 +1331,9 @@ mod tests {
       "",
       vec![],
       None,
+      "custom",
+      false,
+      false,
       None,
     );
     assert!(bad_url.is_err());
@@ -707,10 +1348,23 @@ mod tests {
       "",
       vec![],
       None,
+      "ollama",
+      true,
+      true,
       None,
     )
     .expect("localhost http should succeed");
     assert_eq!(local_ok.base_url, "http://127.0.0.1:11434/v1");
+    assert!(local_ok.supports_vision);
+    assert!(local_ok.enable_computer_use);
+    assert_eq!(
+      super::build_openai_models_endpoint(&local_ok.base_url).unwrap(),
+      "http://127.0.0.1:11434/v1/models"
+    );
+    assert_eq!(
+      super::build_openai_models_endpoint("https://api.openai.com/v1/chat/completions").unwrap(),
+      "https://api.openai.com/v1/models"
+    );
 
     let cli_ok = normalize_external_agent_input(
       None,
@@ -722,10 +1376,49 @@ mod tests {
       "claude",
       vec!["-p".into()],
       Some("/tmp"),
+      "",
+      false,
+      false,
       None,
     )
     .expect("cli agent should succeed");
     assert_eq!(cli_ok.command, "claude");
     assert_eq!(cli_ok.account_key().provider_id.as_str(), "cli");
+  }
+
+  #[cfg(desktop)]
+  #[test]
+  fn prune_old_screenshots_preserves_initial_user_prompt_with_image() {
+    let img_part = || {
+      serde_json::json!({
+        "type": "image_url",
+        "image_url": { "url": "data:image/jpeg;base64,abc" }
+      })
+    };
+    let mut messages = vec![
+      serde_json::json!({ "role": "system", "content": "sys" }),
+      serde_json::json!({
+        "role": "user",
+        "content": [
+          { "type": "text", "text": "打开微信并把图片发给文件传输助手" },
+          img_part()
+        ]
+      }),
+      serde_json::json!({ "role": "user", "content": [{ "type": "text", "text": "shot1" }, img_part()] }),
+      serde_json::json!({ "role": "user", "content": [{ "type": "text", "text": "shot2" }, img_part()] }),
+      serde_json::json!({ "role": "user", "content": [{ "type": "text", "text": "shot3" }, img_part()] }),
+    ];
+    super::prune_old_screenshots(&mut messages, 2);
+    assert!(messages[1]["content"].is_array());
+    assert_eq!(
+      messages[1]["content"][0]["text"].as_str(),
+      Some("打开微信并把图片发给文件传输助手")
+    );
+    assert_eq!(
+      messages[2]["content"].as_str(),
+      Some("[历史屏幕截图已省略，如需最新画面请重新调用 desktop_screenshot]")
+    );
+    assert!(messages[3]["content"].is_array());
+    assert!(messages[4]["content"].is_array());
   }
 }

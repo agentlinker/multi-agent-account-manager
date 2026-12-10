@@ -50,6 +50,8 @@ const APP_COMMANDS: &[&str] = &[
   "export_protocol_capture",
   "remove_account",
   "reorder_accounts",
+  "reorder_providers",
+  "reorder_group_chats",
   "reload_account",
   "clear_account_data",
   "reveal_downloaded_file",
@@ -135,6 +137,18 @@ const APP_COMMANDS: &[&str] = &[
   "delete_im_channel",
   "start_wechat_ilink_qr_login",
   "poll_wechat_ilink_qr_login",
+  "fetch_openai_models",
+  "check_desktop_control_permissions",
+  "open_desktop_permission_settings",
+  "update_computer_use_settings",
+  "stop_desktop_control",
+  "resolve_desktop_approval",
+  "get_local_mcp_status",
+  "update_local_mcp_server",
+  "upsert_mcp_server",
+  "delete_mcp_server",
+  "test_mcp_server",
+  "pick_local_attachment_files",
 ];
 
 fn main() {

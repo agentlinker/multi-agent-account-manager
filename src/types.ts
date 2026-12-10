@@ -189,6 +189,81 @@ export interface RelayProxyConfig {
   enableIpv6?: boolean;
 }
 
+export type ComputerUseApprovalMode = "always_ask" | "auto_gui_ask_shell" | "auto_all";
+
+export interface ComputerUseSettings {
+  enabled: boolean;
+  approvalMode: ComputerUseApprovalMode;
+  maxSteps: number;
+  appBlocklist: string[];
+  appAllowlist: string[];
+  allowRemoteControl?: boolean;
+  localBrainAgentId?: string | null;
+}
+
+export interface RemoteHostPresence {
+  deviceId: string;
+  deviceName: string;
+  platform: string;
+  remoteControlEnabled: boolean;
+  hostedAgentIds: string[];
+  lastSeenMs: number;
+}
+
+export interface DesktopPermissionStatus {
+  screenRecording: boolean;
+  accessibility: boolean;
+  platform: string;
+}
+
+export interface DesktopControlProgressPayload {
+  active: boolean;
+  step: number;
+  maxSteps: number;
+  action: string;
+  targetName: string;
+}
+
+export type McpTransportKind = "stdio" | "http";
+
+export interface McpServerConfig {
+  id: string;
+  name: string;
+  enabled: boolean;
+  transport: McpTransportKind;
+  command: string;
+  args: string[];
+  url: string;
+  bearerToken?: string;
+}
+
+export interface LocalMcpServerConfig {
+  enabled: boolean;
+  port: number;
+  token: string;
+}
+
+export interface LocalMcpStatus {
+  supported: boolean;
+  enabled: boolean;
+  running: boolean;
+  port: number;
+  token: string;
+  endpoint: string;
+  lastError?: string | null;
+}
+
+export interface McpDiscoveredToolInfo {
+  name: string;
+  description: string;
+}
+
+export interface McpToolTestResult {
+  ok: boolean;
+  tools: McpDiscoveredToolInfo[];
+  error?: string | null;
+}
+
 export interface AppSettings {
   minimizeToTray: boolean;
   globalShortcut: string;
@@ -211,7 +286,10 @@ export interface AppSettings {
   relayProxy?: RelayProxyConfig;
   webdav?: WebDavConfig;
   browserBridge?: BrowserBridgeConfig;
+  computerUse?: ComputerUseSettings;
   imChannels?: ImChannelConfig[];
+  mcpServers?: McpServerConfig[];
+  localMcp?: LocalMcpServerConfig;
   providerOrder?: string[];
 }
 
@@ -359,6 +437,11 @@ export interface ExternalAgentRecord {
   args: string[];
   workdir: string | null;
   createdAtMs: number;
+  providerPreset?: string;
+  supportsVision?: boolean;
+  enableComputerUse?: boolean;
+  hostDeviceId?: string | null;
+  hostDeviceName?: string | null;
 }
 
 export interface SiteAdapterConfig {
@@ -429,6 +512,18 @@ export interface DirectUploadAttachment {
   mimeType: string;
   dataBase64: string;
   size: number;
+  localPath?: string;
+}
+
+export interface PickedLocalAttachment {
+  name: string;
+  mimeType: string;
+  size: number;
+  isBinary: boolean;
+  textContent?: string;
+  dataBase64?: string;
+  previewDataUrl?: string;
+  localPath?: string;
 }
 
 export type AiNoteActionKind = "create" | "append" | "replace" | "delete" | "read";
@@ -469,6 +564,7 @@ export interface GroupChatMessage {
   media?: GroupMediaAttachment[];
   pendingApproval?: DirectApprovalRequest | null;
   noteActions?: AiNoteActionRecord[];
+  replyToId?: string | null;
 }
 
 export interface GroupChatRecord {
@@ -484,6 +580,7 @@ export interface GroupChatRecord {
   maxRelayHops?: number;
   commander?: AccountKey | null;
   threadBindings?: GroupThreadBinding[];
+  crossMemberContext?: boolean;
 }
 
 export interface NoteRecord {
@@ -545,6 +642,9 @@ export interface ManagerSnapshot {
   promptTemplates?: PromptTemplate[];
   notes?: NoteRecord[];
   selfHostedSyncStatus?: SelfHostedSyncStatus;
+  localDeviceId?: string;
+  localDeviceName?: string;
+  remoteHosts?: RemoteHostPresence[];
 }
 
 export interface UpdateCheckResult {

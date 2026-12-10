@@ -781,6 +781,18 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     popupContainer.isHidden = true
   }
 
+  private func safeFrameRequestUrl(_ frame: WKFrameInfo?) -> URL? {
+    guard let frameObj = frame as NSObject? else { return nil }
+    guard let rawReq = frameObj.value(forKey: "request") else { return nil }
+    if let urlReq = rawReq as? URLRequest {
+      return urlReq.url
+    }
+    if let nsReq = rawReq as? NSURLRequest {
+      return nsReq.url
+    }
+    return nil
+  }
+
   func webView(
     _ webView: WKWebView,
     decidePolicyFor navigationAction: WKNavigationAction,
@@ -791,18 +803,22 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
       return
     }
     let scheme = url.scheme?.lowercased() ?? ""
-    let sourceUrl = navigationAction.sourceFrame.request.url
-    let isPopupInitialFromAllowed = webView === popupWebView
-      && !popupCommitted
-      && (sourceUrl == nil || sourceUrl?.absoluteString == "about:blank")
-      && AccountSessionCoordinator.shared.hostMatchesAllowed(mainWebView?.url, allowedHosts: currentSpec.allowedHosts)
-    let sourceIsAllowed = isPopupInitialFromAllowed || AccountSessionCoordinator.shared.hostMatchesAllowed(
-      sourceUrl, allowedHosts: currentSpec.allowedHosts
-    )
     let targetIsAllowed = AccountSessionCoordinator.shared.hostMatchesAllowed(url, allowedHosts: currentSpec.allowedHosts)
+    let resolveSourceIsAllowed: () -> Bool = { [weak self, weak webView] in
+      guard let self else { return false }
+      let sourceFrame = (navigationAction as NSObject).value(forKey: "sourceFrame") as? WKFrameInfo
+      let sourceUrl = self.safeFrameRequestUrl(sourceFrame)
+      let isPopupInitialFromAllowed = webView === self.popupWebView
+        && !self.popupCommitted
+        && (sourceUrl == nil || sourceUrl?.absoluteString == "about:blank")
+        && AccountSessionCoordinator.shared.hostMatchesAllowed(self.mainWebView?.url, allowedHosts: self.currentSpec.allowedHosts)
+      return isPopupInitialFromAllowed || AccountSessionCoordinator.shared.hostMatchesAllowed(
+        sourceUrl, allowedHosts: self.currentSpec.allowedHosts
+      )
+    }
     if #available(iOS 14.5, *), navigationAction.shouldPerformDownload,
        (scheme == "https" || scheme == "blob" || scheme == "data"),
-       sourceIsAllowed || targetIsAllowed {
+       targetIsAllowed || resolveSourceIsAllowed() {
       decisionHandler(.download)
       return
     }
@@ -850,8 +866,9 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
       decisionHandler(.allow)
       return
     }
-    if sourceIsAllowed, navigationAction.request.httpMethod == "GET",
-       navigationAction.navigationType == .linkActivated || navigationAction.navigationType == .other {
+    if navigationAction.request.httpMethod == "GET",
+       (navigationAction.navigationType == .linkActivated || navigationAction.navigationType == .other),
+       resolveSourceIsAllowed() {
       decisionHandler(.allow)
       return
     }

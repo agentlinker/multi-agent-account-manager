@@ -26,8 +26,11 @@ import type {
   BrowserBridgeUpdateResponse,
   CachedMediaPayload,
   CommunityQrInfo,
+  ComputerUseApprovalMode,
   CueDirectChatRecord,
   CustomProviderRecord,
+  DesktopControlProgressPayload,
+  DesktopPermissionStatus,
   DirectChatTopic,
   DirectUploadAttachment,
   DownloadNoticeEvent,
@@ -57,6 +60,11 @@ import type {
   ManagerSnapshot,
   NotificationClickTarget,
   PromptTemplate,
+  LocalMcpStatus,
+  McpServerConfig,
+  McpToolTestResult,
+  McpTransportKind,
+  PickedLocalAttachment,
   ProviderId,
   ProviderInfo,
   ProxyPool,
@@ -257,6 +265,38 @@ type ModalMode =
       saving?: boolean;
     }
   | {
+      kind: "brain";
+      tab: "model" | "computer" | "mcp";
+      nameDraft: string;
+      baseUrlDraft: string;
+      apiKeyDraft: string;
+      modelDraft: string;
+      providerPresetDraft: string;
+      supportsVisionDraft: boolean;
+      fetchedModels: string[];
+      fetchingModels?: boolean;
+      cuEnabledDraft: boolean;
+      cuApprovalModeDraft: ComputerUseApprovalMode;
+      cuMaxStepsDraft: number;
+      cuBlocklistDraft: string;
+      cuAllowRemoteControlDraft: boolean;
+      localBrainIdDraft: string;
+      cuPerms?: DesktopPermissionStatus | null;
+      localMcpEnabledDraft: boolean;
+      localMcpPortDraft: number;
+      localMcpStatus?: LocalMcpStatus | null;
+      mcpNameDraft: string;
+      mcpTransportDraft: McpTransportKind;
+      mcpCommandDraft: string;
+      mcpArgsDraft: string;
+      mcpUrlDraft: string;
+      mcpTokenDraft: string;
+      mcpTestingId?: string | null;
+      mcpTestResults: Record<string, McpToolTestResult>;
+      error?: string;
+      saving?: boolean;
+    }
+  | {
       kind: "external-agents";
       editingId: string | null;
       formKind: ExternalAgentKind;
@@ -267,8 +307,18 @@ type ModalMode =
       commandDraft: string;
       argsDraft: string;
       workdirDraft: string;
+      providerPresetDraft: string;
+      supportsVisionDraft: boolean;
+      enableComputerUseDraft: boolean;
+      fetchedModels: string[];
+      fetchingModels?: boolean;
       error?: string;
       saving?: boolean;
+    }
+  | {
+      kind: "chat-filter-config";
+      orderDraft: string[];
+      hiddenDraft: string[];
     }
   | { kind: "delete-group"; group: GroupChatRecord }
   | { kind: "notes-mobile"; query: string }
@@ -589,6 +639,57 @@ function fetchCachedMediaPayload(cacheFile: string): Promise<CachedMediaPayload>
   return p;
 }
 
+async function rebuildAttachmentsFromMessageMedia(
+  media?: GroupChatMessage["media"]
+): Promise<DirectUploadAttachment[]> {
+  if (!media || media.length === 0) return [];
+  const out: DirectUploadAttachment[] = [];
+  for (const m of media) {
+    if (m.textPreview?.startsWith("本地大文件路径：")) {
+      const absPath = m.textPreview.slice("本地大文件路径：".length).trim();
+      if (absPath) {
+        out.push({
+          name: m.name?.trim() || "attachment",
+          mimeType: m.mimeType || "application/octet-stream",
+          dataBase64: "",
+          size: m.sizeBytes ?? 0,
+          localPath: absPath,
+        });
+        continue;
+      }
+    }
+    if (m.localPath) {
+      const payload = await fetchCachedMediaPayload(m.localPath);
+      if (payload.dataBase64) {
+        out.push({
+          name: m.name?.trim() || payload.filename || "attachment",
+          mimeType: payload.mimeType || m.mimeType || "application/octet-stream",
+          dataBase64: payload.dataBase64,
+          size: payload.sizeBytes || m.sizeBytes || Math.floor((payload.dataBase64.length * 3) / 4),
+        });
+      }
+      continue;
+    }
+    if (m.url.startsWith("data:")) {
+      const comma = m.url.indexOf(",");
+      if (comma > 5) {
+        const meta = m.url.slice(5, comma);
+        const mime = meta.split(";")[0]?.trim() || m.mimeType || "application/octet-stream";
+        const b64 = m.url.slice(comma + 1).trim();
+        if (b64) {
+          out.push({
+            name: m.name?.trim() || "attachment",
+            mimeType: mime,
+            dataBase64: b64,
+            size: m.sizeBytes ?? Math.floor((b64.length * 3) / 4),
+          });
+        }
+      }
+    }
+  }
+  return out;
+}
+
 function setMediaObjectUrlCached(cacheFile: string, blobUrl: string): void {
   if (mediaObjectUrlCache.has(cacheFile)) {
     mediaObjectUrlCache.delete(cacheFile);
@@ -733,6 +834,131 @@ function isMediaPreviewableDoc(item: {
   return /\.(txt|md|markdown|pdf|csv|tsv|json|xml|ya?ml|log|html?|py|rs|tsx?|jsx?|css|sql|sh|toml|ini|conf)$/.test(
     probe
   );
+}
+
+type DirectDraftAttachment = {
+  name: string;
+  mimeType: string;
+  size: number;
+  isBinary: boolean;
+  textContent?: string;
+  dataBase64?: string;
+  previewDataUrl?: string;
+  localPath?: string;
+};
+
+function inferImageMimeFromName(name: string): string | null {
+  const dot = name.lastIndexOf(".");
+  if (dot < 0) return null;
+  const ext = name.slice(dot + 1).trim().toLowerCase();
+  const map: Record<string, string> = {
+    png: "image/png",
+    jpg: "image/jpeg",
+    jpeg: "image/jpeg",
+    gif: "image/gif",
+    webp: "image/webp",
+    bmp: "image/bmp",
+    svg: "image/svg+xml",
+    avif: "image/avif",
+    ico: "image/x-icon",
+    heic: "image/heic",
+    heif: "image/heif",
+  };
+  return map[ext] ?? null;
+}
+
+function extractClipboardFiles(cd: DataTransfer | null): File[] {
+  if (!cd) return [];
+  const raw: File[] = [];
+  if (cd.items?.length) {
+    for (const item of Array.from(cd.items)) {
+      if (item.kind === "file") {
+        const f = item.getAsFile();
+        if (f) raw.push(f);
+      }
+    }
+  }
+  if (raw.length === 0 && cd.files?.length) {
+    raw.push(...Array.from(cd.files));
+  }
+  return raw.map((f, idx) => {
+    if (f.name && f.name.trim()) return f;
+    const ext = (f.type.split("/")[1] || "png").split(";")[0].trim() || "png";
+    return new File([f], `pasted-${Date.now()}-${idx}.${ext}`, {
+      type: f.type || "image/png",
+    });
+  });
+}
+
+function readFileAsBase64(file: File): Promise<{ dataUrl: string; base64: string }> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const dataUrl = typeof reader.result === "string" ? reader.result : "";
+      const comma = dataUrl.indexOf(",");
+      resolve({
+        dataUrl,
+        base64: comma >= 0 ? dataUrl.slice(comma + 1) : "",
+      });
+    };
+    reader.onerror = () => reject(reader.error ?? new Error("read_failed"));
+    reader.readAsDataURL(file);
+  });
+}
+
+function autoResizeComposerTextarea(el: HTMLTextAreaElement | null): void {
+  if (!el) return;
+  el.style.height = "auto";
+  const next = Math.min(Math.max(el.scrollHeight, 36), 132);
+  el.style.height = `${next}px`;
+}
+
+function renderComposerAttachTray(files: DirectDraftAttachment[], removeAttr: string): string {
+  if (!files || files.length === 0) return "";
+  const cards = files
+    .map((f, idx) => {
+      if (f.previewDataUrl) {
+        return `
+          <div class="composer-attach-img-card">
+            <img
+              class="composer-attach-img-thumb"
+              src="${escapeHtml(f.previewDataUrl)}"
+              alt="${escapeHtml(f.name)}"
+              title="${escapeHtml(f.name)}"
+              data-media-preview-btn="1"
+              data-media-kind="image"
+              data-media-url="${escapeHtml(f.previewDataUrl)}"
+              data-media-mime="${escapeHtml(f.mimeType)}"
+              data-media-name="${escapeHtml(f.name)}"
+            />
+            <button class="composer-attach-del" ${removeAttr}="${idx}" type="button" aria-label="${tHtml("移除附件")}">×</button>
+          </div>
+        `;
+      }
+      const extBadge = mediaFileExtBadge({
+        name: f.name,
+        url: f.name,
+        mimeType: f.mimeType,
+        kind: f.isBinary ? "file" : "document",
+      });
+      const sizeText = formatFileBytes(f.size);
+      const sizeLabel =
+        f.localPath && !f.dataBase64
+          ? `${sizeText ? `${sizeText} · ` : ""}${t("路径")}`
+          : sizeText;
+      return `
+        <div class="composer-attach-file-card" title="${escapeHtml(f.localPath || f.name)}">
+          <span class="composer-attach-file-ext">${escapeHtml(extBadge)}</span>
+          <div class="composer-attach-file-meta">
+            <span class="composer-attach-file-name">${escapeHtml(f.name)}</span>
+            ${sizeLabel ? `<span class="composer-attach-file-size">${escapeHtml(sizeLabel)}</span>` : ""}
+          </div>
+          <button class="composer-attach-del" ${removeAttr}="${idx}" type="button" aria-label="${tHtml("移除附件")}">×</button>
+        </div>
+      `;
+    })
+    .join("");
+  return `<div class="composer-attach-tray">${cards}</div>`;
 }
 
 function renderMessageMediaHtml(
@@ -905,7 +1131,33 @@ function getUnreadCount(key: string): number {
   return unreadCountsMap[key] ?? 0;
 }
 
+function reconcileUnreadCounts(state: ManagerSnapshot | null): void {
+  if (!state) return;
+  const validKeys = new Set<string>();
+  for (const g of state.groupChats) {
+    validKeys.add(unreadKeyForGroup(g.id));
+  }
+  for (const a of state.accounts) {
+    validKeys.add(unreadKeyForAccount(a.providerId, a.uuid));
+  }
+  for (const ext of state.externalAgents ?? []) {
+    const pid = ext.kind === "openai_api" ? "api" : "cli";
+    validKeys.add(unreadKeyForAccount(pid, ext.id));
+  }
+  let changed = false;
+  for (const k of Object.keys(unreadCountsMap)) {
+    if (!validKeys.has(k)) {
+      delete unreadCountsMap[k];
+      changed = true;
+    }
+  }
+  if (changed) {
+    saveUnreadCountsMap();
+  }
+}
+
 function totalUnreadCount(): number {
+  reconcileUnreadCounts(snapshot);
   let sum = 0;
   for (const v of Object.values(unreadCountsMap)) {
     sum += v;
@@ -1107,15 +1359,6 @@ let directSearchOpen = false;
 let directSearchQuery = "";
 let groupSearchOpen = false;
 let groupSearchQuery = "";
-type DirectDraftAttachment = {
-  name: string;
-  mimeType: string;
-  size: number;
-  isBinary: boolean;
-  textContent?: string;
-  dataBase64?: string;
-  previewDataUrl?: string;
-};
 const cueDirectDrafts: Record<string, string> = {};
 const directAttachedFiles: Record<string, DirectDraftAttachment[]> = {};
 
@@ -1147,7 +1390,69 @@ const GROUP_SKILL_PRESETS: Array<Omit<GroupSharedSkill, "id" | "enabled">> = [
   },
 ];
 
+const BUILTIN_BRAIN_AGENT_ID = "00000000-0000-4000-8000-000000000b01";
+const MOBILE_BRAIN_AGENT_ID = "00000000-0000-4000-8000-000000000b02";
+
+const BRAIN_MODEL_PRESETS: Array<{
+  presetId: string;
+  label: string;
+  name: string;
+  baseUrl: string;
+  model: string;
+  supportsVision: boolean;
+}> = [
+  {
+    presetId: "magpie",
+    label: "Magpie 本地",
+    name: "内置大脑",
+    baseUrl: "http://127.0.0.1:3425/v1",
+    model: "claude-sonnet-4",
+    supportsVision: true,
+  },
+  {
+    presetId: "openai",
+    label: "OpenAI",
+    name: "内置大脑",
+    baseUrl: "https://api.openai.com/v1",
+    model: "gpt-4o",
+    supportsVision: true,
+  },
+  {
+    presetId: "openrouter",
+    label: "OpenRouter",
+    name: "内置大脑",
+    baseUrl: "https://openrouter.ai/api/v1",
+    model: "anthropic/claude-sonnet-4",
+    supportsVision: true,
+  },
+  {
+    presetId: "gemini",
+    label: "Gemini 兼容",
+    name: "内置大脑",
+    baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
+    model: "gemini-2.5-pro",
+    supportsVision: true,
+  },
+  {
+    presetId: "deepseek",
+    label: "DeepSeek",
+    name: "内置大脑",
+    baseUrl: "https://api.deepseek.com/v1",
+    model: "deepseek-chat",
+    supportsVision: false,
+  },
+  {
+    presetId: "ollama",
+    label: "Ollama 本地",
+    name: "内置大脑",
+    baseUrl: "http://127.0.0.1:11434/v1",
+    model: "qwen2.5vl:7b",
+    supportsVision: true,
+  },
+];
+
 const EXTERNAL_AGENT_PRESETS: Array<{
+  presetId: string;
   label: string;
   kind: ExternalAgentKind;
   name: string;
@@ -1155,8 +1460,10 @@ const EXTERNAL_AGENT_PRESETS: Array<{
   model: string;
   command: string;
   args: string;
+  supportsVision: boolean;
 }> = [
   {
+    presetId: "openai",
     label: "OpenAI",
     kind: "openai_api",
     name: "GPT-4o",
@@ -1164,8 +1471,10 @@ const EXTERNAL_AGENT_PRESETS: Array<{
     model: "gpt-4o",
     command: "",
     args: "",
+    supportsVision: true,
   },
   {
+    presetId: "deepseek",
     label: "DeepSeek",
     kind: "openai_api",
     name: "DeepSeek",
@@ -1173,17 +1482,43 @@ const EXTERNAL_AGENT_PRESETS: Array<{
     model: "deepseek-chat",
     command: "",
     args: "",
+    supportsVision: false,
   },
   {
+    presetId: "openrouter",
+    label: "OpenRouter",
+    kind: "openai_api",
+    name: "OpenRouter-Claude",
+    baseUrl: "https://openrouter.ai/api/v1",
+    model: "anthropic/claude-sonnet-4",
+    command: "",
+    args: "",
+    supportsVision: true,
+  },
+  {
+    presetId: "gemini",
+    label: "Gemini 兼容",
+    kind: "openai_api",
+    name: "Gemini-2.5-Pro",
+    baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
+    model: "gemini-2.5-pro",
+    command: "",
+    args: "",
+    supportsVision: true,
+  },
+  {
+    presetId: "ollama",
     label: "Ollama 本地",
     kind: "openai_api",
     name: "Ollama-Qwen",
     baseUrl: "http://127.0.0.1:11434/v1",
-    model: "qwen2.5:14b",
+    model: "qwen2.5vl:7b",
     command: "",
     args: "",
+    supportsVision: true,
   },
   {
+    presetId: "claude_cli",
     label: "Claude CLI",
     kind: "local_cli",
     name: "Claude-Code",
@@ -1191,8 +1526,10 @@ const EXTERNAL_AGENT_PRESETS: Array<{
     model: "",
     command: "claude",
     args: "-p",
+    supportsVision: false,
   },
   {
+    presetId: "codex_cli",
     label: "Codex CLI",
     kind: "local_cli",
     name: "Codex-CLI",
@@ -1200,6 +1537,7 @@ const EXTERNAL_AGENT_PRESETS: Array<{
     model: "",
     command: "codex",
     args: "exec {prompt}",
+    supportsVision: false,
   },
 ];
 
@@ -1219,11 +1557,13 @@ const ICON_PIN = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" st
 const ICON_SYNC = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 2l4 4-4 4"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><path d="M7 22l-4-4 4-4"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></svg>`;
 const ICON_QR_SCAN = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7V5a2 2 0 0 1 2-2h2"/><path d="M17 3h2a2 2 0 0 1 2 2v2"/><path d="M21 17v2a2 2 0 0 1-2 2h-2"/><path d="M7 21H5a2 2 0 0 1-2-2v-2"/><line x1="7" x2="17" y1="12" y2="12"/></svg>`;
 const ICON_COPY = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>`;
+const ICON_QUOTE = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 17H5a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v6a4 4 0 0 1-4 4Z"/><path d="M20 17h-4a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v6a4 4 0 0 1-4 4Z"/></svg>`;
 const ICON_SEARCH = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>`;
 const ICON_EXPORT = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>`;
 const ICON_CONTACTS = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>`;
 const ICON_ME = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="4"/><path d="M20 21a8 8 0 0 0-16 0"/></svg>`;
 const ICON_PLUS = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>`;
+const ICON_GRIP_SIX = `<svg width="15" height="15" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><circle cx="5.5" cy="3.5" r="1.3"/><circle cx="10.5" cy="3.5" r="1.3"/><circle cx="5.5" cy="8" r="1.3"/><circle cx="10.5" cy="8" r="1.3"/><circle cx="5.5" cy="12.5" r="1.3"/><circle cx="10.5" cy="12.5" r="1.3"/></svg>`;
 const ICON_CHAT_BUBBLE = `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/></svg>`;
 const ICON_CONTACTS_RAIL = `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>`;
 const ICON_POOL_RAIL = `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8"/><path d="M3.6 15h16.8"/><path d="M11.5 3a15 15 0 0 0 0 18"/><path d="M12.5 3a15 15 0 0 1 0 18"/></svg>`;
@@ -1239,6 +1579,7 @@ const ICON_DASHBOARD = `<svg width="20" height="20" viewBox="0 0 24 24" fill="no
 const ICON_TEMPLATE = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"/></svg>`;
 const ICON_HISTORY = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 14"/></svg>`;
 const ICON_NOTEBOOK = `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/><line x1="8" y1="7" x2="16" y2="7"/><line x1="8" y1="11" x2="16" y2="11"/></svg>`;
+const ICON_BRAIN = `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5a3 3 0 1 0-5.997.125 4 4 0 0 0-2.526 5.77 4 4 0 0 0 .556 6.588A4 4 0 1 0 12 18Z"/><path d="M12 5a3 3 0 1 1 5.997.125 4 4 0 0 1 2.526 5.77 4 4 0 0 1-.556 6.588A4 4 0 1 1 12 18Z"/><path d="M15 13a4.5 4.5 0 0 1-3-4 4.5 4.5 0 0 1-3 4"/><path d="M17.599 6.5a3 3 0 0 0 .399-1.375"/><path d="M6.003 5.125A3 3 0 0 0 6.401 6.5"/><path d="M3.477 10.896a4 4 0 0 1 .585-.396"/><path d="M19.938 10.5a4 4 0 0 1 .585.396"/><path d="M6 18a4 4 0 0 1-1.967-.516"/><path d="M19.967 17.484A4 4 0 0 1 18 18"/></svg>`;
 const ICON_NOTEBOOK_SM = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/><line x1="8" y1="7" x2="15" y2="7"/></svg>`;
 
 const CUSTOM_SITE_PRESETS: Array<{ name: string; shortName: string; entryUrl: string; allowedHosts: string }> = [
@@ -1944,6 +2285,11 @@ function saveStringSetStorage(key: string, values: Set<string>): void {
 }
 
 const CHAT_PLATFORM_FILTER_KEY = "maam_chat_platform_filter_v1";
+const CHAT_FILTER_PREFS_STORAGE_KEY = "maam_chat_filter_prefs_v1";
+type ChatFilterPrefs = {
+  order: string[];
+  hidden: string[];
+};
 let chatPlatformFilter: string = (() => {
   try {
     return localStorage.getItem(CHAT_PLATFORM_FILTER_KEY) || "all";
@@ -1951,7 +2297,36 @@ let chatPlatformFilter: string = (() => {
     return "all";
   }
 })();
+let chatFilterPrefs: ChatFilterPrefs = (() => {
+  try {
+    const raw = localStorage.getItem(CHAT_FILTER_PREFS_STORAGE_KEY);
+    if (!raw) return { order: [], hidden: [] };
+    const parsed = JSON.parse(raw) as Partial<ChatFilterPrefs> | null;
+    return {
+      order: Array.isArray(parsed?.order)
+        ? parsed.order.filter((x): x is string => typeof x === "string" && x !== "all")
+        : [],
+      hidden: Array.isArray(parsed?.hidden)
+        ? parsed.hidden.filter((x): x is string => typeof x === "string" && x !== "all")
+        : [],
+    };
+  } catch {
+    return { order: [], hidden: [] };
+  }
+})();
 let lastChatFilterBarScrollLeft = 0;
+
+function saveChatFilterPrefs(next: ChatFilterPrefs): void {
+  chatFilterPrefs = {
+    order: next.order.filter((x) => x !== "all"),
+    hidden: next.hidden.filter((x) => x !== "all"),
+  };
+  try {
+    localStorage.setItem(CHAT_FILTER_PREFS_STORAGE_KEY, JSON.stringify(chatFilterPrefs));
+  } catch {
+    // ignore storage errors
+  }
+}
 
 function setChatPlatformFilter(next: string): void {
   chatPlatformFilter = next;
@@ -2017,6 +2392,7 @@ function modalOverlayClass(): string {
   return shouldAnimateModal ? "inline-modal animate-in" : "inline-modal";
 }
 const groupDrafts: Record<string, string> = {};
+const groupReplyToMsgId: Record<string, string | null> = {};
 const groupAttachedFiles: Record<string, DirectDraftAttachment[]> = {};
 const groupTargets: Record<string, AccountKey[]> = {};
 const groupAutoChannels: Record<string, string[]> = {};
@@ -2028,6 +2404,19 @@ type ChatScrollState = {
 const chatScrollStates: Record<string, ChatScrollState> = {};
 const forceChatScrollBottomKeys = new Set<string>();
 let groupSending = false;
+let imeComposing = false;
+let lastCompositionEndMs = 0;
+let pendingRenderAfterComposition = false;
+let pendingFullRenderAfterBlur = false;
+
+function isImeComposingKeyEvent(ev: KeyboardEvent): boolean {
+  return (
+    ev.isComposing ||
+    imeComposing ||
+    ev.keyCode === 229 ||
+    Date.now() - lastCompositionEndMs < 120
+  );
+}
 let lastRenderedUpdateStage: string | null = null;
 const copyingCookies = new Set<string>();
 let downloadToast: DownloadNoticeEvent | null = null;
@@ -2035,6 +2424,7 @@ let downloadToastTimer: number | undefined;
 let lastDesktopNoticeText: string | null = null;
 let desktopNoticeTimer: number | undefined;
 let desktopNoticeHovering = false;
+let desktopControlProgress: DesktopControlProgressPayload | null = null;
 let draggingAccountUuid: string | null = null;
 let draggingAccountProviderId: ProviderId | null = null;
 
@@ -2680,6 +3070,13 @@ function renderDesktopLeftRail(state: ManagerSnapshot): string {
           </span>
           <span class="wx-rail-label">${tHtml("笔记本")}</span>
         </button>
+        <button id="rail-brain-btn" class="wx-rail-btn ${modal.kind === "brain" ? "active" : ""}" title="${tHtml("内置大脑 · 接入第三方模型与控制电脑")}" type="button">
+          <span class="wx-rail-icon">
+            ${ICON_BRAIN}
+            ${state.settings.computerUse?.enabled ? `<span class="brain-rail-dot" aria-hidden="true"></span>` : ""}
+          </span>
+          <span class="wx-rail-label">${tHtml("大脑")}</span>
+        </button>
       </nav>
       <div class="wx-rail-footer">
         <button id="sync-btn" class="wx-rail-util-btn" title="${escapeHtml(syncInd ? syncInd.tooltip : t("跨设备多端加密同步"))}" type="button">
@@ -2779,16 +3176,20 @@ function renderDesktopQuickMenu(state: ManagerSnapshot): string {
 type ChatFilterPill = {
   id: string;
   label: string;
+  count: number;
   hasUnread: boolean;
   hasAlert: boolean;
 };
 
-function buildChatPlatformFilterPills(state: ManagerSnapshot): ChatFilterPill[] {
-  const pills: ChatFilterPill[] = [{ id: "all", label: t("全部"), hasUnread: false, hasAlert: false }];
+function buildDefaultChatPlatformFilterPills(state: ManagerSnapshot): ChatFilterPill[] {
+  const pills: ChatFilterPill[] = [
+    { id: "all", label: t("全部"), count: 0, hasUnread: false, hasAlert: false },
+  ];
   if (state.groupChats.length > 0) {
     pills.push({
       id: "group",
       label: t("群聊"),
+      count: state.groupChats.length,
       hasUnread: state.groupChats.some((g) => getUnreadCount(unreadKeyForGroup(g.id)) > 0),
       hasAlert: state.groupChats.some((g) => groupHasNeedsAuth(g)),
     });
@@ -2806,6 +3207,7 @@ function buildChatPlatformFilterPills(state: ManagerSnapshot): ChatFilterPill[] 
     pills.push({
       id: prov.id,
       label: localizeProviderShortName(prov),
+      count: accs.length,
       hasUnread: accs.some((a) => getUnreadCount(unreadKeyForAccount(a.providerId, a.uuid)) > 0),
       hasAlert: accs.some((a) => {
         const p = resolveAccountPresence(state, a);
@@ -2818,6 +3220,7 @@ function buildChatPlatformFilterPills(state: ManagerSnapshot): ChatFilterPill[] 
     pills.push({
       id: "external",
       label: "API/CLI",
+      count: exts.length,
       hasUnread: exts.some((e) =>
         getUnreadCount(unreadKeyForAccount(e.kind === "openai_api" ? "api" : "cli", e.id)) > 0
       ),
@@ -2825,6 +3228,33 @@ function buildChatPlatformFilterPills(state: ManagerSnapshot): ChatFilterPill[] 
     });
   }
   return pills;
+}
+
+function buildAllChatPlatformFilterPills(state: ManagerSnapshot): ChatFilterPill[] {
+  const defaults = buildDefaultChatPlatformFilterPills(state);
+  if (chatFilterPrefs.order.length === 0) return defaults;
+  const allPill = defaults[0];
+  const rest = defaults.slice(1);
+  const rankMap = new Map<string, number>();
+  chatFilterPrefs.order.forEach((id, idx) => {
+    if (!rankMap.has(id)) rankMap.set(id, idx);
+  });
+  const sorted = [...rest].sort((a, b) => {
+    const ra = rankMap.get(a.id);
+    const rb = rankMap.get(b.id);
+    if (ra !== undefined && rb !== undefined) return ra - rb;
+    if (ra !== undefined) return -1;
+    if (rb !== undefined) return 1;
+    return 0;
+  });
+  return [allPill, ...sorted];
+}
+
+function buildChatPlatformFilterPills(state: ManagerSnapshot): ChatFilterPill[] {
+  const hiddenSet = new Set(chatFilterPrefs.hidden);
+  return buildAllChatPlatformFilterPills(state).filter(
+    (p) => p.id === "all" || !hiddenSet.has(p.id)
+  );
 }
 
 function resolveEffectiveChatFilter(pills: ChatFilterPill[]): string {
@@ -2841,8 +3271,9 @@ function matchesChatFilterForHit(hit: GlobalSearchHit, filter: string): boolean 
 }
 
 function renderChatPlatformFilterBar(state: ManagerSnapshot, variant: "desktop" | "mobile"): string {
+  const allPills = buildAllChatPlatformFilterPills(state);
+  if (allPills.length <= 2) return "";
   const pills = buildChatPlatformFilterPills(state);
-  if (pills.length <= 2) return "";
   const activeId = resolveEffectiveChatFilter(pills);
   return `
     <div class="wx-chat-filter-bar ${variant === "mobile" ? "is-mobile" : ""}" role="tablist">
@@ -2858,6 +3289,7 @@ function renderChatPlatformFilterBar(state: ManagerSnapshot, variant: "desktop" 
           return `<button class="wx-chat-filter-pill ${active ? "active" : ""}" data-chat-filter="${escapeHtml(p.id)}" role="tab" aria-selected="${active}" type="button">${escapeHtml(p.label)}${dotHtml}</button>`;
         })
         .join("")}
+      <button id="chat-filter-config-btn" class="wx-chat-filter-config-btn" type="button" title="${tHtml("自定义显示与排序")}" aria-label="${tHtml("自定义显示与排序")}">${ICON_SETTINGS}</button>
     </div>
   `;
 }
@@ -3060,6 +3492,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
             <div class="wx-chat-top">
               <span class="wx-chat-name">${escapeHtml(ext.name)}</span>
               <span class="wx-brand-tag ext">${ext.kind === "openai_api" ? "API" : "CLI"}</span>
+              ${renderExternalAgentLocationBadges(state, ext)}
               ${timeText ? `<span class="wx-chat-time">${escapeHtml(timeText)}</span>` : ""}
             </div>
             <div class="wx-chat-sub">
@@ -3271,7 +3704,7 @@ function renderDesktopContactsTab(
       <div class="wx-group-head" data-toggle-desktop-group="ext:all">
         <span class="wx-chevron">${extCollapsed ? ICON_CHEVRON_RIGHT : ICON_CHEVRON_DOWN}</span>
         <span class="wx-group-icon-pill ext">AI</span>
-        <span class="wx-group-title">${tHtml("API / CLI 智能体")}</span>
+        <span class="wx-group-title">${tHtml("内置大脑 · API / CLI")}</span>
         <span class="wx-group-count">${extAgents.length}</span>
         <button class="wx-group-add-btn" data-desktop-quick-action="external" title="${tHtml("管理 API / CLI")}" type="button">${ICON_EDIT}</button>
       </div>
@@ -3299,6 +3732,7 @@ function renderDesktopContactsTab(
                               <div class="wx-contact-name-row">
                                 <span class="wx-contact-name">${escapeHtml(e.name)}</span>
                                 <span class="wx-brand-tag ext">${e.kind === "openai_api" ? "API" : "CLI"}</span>
+                                ${renderExternalAgentLocationBadges(state, e)}
                               </div>
                               <div class="wx-contact-sub">${escapeHtml(e.kind === "openai_api" ? e.model || e.baseUrl : [e.command, ...e.args].join(" "))}</div>
                             </div>
@@ -4021,6 +4455,104 @@ function groupHasNeedsAuth(group: GroupChatRecord): boolean {
 
 function isExternalProviderId(providerId: ProviderId): boolean {
   return providerId === "api" || providerId === "cli";
+}
+
+function isLocalhostApiUrl(rawUrl: string): boolean {
+  const clean = rawUrl.trim();
+  if (!clean) return false;
+  try {
+    const u = new URL(clean.includes("://") ? clean : `https://${clean}`);
+    const h = u.hostname.toLowerCase();
+    if (
+      h === "localhost" ||
+      h === "127.0.0.1" ||
+      h === "::1" ||
+      h === "0.0.0.0" ||
+      h.endsWith(".local") ||
+      h.endsWith(".localhost")
+    ) {
+      return true;
+    }
+    if (/^10\./.test(h) || /^192\.168\./.test(h) || /^172\.(1[6-9]|2\d|3[01])\./.test(h)) {
+      return true;
+    }
+  } catch {}
+  return false;
+}
+
+function isRemoteHostedAgent(state: ManagerSnapshot, ext: ExternalAgentRecord): boolean {
+  const hostId = ext.hostDeviceId?.trim();
+  if (!hostId) return false;
+  const localId = state.localDeviceId?.trim();
+  if (localId) return hostId !== localId;
+  return isMobilePlatform(state.platform);
+}
+
+function getRemoteHostStatus(
+  state: ManagerSnapshot,
+  ext: ExternalAgentRecord
+):
+  | { isRemote: false }
+  | { isRemote: true; hostName: string; online: boolean; remoteControlEnabled: boolean } {
+  if (!isRemoteHostedAgent(state, ext)) return { isRemote: false };
+  const host = (state.remoteHosts ?? []).find((h) => h.deviceId === ext.hostDeviceId);
+  const online = Boolean(host && Date.now() - host.lastSeenMs <= 120_000);
+  const remoteControlEnabled = Boolean(host?.remoteControlEnabled);
+  const hostName = ext.hostDeviceName || host?.deviceName || t("远程电脑");
+  return { isRemote: true, hostName, online, remoteControlEnabled };
+}
+
+function getLocalBrainCandidates(state: ManagerSnapshot): ExternalAgentRecord[] {
+  const isMobile = isMobilePlatform(state.platform);
+  return (state.externalAgents ?? []).filter((ext) => {
+    if (ext.kind !== "openai_api") return false;
+    if (isRemoteHostedAgent(state, ext)) return false;
+    if (isMobile && isLocalhostApiUrl(ext.baseUrl)) {
+      return false;
+    }
+    return true;
+  });
+}
+
+function getConfiguredLocalBrainAgent(state: ManagerSnapshot): ExternalAgentRecord | undefined {
+  const candidates = getLocalBrainCandidates(state);
+  const pickedId = state.settings.computerUse?.localBrainAgentId;
+  if (pickedId) {
+    const matched = candidates.find((a) => a.id === pickedId);
+    if (matched) return matched;
+  }
+  const preferredId = isMobilePlatform(state.platform)
+    ? MOBILE_BRAIN_AGENT_ID
+    : BUILTIN_BRAIN_AGENT_ID;
+  return candidates.find((a) => a.id === preferredId);
+}
+
+function renderExternalAgentLocationBadges(
+  state: ManagerSnapshot,
+  ext: ExternalAgentRecord
+): string {
+  const remote = getRemoteHostStatus(state, ext);
+  if (remote.isRemote) {
+    const cls = remote.online
+      ? remote.remoteControlEnabled
+        ? "ok"
+        : "warn"
+      : "offline";
+    const statusText = remote.online
+      ? remote.remoteControlEnabled
+        ? t("远程在线")
+        : t("未开远程权限")
+      : t("离线");
+    return `<span class="ext-host-tag">💻 ${escapeHtml(remote.hostName)}</span><span class="ext-remote-pill ${cls}">${escapeHtml(statusText)}</span>`;
+  }
+  const localBrain = getConfiguredLocalBrainAgent(state);
+  if (localBrain?.id === ext.id) {
+    return `<span class="ext-local-pill">${tHtml("本机大脑")}</span>`;
+  }
+  if (ext.hostDeviceId && state.localDeviceId && ext.hostDeviceId === state.localDeviceId) {
+    return `<span class="ext-local-pill">${tHtml("本机")}</span>`;
+  }
+  return "";
 }
 
 function findAccountRecord(state: ManagerSnapshot, key: AccountKey | null): AccountRecord | undefined {
@@ -4928,6 +5460,7 @@ function isModalCloseBlocked(m: ModalMode): boolean {
     m.kind === "rename" ||
     m.kind === "group" ||
     m.kind === "group-knowledge" ||
+    m.kind === "brain" ||
     m.kind === "external-agents" ||
     m.kind === "custom-provider" ||
     m.kind === "prompt-templates" ||
@@ -5129,7 +5662,7 @@ async function callCommand(
       ((cmd === "update_group_knowledge" || cmd === "reset_group_thread_binding") &&
         modal.kind === "group-knowledge") ||
       ((cmd === "upsert_external_agent" || cmd === "delete_external_agent") &&
-        modal.kind === "external-agents") ||
+        (modal.kind === "external-agents" || modal.kind === "brain")) ||
       (cmd === "update_app_settings" && modal.kind === "settings")
     ) {
       modal.error = String(err);
@@ -6699,6 +7232,340 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       </div>
     `;
   }
+  if (modal.kind === "brain") {
+    const bModal = modal;
+    const saving = Boolean(bModal.saving);
+    const fetchingModels = Boolean(bModal.fetchingModels);
+    const isDesktop = !isMobilePlatform(state.platform);
+    const activeTab = isDesktop ? bModal.tab : "model";
+    const localBrainCandidates = getLocalBrainCandidates(state);
+    const hasSavedBrain = Boolean(getConfiguredLocalBrainAgent(state));
+    const presetsHtml = BRAIN_MODEL_PRESETS.filter(
+      (p) => isDesktop || p.presetId !== "magpie"
+    )
+      .map(
+        (p) =>
+          `<button class="skill-preset-chip ${bModal.providerPresetDraft === p.presetId ? "active" : ""}" data-brain-preset-id="${escapeHtml(p.presetId)}" type="button" ${saving ? "disabled" : ""}>${escapeHtml(t(p.label))}</button>`
+      )
+      .join("");
+    const selectableRemoteOrSharedBrains = localBrainCandidates.filter(
+      (c) => c.id !== MOBILE_BRAIN_AGENT_ID
+    );
+    const mobilePickHtml =
+      !isDesktop && selectableRemoteOrSharedBrains.length > 0
+        ? `
+          <div class="setting-field">
+            <label class="modal-desc" for="brain-local-pick-select">${tHtml("从已同步公网 API 选用")}</label>
+            <select id="brain-local-pick-select" class="modal-input" ${saving ? "disabled" : ""}>
+              <option value="${MOBILE_BRAIN_AGENT_ID}" ${bModal.localBrainIdDraft === MOBILE_BRAIN_AGENT_ID ? "selected" : ""}>${tHtml("自定义 / 独立配置本机大脑")}</option>
+              ${selectableRemoteOrSharedBrains
+                .map(
+                  (c) =>
+                    `<option value="${escapeHtml(c.id)}" ${bModal.localBrainIdDraft === c.id ? "selected" : ""}>${escapeHtml(`${c.name} · ${c.model || c.baseUrl}`)}</option>`
+                )
+                .join("")}
+            </select>
+          </div>
+        `
+        : "";
+    const modelOptionsHtml =
+      bModal.fetchedModels.length > 0
+        ? `
+          <select id="brain-model-select" class="modal-input ext-model-select" ${saving || fetchingModels ? "disabled" : ""}>
+            <option value="">${tHtml("从拉取的 {0} 个模型中快速选择…", bModal.fetchedModels.length)}</option>
+            ${bModal.fetchedModels
+              .map(
+                (m) =>
+                  `<option value="${escapeHtml(m)}" ${bModal.modelDraft === m ? "selected" : ""}>${escapeHtml(m)}</option>`
+              )
+              .join("")}
+          </select>
+        `
+        : "";
+    const macPermsHtml =
+      isDesktop && state.platform === "macos"
+        ? `
+          <div class="cu-perms-row">
+            <span class="cu-perm-pill ${bModal.cuPerms?.screenRecording ? "ok" : "warn"}">${tHtml("屏幕录制")}: ${bModal.cuPerms ? (bModal.cuPerms.screenRecording ? tHtml("已授权") : tHtml("未授权")) : tHtml("检测中")}</span>
+            <span class="cu-perm-pill ${bModal.cuPerms?.accessibility ? "ok" : "warn"}">${tHtml("辅助功能")}: ${bModal.cuPerms ? (bModal.cuPerms.accessibility ? tHtml("已授权") : tHtml("未授权")) : tHtml("检测中")}</span>
+            <button id="cu-refresh-perms-btn" class="mini-btn" type="button">${tHtml("刷新权限")}</button>
+            ${!bModal.cuPerms?.screenRecording ? `<button id="cu-open-screen-perm-btn" class="mini-btn" type="button">${tHtml("授权录屏")}</button>` : ""}
+            ${!bModal.cuPerms?.accessibility ? `<button id="cu-open-ax-perm-btn" class="mini-btn" type="button">${tHtml("授权辅助功能")}</button>` : ""}
+          </div>
+        `
+        : "";
+
+    const modelTabHtml = `
+      ${
+        !isDesktop
+          ? `<div class="brain-mobile-note">${tHtml("本机内置大脑仅在当前设备生效，不会覆盖电脑端大脑（如 Magpie）；远程控电脑请直接点击消息列表中的 💻 电脑 Agent。")}</div>${mobilePickHtml}`
+          : ""
+      }
+      <div class="skill-presets-row">
+        <span class="skill-presets-label">${tHtml("快速填充：")}</span>
+        ${presetsHtml}
+      </div>
+      <div class="setting-field">
+        <label class="modal-desc" for="brain-name-input">${tHtml("显示名称")}</label>
+        <input id="brain-name-input" class="modal-input" maxlength="40" placeholder="${tHtml("例如：内置大脑")}" value="${escapeHtml(bModal.nameDraft)}" ${saving ? "disabled" : ""} />
+      </div>
+      <div class="setting-field">
+        <label class="modal-desc" for="brain-url-input">Base URL</label>
+        <input id="brain-url-input" class="modal-input" maxlength="260" placeholder="${tHtml("例如 http://127.0.0.1:3425/v1 或 https://api.openai.com/v1")}" value="${escapeHtml(bModal.baseUrlDraft)}" ${saving ? "disabled" : ""} />
+      </div>
+      <div class="setting-field">
+        <label class="modal-desc" for="brain-key-input">API Key</label>
+        <input id="brain-key-input" class="modal-input" maxlength="512" type="password" placeholder="${tHtml("本机 Magpie / Ollama 无鉴权可留空")}" value="${escapeHtml(bModal.apiKeyDraft)}" ${saving ? "disabled" : ""} />
+      </div>
+      <div class="setting-field">
+        <label class="modal-desc" for="brain-model-input">${tHtml("模型名称")}</label>
+        <div class="ext-model-row">
+          <input id="brain-model-input" class="modal-input" maxlength="120" placeholder="${tHtml("例如 gpt-4o / claude-sonnet-4 / qwen2.5vl:7b")}" value="${escapeHtml(bModal.modelDraft)}" ${saving ? "disabled" : ""} />
+          <button id="brain-fetch-models-btn" class="mini-btn" type="button" ${saving || fetchingModels ? "disabled" : ""}>${fetchingModels ? t("拉取中...") : t("拉取模型")}</button>
+        </div>
+        ${modelOptionsHtml}
+      </div>
+      <label class="modal-check-row ext-cap-check">
+        <input id="brain-vision-checkbox" class="setting-checkbox" type="checkbox" ${bModal.supportsVisionDraft ? "checked" : ""} ${saving ? "disabled" : ""} />
+        <span>${tHtml("支持视觉识图 (Vision · 控电脑截屏识图必需)")}</span>
+      </label>
+    `;
+
+    const computerTabHtml = `
+      <label class="modal-check-row">
+        <input id="cu-enabled-checkbox" class="setting-checkbox" type="checkbox" ${bModal.cuEnabledDraft ? "checked" : ""} ${saving ? "disabled" : ""} />
+        <span>${tHtml("允许叠号中的 AI 助手控制当前电脑（Muse / Hark / Cue / 内置大脑均可用，无需强制配置大脑）")}</span>
+      </label>
+      <label class="modal-check-row">
+        <input id="cu-remote-control-checkbox" class="setting-checkbox" type="checkbox" ${bModal.cuAllowRemoteControlDraft ? "checked" : ""} ${saving ? "disabled" : ""} />
+        <span>${tHtml("允许已同步设备远程控制本机（默认关闭，需登录自建实时同步，端到端加密）")}</span>
+      </label>
+      ${macPermsHtml}
+      <div class="cu-grid-row">
+        <div class="cu-field">
+          <label class="modal-desc" for="cu-approval-select">${tHtml("安全审批策略")}</label>
+          <select id="cu-approval-select" class="modal-input" ${saving ? "disabled" : ""}>
+            <option value="auto_gui_ask_shell" ${bModal.cuApprovalModeDraft === "auto_gui_ask_shell" ? "selected" : ""}>${tHtml("键鼠自动 · Shell/写文件审批（推荐）")}</option>
+            <option value="always_ask" ${bModal.cuApprovalModeDraft === "always_ask" ? "selected" : ""}>${tHtml("每步操作前都确认")}</option>
+            <option value="auto_all" ${bModal.cuApprovalModeDraft === "auto_all" ? "selected" : ""}>${tHtml("全部自动执行（仅黑名单拦截）")}</option>
+          </select>
+        </div>
+        <div class="cu-field cu-field-sm">
+          <label class="modal-desc" for="cu-max-steps-input">${tHtml("单次最大轮次（0 = 不限）")}</label>
+          <input id="cu-max-steps-input" class="modal-input" type="number" min="0" max="100" list="cu-max-steps-presets" value="${bModal.cuMaxStepsDraft}" ${saving ? "disabled" : ""} />
+          <datalist id="cu-max-steps-presets">
+            <option value="0"></option>
+            <option value="20"></option>
+            <option value="40"></option>
+            <option value="80"></option>
+          </datalist>
+        </div>
+      </div>
+      <div class="setting-field">
+        <label class="modal-desc" for="cu-blocklist-input">${tHtml("安全黑名单（禁止在这些前台应用内执行键鼠操作，每行一个）")}</label>
+        <textarea id="cu-blocklist-input" class="modal-input" rows="3" ${saving ? "disabled" : ""}>${escapeHtml(bModal.cuBlocklistDraft)}</textarea>
+      </div>
+      <div class="modal-hint">${tHtml("急停快捷键：Cmd/Ctrl+Shift+Esc（执行中可随时一键中止）")}</div>
+    `;
+
+    const localMcpSt = bModal.localMcpStatus;
+    const mcpServers = state.settings.mcpServers ?? [];
+    const mcpListHtml =
+      mcpServers.length === 0
+        ? `<div class="group-picker-empty">${tHtml("暂未接入外部 MCP 工具，可点击下方预设或手动添加。")}</div>`
+        : mcpServers
+            .map((srv) => {
+              const summary =
+                srv.transport === "stdio"
+                  ? `${srv.command} ${srv.args.join(" ")}`.trim()
+                  : srv.url;
+              const testing = bModal.mcpTestingId === srv.id;
+              const testRes = bModal.mcpTestResults[srv.id];
+              const testBadge = testRes
+                ? testRes.ok
+                  ? `<div class="mcp-test-ok">${tHtml("已发现 {0} 个工具：{1}", testRes.tools.length, escapeHtml(testRes.tools.map((x) => x.name).slice(0, 6).join(", ")))}</div>`
+                  : `<div class="mcp-test-err">${escapeHtml(testRes.error || t("连接失败"))}</div>`
+                : "";
+              return `
+                <div class="ext-agent-card mcp-server-row">
+                  <div class="ext-agent-main">
+                    <div class="ext-agent-meta">
+                      <div class="ext-agent-name">${escapeHtml(srv.name)} <span class="ext-cap-badge">${srv.transport === "http" ? "HTTP" : "Stdio"}</span></div>
+                      <div class="ext-agent-desc">${escapeHtml(summary)}</div>
+                      ${testBadge}
+                    </div>
+                  </div>
+                  <div class="ext-agent-actions">
+                    <label class="mcp-toggle-label">
+                      <input type="checkbox" class="setting-checkbox" data-mcp-toggle-id="${escapeHtml(srv.id)}" ${srv.enabled ? "checked" : ""} ${saving ? "disabled" : ""} />
+                      <span>${tHtml("启用")}</span>
+                    </label>
+                    <button class="mini-btn" data-mcp-test-id="${escapeHtml(srv.id)}" type="button" ${saving || testing ? "disabled" : ""}>${testing ? t("测试中...") : t("测试连接")}</button>
+                    <button class="mini-link-btn danger" data-mcp-del-id="${escapeHtml(srv.id)}" type="button" ${saving ? "disabled" : ""}>${tHtml("删除")}</button>
+                  </div>
+                </div>
+              `;
+            })
+            .join("");
+
+    const mcpTabHtml = `
+      <div class="mcp-section-box">
+        <div class="mcp-section-head">
+          <span class="mcp-section-title">${tHtml("本地 MCP Server（开放叠号能力给 Claude Code / Codex）")}</span>
+          <span class="cu-perm-pill ${localMcpSt?.running ? "ok" : "warn"}">${localMcpSt?.running ? tHtml("运行中") : tHtml("未启动")}</span>
+        </div>
+        <label class="modal-check-row">
+          <input id="mcp-local-enabled" class="setting-checkbox" type="checkbox" ${bModal.localMcpEnabledDraft ? "checked" : ""} ${saving ? "disabled" : ""} />
+          <span>${tHtml("开启本地 HTTP MCP 服务（仅监听 127.0.0.1，需开启桌面控制后调用）")}</span>
+        </label>
+        <div class="cu-grid-row">
+          <div class="cu-field cu-field-sm">
+            <label class="modal-desc" for="mcp-local-port">${tHtml("监听端口")}</label>
+            <input id="mcp-local-port" class="modal-input" type="number" min="1024" max="65535" value="${bModal.localMcpPortDraft}" ${saving ? "disabled" : ""} />
+          </div>
+          <div class="cu-field">
+            <label class="modal-desc">${tHtml("服务地址")}</label>
+            <input class="modal-input" readonly value="${escapeHtml(localMcpSt?.endpoint || `http://127.0.0.1:${bModal.localMcpPortDraft}/mcp`)}" />
+          </div>
+        </div>
+        <div class="mcp-btn-row">
+          <button id="mcp-local-save-btn" class="mini-btn primary" type="button" ${saving ? "disabled" : ""}>${tHtml("保存本地服务")}</button>
+          <button id="mcp-local-regen-btn" class="mini-btn" type="button" ${saving ? "disabled" : ""}>${tHtml("重置密钥")}</button>
+          <button id="mcp-local-copy-cfg-btn" class="mini-btn" type="button">${tHtml("复制 Claude / Codex 配置")}</button>
+        </div>
+        ${localMcpSt?.lastError ? `<div class="mcp-test-err">${escapeHtml(localMcpSt.lastError)}</div>` : ""}
+      </div>
+
+      <div class="mcp-section-box">
+        <div class="mcp-section-title">${tHtml("接入外部 MCP 工具（内置大脑自动调用）")}</div>
+        <div class="skill-presets-row">
+          <span class="skill-presets-label">${tHtml("预设：")}</span>
+          <button class="skill-preset-chip" data-mcp-preset="playwright" type="button">+ Playwright ${tHtml("浏览器")}</button>
+          <button class="skill-preset-chip" data-mcp-preset="filesystem" type="button">+ ${tHtml("桌面文件")}</button>
+          <button class="skill-preset-chip" data-mcp-preset="http" type="button">+ HTTP MCP</button>
+        </div>
+        <div class="cu-grid-row">
+          <div class="cu-field">
+            <input id="mcp-srv-name" class="modal-input" maxlength="40" placeholder="${tHtml("扩展名称（如：Playwright）")}" value="${escapeHtml(bModal.mcpNameDraft)}" ${saving ? "disabled" : ""} />
+          </div>
+          <div class="cu-field cu-field-sm">
+            <select id="mcp-srv-transport" class="modal-input" ${saving ? "disabled" : ""}>
+              <option value="stdio" ${bModal.mcpTransportDraft === "stdio" ? "selected" : ""}>Stdio</option>
+              <option value="http" ${bModal.mcpTransportDraft === "http" ? "selected" : ""}>HTTP</option>
+            </select>
+          </div>
+        </div>
+        ${
+          bModal.mcpTransportDraft === "stdio"
+            ? `
+              <div class="cu-grid-row">
+                <div class="cu-field cu-field-sm">
+                  <input id="mcp-srv-cmd" class="modal-input" placeholder="${tHtml("命令（如 npx）")}" value="${escapeHtml(bModal.mcpCommandDraft)}" ${saving ? "disabled" : ""} />
+                </div>
+                <div class="cu-field">
+                  <input id="mcp-srv-args" class="modal-input" placeholder="${tHtml("参数（空格分隔，如 @playwright/mcp@latest）")}" value="${escapeHtml(bModal.mcpArgsDraft)}" ${saving ? "disabled" : ""} />
+                </div>
+              </div>
+            `
+            : `
+              <div class="cu-grid-row">
+                <div class="cu-field">
+                  <input id="mcp-srv-url" class="modal-input" placeholder="http://127.0.0.1:8931/mcp" value="${escapeHtml(bModal.mcpUrlDraft)}" ${saving ? "disabled" : ""} />
+                </div>
+                <div class="cu-field cu-field-sm">
+                  <input id="mcp-srv-token" class="modal-input" type="password" placeholder="${tHtml("Bearer Token（可选）")}" value="${escapeHtml(bModal.mcpTokenDraft)}" ${saving ? "disabled" : ""} />
+                </div>
+              </div>
+            `
+        }
+        <div class="mcp-btn-row">
+          <button id="mcp-srv-add-btn" class="mini-btn primary" type="button" ${saving ? "disabled" : ""}>+ ${tHtml("添加 MCP 扩展")}</button>
+        </div>
+        <div class="mcp-list-wrap">${mcpListHtml}</div>
+      </div>
+    `;
+
+    return `
+      <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
+        <div class="modal-card brain-modal-card">
+          <div class="modal-title">${tHtml("内置大脑")}</div>
+          <div class="modal-desc">${tHtml("为叠号配置唯一的主大模型（支持视觉识图与控制电脑），可用于单聊与群聊协作。")}</div>
+          ${
+            isDesktop
+              ? `
+                <div class="settings-tabs" role="tablist">
+                  <button class="settings-tab-btn${activeTab === "model" ? " active" : ""}" data-brain-tab="model" type="button" role="tab" aria-selected="${activeTab === "model" ? "true" : "false"}" ${saving ? "disabled" : ""}>${tHtml("模型配置")}</button>
+                  <button class="settings-tab-btn${activeTab === "computer" ? " active" : ""}" data-brain-tab="computer" type="button" role="tab" aria-selected="${activeTab === "computer" ? "true" : "false"}" ${saving ? "disabled" : ""}>${tHtml("电脑控制")}</button>
+                  <button class="settings-tab-btn${activeTab === "mcp" ? " active" : ""}" data-brain-tab="mcp" type="button" role="tab" aria-selected="${activeTab === "mcp" ? "true" : "false"}" ${saving ? "disabled" : ""}>${tHtml("MCP 扩展")}</button>
+                </div>
+              `
+              : ""
+          }
+          <div class="settings-tab-body" role="tabpanel">
+            ${activeTab === "computer" ? computerTabHtml : activeTab === "mcp" ? mcpTabHtml : modelTabHtml}
+          </div>
+          ${bModal.error ? `<div id="modal-error-box" class="update-error-box" role="alert">${escapeHtml(tBackend(bModal.error))}</div>` : ""}
+          <div class="modal-footer brain-footer">
+            <div class="brain-footer-left">
+              ${hasSavedBrain ? `<button id="brain-open-direct-btn" class="mini-btn primary-text" type="button" ${saving ? "disabled" : ""}>${tHtml("开始单聊")}</button>` : ""}
+              <button id="brain-open-external-btn" class="mini-link-btn" type="button" ${saving ? "disabled" : ""}>${tHtml("其他外部 API/CLI →")}</button>
+            </div>
+            <div class="brain-footer-right">
+              <button id="modal-cancel-btn" class="btn" type="button" ${saving ? "disabled" : ""}>${tHtml("取消")}</button>
+              <button id="brain-save-btn" class="btn primary" type="button" ${saving ? "disabled" : ""}>${saving ? t("保存中...") : t("保存")}</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+  if (modal.kind === "chat-filter-config") {
+    const cfModal = modal;
+    const allItems = buildAllChatPlatformFilterPills(state).filter((p) => p.id !== "all");
+    const byId = new Map(allItems.map((p) => [p.id, p]));
+    const hiddenSet = new Set(cfModal.hiddenDraft);
+    const orderedIds = [
+      ...cfModal.orderDraft.filter((id) => byId.has(id)),
+      ...allItems.map((p) => p.id).filter((id) => !cfModal.orderDraft.includes(id)),
+    ];
+    const rowsHtml = orderedIds
+      .map((id, idx) => {
+        const item = byId.get(id)!;
+        const checked = !hiddenSet.has(id);
+        return `
+          <div class="filter-cfg-row">
+            <label class="filter-cfg-check">
+              <input class="setting-checkbox" type="checkbox" data-filter-toggle-id="${escapeHtml(id)}" ${checked ? "checked" : ""} />
+              <span class="filter-cfg-name">${escapeHtml(item.label)}</span>
+              <span class="filter-cfg-count">${tHtml("{0} 项", item.count)}</span>
+            </label>
+            <div class="reorder-stack filter-cfg-ops">
+              <button class="reorder-btn" data-filter-move-id="${escapeHtml(id)}" data-filter-move-dir="up" type="button" title="${tHtml("上移")}" aria-label="${tHtml("上移")}" ${idx === 0 ? "disabled" : ""}>▲</button>
+              <button class="reorder-btn" data-filter-move-id="${escapeHtml(id)}" data-filter-move-dir="down" type="button" title="${tHtml("下移")}" aria-label="${tHtml("下移")}" ${idx === orderedIds.length - 1 ? "disabled" : ""}>▼</button>
+            </div>
+          </div>
+        `;
+      })
+      .join("");
+    return `
+      <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
+        <div class="modal-card filter-cfg-modal-card">
+          <div class="modal-title">${tHtml("自定义顶部筛选标签")}</div>
+          <div class="modal-desc">${tHtml("勾选要显示的平台或分组，使用上下按钮调整先后顺序（「全部」固定在首位）。")}</div>
+          <div class="filter-cfg-list">${rowsHtml}</div>
+          <div class="modal-footer brain-footer">
+            <div class="brain-footer-left">
+              <button id="chat-filter-reset-btn" class="mini-link-btn" type="button">${tHtml("恢复默认")}</button>
+            </div>
+            <div class="brain-footer-right">
+              <button id="modal-cancel-btn" class="btn" type="button">${tHtml("取消")}</button>
+              <button id="chat-filter-save-btn" class="btn primary" type="button">${tHtml("保存")}</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    `;
+  }
   if (modal.kind === "external-agents") {
     const eModal = modal;
     const saving = Boolean(eModal.saving);
@@ -6716,18 +7583,26 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                 ext.kind === "openai_api"
                   ? `${ext.model} · ${ext.baseUrl}`
                   : `${ext.command} ${ext.args.join(" ")}`.trim();
+              const isRemote = isRemoteHostedAgent(state, ext);
+              const badges = [
+                ext.supportsVision ? `<span class="ext-cap-badge">${tHtml("视觉")}</span>` : "",
+                ext.enableComputerUse ? `<span class="ext-cap-badge cu">${tHtml("控电脑")}</span>` : "",
+                renderExternalAgentLocationBadges(state, ext),
+              ]
+                .filter(Boolean)
+                .join("");
               return `
                 <div class="ext-agent-card">
                   <div class="ext-agent-main">
                     ${renderMemberAvatarNode(state, undefined, ext.name, "mini", ext.kind)}
                     <div class="ext-agent-meta">
-                      <div class="ext-agent-name">${escapeHtml(ext.name)}</div>
+                      <div class="ext-agent-name">${escapeHtml(ext.name)} ${badges}</div>
                       <div class="ext-agent-sub">${escapeHtml(desc)}</div>
                     </div>
                   </div>
                   <div class="skill-card-ops">
                     <button class="mini-btn primary-text" data-ext-direct-id="${escapeHtml(ext.id)}" type="button" ${saving ? "disabled" : ""}>${tHtml("单聊")}</button>
-                    <button class="mini-btn" data-edit-ext-id="${escapeHtml(ext.id)}" type="button" ${saving ? "disabled" : ""}>${tHtml("编辑")}</button>
+                    ${isRemote ? "" : `<button class="mini-btn" data-edit-ext-id="${escapeHtml(ext.id)}" type="button" ${saving ? "disabled" : ""}>${tHtml("编辑")}</button>`}
                     <button class="mini-btn danger-text" data-delete-ext-id="${escapeHtml(ext.id)}" type="button" ${saving ? "disabled" : ""}>${tHtml("删除")}</button>
                   </div>
                 </div>
@@ -6735,12 +7610,45 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             })
             .join("");
 
+    const isDesktop = !isMobilePlatform(state.platform);
+    const fetchingModels = Boolean(eModal.fetchingModels);
+    const modelOptionsHtml =
+      eModal.fetchedModels.length > 0
+        ? `
+          <select id="ext-agent-model-select" class="modal-input ext-model-select" ${saving || fetchingModels ? "disabled" : ""}>
+            <option value="">${tHtml("从拉取的 {0} 个模型中快速选择…", eModal.fetchedModels.length)}</option>
+            ${eModal.fetchedModels
+              .map(
+                (m) =>
+                  `<option value="${escapeHtml(m)}" ${eModal.modelDraft === m ? "selected" : ""}>${escapeHtml(m)}</option>`
+              )
+              .join("")}
+          </select>
+        `
+        : "";
+
     const fieldsHtml =
       eModal.formKind === "openai_api"
         ? `
           <input id="ext-agent-url-input" class="modal-input" maxlength="260" placeholder="${tHtml("Base URL（例如 https://api.deepseek.com/v1 或 http://127.0.0.1:11434/v1）")}" value="${escapeHtml(eModal.baseUrlDraft)}" ${saving ? "disabled" : ""} />
           <input id="ext-agent-key-input" class="modal-input" maxlength="512" type="password" placeholder="${tHtml("API Key（本机 Ollama 可留空）")}" value="${escapeHtml(eModal.apiKeyDraft)}" ${saving ? "disabled" : ""} />
-          <input id="ext-agent-model-input" class="modal-input" maxlength="120" placeholder="${tHtml("模型名称（例如 gpt-4o / deepseek-chat / qwen2.5:14b）")}" value="${escapeHtml(eModal.modelDraft)}" ${saving ? "disabled" : ""} />
+          <div class="ext-model-row">
+            <input id="ext-agent-model-input" class="modal-input" maxlength="120" placeholder="${tHtml("模型名称（例如 gpt-4o / deepseek-chat / qwen2.5:14b）")}" value="${escapeHtml(eModal.modelDraft)}" ${saving ? "disabled" : ""} />
+            <button id="ext-agent-fetch-models-btn" class="mini-btn" type="button" ${saving || fetchingModels ? "disabled" : ""}>${fetchingModels ? t("拉取中...") : t("拉取模型")}</button>
+          </div>
+          ${modelOptionsHtml}
+          <div class="ext-caps-row">
+            <label class="modal-check-row ext-cap-check">
+              <input id="ext-agent-vision-checkbox" class="setting-checkbox" type="checkbox" ${eModal.supportsVisionDraft ? "checked" : ""} ${saving ? "disabled" : ""} />
+              <span>${tHtml("支持视觉识图 (Vision)")}</span>
+            </label>
+            ${isDesktop ? `
+              <label class="modal-check-row ext-cap-check">
+                <input id="ext-agent-cu-checkbox" class="setting-checkbox" type="checkbox" ${eModal.enableComputerUseDraft ? "checked" : ""} ${saving ? "disabled" : ""} />
+                <span>${tHtml("启用控制电脑 (Computer Use)")}</span>
+              </label>
+            ` : ""}
+          </div>
         `
         : `
           <input id="ext-agent-cmd-input" class="modal-input" maxlength="260" placeholder="${tHtml("CLI 命令（例如 claude / codex / gemini）")}" value="${escapeHtml(eModal.commandDraft)}" ${saving ? "disabled" : ""} />
@@ -6751,8 +7659,8 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     return `
       <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
         <div class="modal-card group-knowledge-modal-card">
-          <div class="modal-title">${tHtml("API / 本地 CLI 混合成员")}</div>
-          <div class="modal-desc">${tHtml("配置直连 OpenAI 兼容接口或本地 CLI（如 Claude Code / Codex），与网页端账号混编入同一个群聊。")}</div>
+          <div class="modal-title">${tHtml("外部 API / 本地 CLI 成员")}</div>
+          <div class="modal-desc">${tHtml("配置额外的 OpenAI 兼容接口或本地 CLI（如 Claude Code / Codex），与网页端账号混编入同一个群聊。")}</div>
           <div class="ext-agent-list">${listHtml}</div>
           <div class="skill-presets-row">
             <span class="skill-presets-label">${tHtml("快速填充：")}</span>
@@ -6766,7 +7674,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                 <button class="mini-btn ${eModal.formKind === "local_cli" ? "primary-text" : ""}" data-ext-kind="local_cli" type="button" ${saving ? "disabled" : ""}>${tHtml("本地 CLI")}</button>
               </div>
             </div>
-            <input id="ext-agent-name-input" class="modal-input" maxlength="40" placeholder="${tHtml("群聊显示名称（如：Claude-Code / DeepSeek）")}" value="${escapeHtml(eModal.nameDraft)}" ${saving ? "disabled" : ""} />
+            <input id="ext-agent-name-input" class="modal-input" maxlength="40" placeholder="${tHtml("群聊显示名称（如：GPT-4o / Claude-Code / DeepSeek）")}" value="${escapeHtml(eModal.nameDraft)}" ${saving ? "disabled" : ""} />
             ${fieldsHtml}
             <div class="skill-editor-actions">
               ${eModal.editingId ? `<button id="ext-agent-cancel-edit-btn" class="mini-btn" type="button" ${saving ? "disabled" : ""}>${tHtml("取消编辑")}</button>` : ""}
@@ -6843,7 +7751,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           ? t("限流")
           : /407|鉴权/.test(result.message)
             ? t("鉴权")
-            : /timeout|超时/i.test(result.message)
+            : /\btimeout\b(?!\s*=)|超时/i.test(result.message)
               ? t("超时")
               : t("失败");
       return `<span class="pool-sub-latency err" title="${escapeHtml(result.message)}">${shortErr}</span>`;
@@ -7861,6 +8769,7 @@ function renderAccountRowHtml(
           ` : ""}
           <button class="action-icon-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-rename-uuid="${escapeHtml(acc.uuid)}" title="${tHtml("账号设置")}" type="button">${ICON_EDIT}</button>
           <button class="action-icon-btn danger" data-provider-id="${escapeHtml(acc.providerId)}" data-remove-uuid="${escapeHtml(acc.uuid)}" title="${tHtml("从本机移除")}" type="button">${ICON_TRASH}</button>
+          ${isMobile && canReorder ? `<button class="mob-drag-handle" data-mob-drag-provider="${escapeHtml(acc.providerId)}" data-mob-drag-uuid="${escapeHtml(acc.uuid)}" title="${tHtml("长按拖动排序")}" aria-label="${tHtml("长按拖动排序")}" type="button">${ICON_GRIP_SIX}</button>` : ""}
         </div>
       </div>
       ${!isLoggedOut && !hasPageError && acc.quotaDetail ? renderQuotaDetailPanel(acc.quotaDetail, alertStatus, extraDepleted) : ""}
@@ -7986,10 +8895,12 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
   }
   }
 
-  for (const acc of state.accounts) {
-    if (effectiveFilter !== "all" && effectiveFilter !== acc.providerId) continue;
-    const prov = providerMap.get(acc.providerId);
-    if (!prov || !prov.enabled) continue;
+  for (const prov of state.providers) {
+    if (!prov.enabled) continue;
+    if (effectiveFilter !== "all" && effectiveFilter !== prov.id) continue;
+    const provAccs = state.accounts.filter((a) => a.providerId === prov.id);
+    const canDragMobMsg = !q && state.conflicts.length === 0 && provAccs.length > 1;
+    for (const acc of provAccs) {
     if (
       q &&
       !acc.alias.toLowerCase().includes(q) &&
@@ -8035,7 +8946,7 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
 
     entries.push({
       sortMs: lastMsg?.createdAtMs ?? acc.createdAtMs,
-      rank: lastMsg ? 0 : 2,
+      rank: 1,
       html: `
         <div class="wx-chat-row wx-mob-chat-row ${active ? "active" : ""} ${switching ? "switching" : ""} ${presence.state === "limited" ? "is-limited" : ""}" data-provider-id="${escapeHtml(acc.providerId)}" data-switch-uuid="${escapeHtml(acc.uuid)}">
           <div class="wx-chat-avatar ${isAlertSub ? "warn" : ""}">
@@ -8062,9 +8973,11 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
             </div>
             ${renderSidebarQuotaStrip(acc, sidebarQuota)}
           </div>
+          ${canDragMobMsg ? `<button class="mob-drag-handle" data-mob-drag-provider="${escapeHtml(acc.providerId)}" data-mob-drag-uuid="${escapeHtml(acc.uuid)}" title="${tHtml("长按拖动排序")}" aria-label="${tHtml("长按拖动排序")}" type="button">${ICON_GRIP_SIX}</button>` : ""}
         </div>
       `,
     });
+    }
   }
 
   for (const ext of state.externalAgents ?? []) {
@@ -8102,6 +9015,7 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
             <div class="wx-chat-top">
               <span class="wx-chat-name">${escapeHtml(ext.name)}</span>
               <span class="wx-brand-tag ext">${ext.kind === "openai_api" ? "API" : "CLI"}</span>
+              ${renderExternalAgentLocationBadges(state, ext)}
               ${timeText ? `<span class="wx-chat-time">${escapeHtml(timeText)}</span>` : ""}
             </div>
             <div class="wx-chat-sub">
@@ -8112,12 +9026,6 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
       `,
     });
   }
-
-  entries.sort((a, b) => {
-    if (a.rank !== b.rank) return a.rank - b.rank;
-    if (a.rank === 0) return b.sortMs - a.sortMs;
-    return 0;
-  });
 
   const mobSearchHits = q
     ? searchAllMessages(state, mobileMessagesQuery).filter((h) =>
@@ -8325,8 +9233,8 @@ function renderMobileContactsTab(state: ManagerSnapshot): string {
                               idx,
                               filteredAccs.length,
                               true,
-                              false,
                               canReorderMobAccs,
+                              supportsAccountProxy(state.platform),
                               false
                             )
                           )
@@ -8376,6 +9284,7 @@ function renderMobileContactsTab(state: ManagerSnapshot): string {
                                 <div class="im-chat-top">
                                   <span class="im-chat-name">${escapeHtml(ext.name)}</span>
                                   <span class="group-count-pill">${ext.kind === "openai_api" ? "API" : "CLI"}</span>
+                                  ${renderExternalAgentLocationBadges(state, ext)}
                                 </div>
                                 <div class="im-chat-preview">${escapeHtml(ext.kind === "openai_api" ? `${ext.model} · ${ext.baseUrl}` : `${ext.command} ${ext.args.join(" ")}`.trim())}</div>
                               </div>
@@ -8490,6 +9399,19 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
             })()}
             <span class="me-cell-arrow">›</span>
           </button>
+          <button id="open-brain-mobile-btn" class="me-cell" type="button">
+            <span class="me-cell-icon">${ICON_BRAIN}</span>
+            <span class="me-cell-main">
+              <span class="me-cell-label">${tHtml("本机内置大脑")}</span>
+              <span class="me-cell-sub">${(() => {
+                const lb = getConfiguredLocalBrainAgent(state);
+                return lb
+                  ? escapeHtml(`${lb.name} · ${lb.model || t("已配置")}`)
+                  : tHtml("仅当前手机生效，不覆盖电脑端大脑");
+              })()}</span>
+            </span>
+            <span class="me-cell-arrow">›</span>
+          </button>
           <button id="manage-external-agents-btn" class="me-cell" type="button">
             <span class="me-cell-icon">${ICON_USER_PLUS}</span>
             <span class="me-cell-main">
@@ -8587,6 +9509,27 @@ function renderDownloadToast(): string {
       <span class="download-toast-text" title="${escapeHtml(label)}">${escapeHtml(label)}</span>
       ${isDone ? `<button id="download-reveal-btn" class="download-toast-action" data-download-id="${downloadToast.id}" type="button">${tHtml("在文件夹中显示")}</button>` : ""}
       <button id="download-close-btn" class="download-toast-close" type="button" aria-label="${tHtml("关闭下载提示")}">✕</button>
+    </div>
+  `;
+}
+
+function formatDesktopControlLabel(p: DesktopControlProgressPayload): string {
+  const name = p.targetName || t("助手");
+  const action = p.action || t("执行中");
+  return p.maxSteps > 0
+    ? t("正在控制电脑（{0} · 第 {1}/{2} 步）：{3}", name, p.step, p.maxSteps, action)
+    : t("正在控制电脑（{0} · 第 {1} 步）：{2}", name, p.step, action);
+}
+
+function renderDesktopControlFloatingBar(): string {
+  const p = desktopControlProgress;
+  if (!p || !p.active) return "";
+  const label = formatDesktopControlLabel(p);
+  return `
+    <div id="desktop-control-bar" class="desktop-control-bar" role="status" aria-live="polite">
+      <span class="desktop-control-dot" aria-hidden="true"></span>
+      <span class="desktop-control-text" title="${escapeHtml(label)}">${escapeHtml(label)}</span>
+      <button id="desktop-control-stop-btn" class="desktop-control-stop-btn" type="button">${tHtml("停止控制 (Cmd/Ctrl+Shift+Esc)")}</button>
     </div>
   `;
 }
@@ -8811,7 +9754,6 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
   const draftKey = `${cfg.providerId}:${cfg.uuid}`;
   const draftVal = cueDirectDrafts[draftKey] ?? "";
   const attached = directAttachedFiles[draftKey] ?? [];
-  const supportsBinaryUpload = cfg.providerId === "hark" || cfg.providerId === "muse";
   const hasBusyMsg = allMessages.some(
     (m) => m.status === "sending" || m.status === "streaming" || m.status === "queued"
   );
@@ -8842,18 +9784,7 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
                 : "";
               if (msg.role === "user") {
                 const userMedia = msg.media ?? [];
-                const userMediaHtml =
-                  userMedia.length > 0
-                    ? `<div class="direct-user-media">
-                        ${userMedia
-                          .map((m) =>
-                            m.kind === "image" && m.url
-                              ? `<img class="direct-user-img" src="${escapeHtml(m.url)}" alt="${escapeHtml(m.name || t("图片"))}" loading="lazy" />`
-                              : `<span class="direct-user-file-pill">${escapeHtml(m.name || t("附件"))}</span>`
-                          )
-                          .join("")}
-                      </div>`
-                    : "";
+                const userMediaHtml = userMedia.length > 0 ? renderMessageMediaHtml(userMedia) : "";
                 return `
                   ${timeDividerHtml}
                   <div class="group-msg user" data-msg-id="${escapeHtml(msg.id)}">
@@ -8862,7 +9793,7 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
                         ${userMediaHtml}
                         ${msg.content.trim() ? `<div class="group-msg-text md-rendered">${renderMessageTextWithMentions(msg.content, [])}</div>` : ""}
                       </div>
-                      ${msg.content.trim() ? `<div class="chat-msg-actions user"><button class="mini-link-btn" data-copy-direct-msg-id="${escapeHtml(msg.id)}" type="button">${tHtml("复制")}</button><button class="mini-link-btn" data-save-note-direct-id="${escapeHtml(msg.id)}" type="button">${tHtml("存笔记")}</button></div>` : ""}
+                      ${msg.content.trim() || userMedia.length > 0 ? `<div class="chat-msg-actions user">${msg.content.trim() ? `<button class="mini-link-btn" data-copy-direct-msg-id="${escapeHtml(msg.id)}" type="button">${tHtml("复制")}</button><button class="mini-link-btn" data-save-note-direct-id="${escapeHtml(msg.id)}" type="button">${tHtml("存笔记")}</button>` : ""}<button class="mini-link-btn" data-resend-direct-msg-id="${escapeHtml(msg.id)}" type="button" ${cueDirectSending ? "disabled" : ""}>${tHtml("重发")}</button></div>` : ""}
                     </div>
                     ${renderUserAvatarHtml()}
                   </div>
@@ -8966,26 +9897,13 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
   const wrapClass = cfg.isModal
     ? "modal-card cue-stage-modal cue-direct-modal"
     : "group-chat-stage cue-direct-stage";
-  const attachRowHtml =
-    attached.length > 0
-      ? `<div class="direct-attach-row">${attached
-          .map(
-            (f, idx) =>
-              `<span class="direct-attach-chip">${f.previewDataUrl ? `<img class="direct-attach-thumb" src="${escapeHtml(f.previewDataUrl)}" alt="" />` : ""}<span>${escapeHtml(f.name)}</span><button class="direct-attach-remove" data-remove-attach-idx="${idx}" type="button" aria-label="${tHtml("移除附件")}">×</button></span>`
-          )
-          .join("")}</div>`
-      : "";
-  const fileAcceptAttr = supportsBinaryUpload
-    ? ""
-    : ' accept=".txt,.md,.markdown,.json,.yaml,.yml,.toml,.xml,.csv,.log,.ts,.tsx,.js,.jsx,.rs,.py,.go,.java,.kt,.swift,.c,.cpp,.h,.css,.scss,.html,.sql,.sh,.zsh,.env,.conf,.ini"';
-  const attachTitle = supportsBinaryUpload
-    ? t("附加图片、文件或文本代码（最多 3 个，单文件 ≤ 8MB）")
-    : t("附加文本或代码文件（最多 3 个，单文件 ≤ 60KB）");
+  const attachTrayHtml = renderComposerAttachTray(attached, "data-remove-attach-idx");
+  const attachTitle = isMobile
+    ? t("附加图片或文件（单次最多 6 个，单文件 ≤ 20MB）")
+    : t("附加图片或文件（≤ 20MB 直接上传，> 20MB 自动按本地路径引用；最多 6 个）");
   const inputPlaceholder = isMobile
     ? t("给 {0} 发消息…", cfg.displayName)
-    : supportsBinaryUpload
-      ? t("给 {0} 发消息（支持图片/文件拖入或粘贴截图，Enter 发送，Shift+Enter 换行）", cfg.displayName)
-      : t("给 {0} 发消息（支持拖入代码/文本文件，Enter 发送，Shift+Enter 换行）", cfg.displayName);
+    : t("给 {0} 发消息（支持图片/文件拖入或粘贴，Enter 发送，Shift+Enter 换行）", cfg.displayName);
 
   const archivedTopics: DirectChatTopic[] = directChat?.archivedTopics ?? [];
   const hasTopics = archivedTopics.length > 0;
@@ -9086,20 +10004,22 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
       ${cueStageError ? `<div class="update-error-box cue-direct-err" role="alert">${escapeHtml(tBackend(cueStageError))}</div>` : ""}
       <div class="group-messages" data-chat-scroll-key="direct:${escapeHtml(cfg.providerId)}:${escapeHtml(cfg.uuid)}">${msgsHtml}</div>
       <div class="group-composer cue-direct-composer">
-        ${attachRowHtml}
-        <input id="direct-file-input" type="file"${fileAcceptAttr} multiple hidden />
+        <input id="direct-file-input" type="file" multiple hidden />
         <div id="direct-slash-menu" class="group-mention-menu slash-menu" hidden></div>
         <div class="group-input-row">
           <button id="direct-attach-btn" class="btn direct-attach-btn" type="button" title="${escapeHtml(attachTitle)}" ${cueDirectSending ? "disabled" : ""}>+</button>
           <button id="direct-template-btn" class="btn direct-attach-btn" type="button" title="${tHtml("管理 / 插入 Prompt 模板（输入 / 也可呼出）")}">${ICON_TEMPLATE}</button>
           <button id="direct-note-btn" class="btn direct-attach-btn" type="button" title="${tHtml("从笔记本引用内容")}">${ICON_NOTEBOOK_SM}</button>
-          <textarea
-            id="cue-direct-input"
-            class="group-chat-input"
-            rows="${isMobile ? 1 : 2}"
-            maxlength="20000"
-            placeholder="${escapeHtml(inputPlaceholder)}"
-          >${escapeHtml(draftVal)}</textarea>
+          <div class="composer-input-box">
+            ${attachTrayHtml}
+            <textarea
+              id="cue-direct-input"
+              class="group-chat-input"
+              rows="1"
+              maxlength="20000"
+              placeholder="${escapeHtml(inputPlaceholder)}"
+            >${escapeHtml(draftVal)}</textarea>
+          </div>
           ${
             hasBusyMsg
               ? `<button id="cue-direct-stop-btn" class="btn danger-outline group-send-btn" type="button" data-stop-msg-id="${escapeHtml(allMessages.slice().reverse().find((m) => m.status === "sending" || m.status === "streaming" || m.status === "queued")?.id ?? "")}">${tHtml("停止")}</button>`
@@ -9117,11 +10037,28 @@ function renderExternalDirectStageCard(
   isModal: boolean
 ): string {
   const pid: ProviderId = ext.kind === "openai_api" ? "api" : "cli";
-  const badgeHtml = `<span class="cue-proto-pill ok">${ext.kind === "openai_api" ? t("OpenAI API 直连") : t("本地 CLI 直连")}</span>`;
-  const subLabel =
-    ext.kind === "openai_api"
+  const remoteSt = getRemoteHostStatus(state, ext);
+  const badgeHtml = remoteSt.isRemote
+    ? `<span class="cue-proto-pill ${remoteSt.online ? (remoteSt.remoteControlEnabled ? "ok" : "warn") : "offline"}">💻 ${escapeHtml(remoteSt.hostName)} · ${
+        remoteSt.online
+          ? remoteSt.remoteControlEnabled
+            ? tHtml("远程控制 · 端到端加密")
+            : tHtml("未开远程权限")
+          : tHtml("目标电脑离线")
+      }</span>`
+    : `<span class="cue-proto-pill ok">${ext.kind === "openai_api" ? t("OpenAI API 直连") : t("本地 CLI 直连")}</span>`;
+  const subLabel = remoteSt.isRemote
+    ? t("通过自建端到端加密通道远程控制 {0}", remoteSt.hostName)
+    : ext.kind === "openai_api"
       ? `${ext.model} · ${ext.baseUrl}`
       : `${ext.command} ${ext.args.join(" ")}`.trim();
+  const limitBannerHtml = remoteSt.isRemote
+    ? !remoteSt.online
+      ? `<div class="wx-limit-banner warn">${tHtml("目标电脑「{0}」当前离线，请保持电脑端叠号运行并连接自建实时同步。", escapeHtml(remoteSt.hostName))}</div>`
+      : !remoteSt.remoteControlEnabled
+        ? `<div class="wx-limit-banner warn">${tHtml("目标电脑「{0}」未开启「允许远程控制」，请在电脑端 内置大脑 → 电脑控制 中勾选。", escapeHtml(remoteSt.hostName))}</div>`
+        : ""
+    : "";
   const avatarHtml = renderMemberAvatarNode(state, undefined, ext.name, "mini", ext.kind);
   return renderDirectChatShell(state, {
     providerId: pid,
@@ -9130,10 +10067,14 @@ function renderExternalDirectStageCard(
     avatarHtml,
     badgeHtml,
     subHtml: `<span>${escapeHtml(subLabel)}</span>`,
-    extraHeaderActionsHtml: `<button id="ext-direct-edit-btn" class="btn" type="button" ${cueStageBusy ? "disabled" : ""}>${tHtml("配置")}</button>`,
+    limitBannerHtml,
+    extraHeaderActionsHtml: remoteSt.isRemote
+      ? ""
+      : `<button id="ext-direct-edit-btn" class="btn" type="button" ${cueStageBusy ? "disabled" : ""}>${tHtml("配置")}</button>`,
     emptyTitle: t("{0} 单聊已就绪", ext.name),
-    emptyDesc:
-      ext.kind === "openai_api"
+    emptyDesc: remoteSt.isRemote
+      ? t("通过自建端到端加密通道远程控制 {0}", remoteSt.hostName)
+      : ext.kind === "openai_api"
         ? t("直接与该 OpenAI 兼容接口流式对话，支持多轮上下文、Markdown 渲染与文件附件。")
         : t("直接调用本地 CLI 成员对话（桌面端支持实时输出与停止中断）。"),
     isModal,
@@ -9793,8 +10734,68 @@ async function openGroupKnowledgeModal(
   });
 }
 
+async function openBrainModal(initialTab: "model" | "computer" | "mcp" = "model"): Promise<void> {
+  const cu = snapshot?.settings.computerUse;
+  const lm = snapshot?.settings.localMcp;
+  const isDesktop = !isMobilePlatform(snapshot?.platform);
+  const brain = snapshot
+    ? getConfiguredLocalBrainAgent(snapshot)
+    : undefined;
+  const defaultBrainId = isDesktop ? BUILTIN_BRAIN_AGENT_ID : MOBILE_BRAIN_AGENT_ID;
+  const targetModal: Extract<ModalMode, { kind: "brain" }> = {
+    kind: "brain",
+    tab: isDesktop ? initialTab : "model",
+    nameDraft: brain?.name ?? (isDesktop ? t("内置大脑") : t("本机内置大脑")),
+    baseUrlDraft: brain?.baseUrl ?? "",
+    apiKeyDraft: brain?.apiKey ?? "",
+    modelDraft: brain?.model ?? "",
+    providerPresetDraft: brain?.providerPreset ?? "",
+    supportsVisionDraft: brain ? Boolean(brain.supportsVision) : true,
+    fetchedModels: [],
+    cuEnabledDraft: Boolean(cu?.enabled),
+    cuApprovalModeDraft: cu?.approvalMode ?? "auto_gui_ask_shell",
+    cuMaxStepsDraft: cu?.maxSteps ?? 0,
+    cuBlocklistDraft: (cu?.appBlocklist ?? [
+      "Keychain Access",
+      "1Password",
+      "Bitwarden",
+      "Passwords",
+      "System Settings",
+    ]).join("\n"),
+    cuAllowRemoteControlDraft: Boolean(cu?.allowRemoteControl),
+    localBrainIdDraft: brain?.id ?? defaultBrainId,
+    cuPerms: null,
+    localMcpEnabledDraft: Boolean(lm?.enabled),
+    localMcpPortDraft: lm?.port ?? 19732,
+    localMcpStatus: null,
+    mcpNameDraft: "",
+    mcpTransportDraft: "stdio",
+    mcpCommandDraft: "",
+    mcpArgsDraft: "",
+    mcpUrlDraft: "",
+    mcpTokenDraft: "",
+    mcpTestResults: {},
+  };
+  await setModal(targetModal);
+  if (!isMobilePlatform(snapshot?.platform)) {
+    try {
+      const [perms, mcpSt] = await Promise.all([
+        invoke<DesktopPermissionStatus>("check_desktop_control_permissions"),
+        invoke<LocalMcpStatus>("get_local_mcp_status"),
+      ]);
+      if (modal === targetModal) {
+        targetModal.cuPerms = perms;
+        targetModal.localMcpStatus = mcpSt;
+        targetModal.localMcpEnabledDraft = mcpSt.enabled;
+        targetModal.localMcpPortDraft = mcpSt.port;
+        rerenderPreservingScroll();
+      }
+    } catch {}
+  }
+}
+
 async function openExternalAgentsModal(editAgent?: ExternalAgentRecord): Promise<void> {
-  await setModal({
+  const targetModal: Extract<ModalMode, { kind: "external-agents" }> = {
     kind: "external-agents",
     editingId: editAgent?.id ?? null,
     formKind: editAgent?.kind ?? "openai_api",
@@ -9805,7 +10806,12 @@ async function openExternalAgentsModal(editAgent?: ExternalAgentRecord): Promise
     commandDraft: editAgent?.command ?? "",
     argsDraft: editAgent ? editAgent.args.join(" ") : "",
     workdirDraft: editAgent?.workdir ?? "",
-  });
+    providerPresetDraft: editAgent?.providerPreset ?? "",
+    supportsVisionDraft: Boolean(editAgent?.supportsVision),
+    enableComputerUseDraft: Boolean(editAgent?.enableComputerUse),
+    fetchedModels: [],
+  };
+  await setModal(targetModal);
 }
 
 function isAsciiWordChar(ch: string | undefined): boolean {
@@ -10257,6 +11263,306 @@ function getLatestRoundCompletedReplies(
   return { userText: group.messages[lastUserIdx].content.trim(), replies };
 }
 
+function computeGroupMemberAliasesForRender(
+  state: ManagerSnapshot,
+  activeGroup: GroupChatRecord
+): string[] {
+  const memberEntries = activeGroup.members.map((m) => {
+    const meta = resolveMemberMeta(state, m);
+    return {
+      key: m,
+      providerShort: meta.providerShort,
+      alias: meta.alias,
+    };
+  });
+  return Array.from(
+    new Set(
+      memberEntries.flatMap((m) => {
+        const tag = memberProviderTag(m.key.providerId);
+        const shortId = m.key.uuid.slice(0, 6);
+        const variants = [
+          `${m.alias}(${tag})`,
+          `${tag}:${m.alias}`,
+          m.alias,
+        ];
+        if (m.providerShort && m.providerShort !== tag) {
+          variants.unshift(`${m.alias}(${m.providerShort})`);
+        }
+        if (shortId) {
+          variants.unshift(`${m.alias}(${tag}#${shortId})`, `${m.alias}#${shortId}`);
+        }
+        return variants;
+      })
+    )
+  );
+}
+
+function renderGroupMessagesHtml(
+  state: ManagerSnapshot,
+  activeGroup: GroupChatRecord,
+  memberAliases: string[]
+): string {
+  const groupAliasCounts = new Map<string, number>();
+  for (const m of activeGroup.members) {
+    const meta = resolveMemberMeta(state, m);
+    const k = meta.alias.trim().toLowerCase();
+    groupAliasCounts.set(k, (groupAliasCounts.get(k) ?? 0) + 1);
+  }
+  const groupQ = groupSearchQuery.trim().toLowerCase();
+  const visibleGroupMessages = groupQ
+    ? activeGroup.messages.filter(
+        (m) =>
+          m.content.toLowerCase().includes(groupQ) ||
+          (m.senderName ?? "").toLowerCase().includes(groupQ)
+      )
+    : activeGroup.messages;
+
+  let prevGroupMsgMs: number | null = null;
+  return activeGroup.messages.length === 0
+    ? `
+      <div class="group-empty-chat">
+        <div class="group-empty-title">${tHtml("群聊已就绪")}</div>
+        <div class="group-empty-desc">${tHtml("可在下方切换「并行」「评审流」或「A2A 接力」协作模式；输入 @ 可模糊点名，网页成员将自动绑定独立专属会话。")}</div>
+      </div>
+    `
+    : visibleGroupMessages.length === 0
+      ? `
+        <div class="group-empty-chat">
+          <div class="group-empty-title">${tHtml("未找到匹配消息")}</div>
+          <div class="group-empty-desc">${tHtml("关键词「{0}」无命中结果。", escapeHtml(groupSearchQuery))}</div>
+        </div>
+      `
+      : visibleGroupMessages
+          .map((msg: GroupChatMessage) => {
+            const showTimeDivider = shouldShowChatTimeDivider(prevGroupMsgMs, msg.createdAtMs);
+            prevGroupMsgMs = msg.createdAtMs;
+            const timeDividerHtml = showTimeDivider
+              ? `<div class="chat-time-divider"><span>${escapeHtml(formatChatDividerTime(msg.createdAtMs))}</span></div>`
+              : "";
+            if (msg.role === "user") {
+              const targetSummary =
+                !msg.content.includes("@") &&
+                msg.targets.length > 0 &&
+                msg.targets.length < activeGroup.members.length
+                  ? `<div class="group-msg-targets">@${msg.targets
+                      .map((t) => {
+                        const meta = resolveMemberMeta(state, t);
+                        const isDup =
+                          (groupAliasCounts.get(meta.alias.trim().toLowerCase()) ?? 0) > 1;
+                        return isDup
+                          ? `${meta.alias}(${memberProviderTag(t.providerId)})`
+                          : meta.alias;
+                      })
+                      .map(escapeHtml)
+                      .join(" · @")}</div>`
+                  : "";
+              const quotedRefMsg = msg.replyToId
+                ? activeGroup.messages.find((m) => m.id === msg.replyToId)
+                : undefined;
+              const quotedRefHtml = quotedRefMsg?.content.trim()
+                ? (() => {
+                    const qSender =
+                      quotedRefMsg.role === "user"
+                        ? t("我")
+                        : resolveGroupMessageSenderName(state, quotedRefMsg);
+                    const qSnippet = quotedRefMsg.content.replace(/\s+/g, " ").trim().slice(0, 120);
+                    return `<div class="group-msg-quote-ref"><span class="group-msg-quote-sender">${escapeHtml(qSender)}：</span>${escapeHtml(qSnippet)}</div>`;
+                  })()
+                : "";
+              const userMediaHtml = renderMessageMediaHtml(msg.media ?? []);
+              const userTextHtml = msg.content.trim()
+                ? `<div class="group-msg-text md-rendered">${renderMessageTextWithMentions(msg.content, memberAliases)}</div>`
+                : !userMediaHtml
+                  ? `<div class="group-msg-text md-rendered"></div>`
+                  : "";
+              const quoteUserBtnHtml = msg.content.trim()
+                ? `<button class="group-pin-icon-btn" data-quote-group-msg-id="${escapeHtml(msg.id)}" data-tooltip="${tHtml("引用回复")}" aria-label="${tHtml("引用回复")}" type="button">${ICON_QUOTE}</button>`
+                : "";
+              return `
+                ${timeDividerHtml}
+                <div class="group-msg user" data-msg-id="${escapeHtml(msg.id)}">
+                  <div class="group-msg-user-col">
+                    <div class="group-bubble user">
+                      ${targetSummary}
+                      ${quotedRefHtml}
+                      ${userTextHtml}
+                      ${userMediaHtml}
+                      <div class="group-save-ctx-wrap">
+                        <button class="group-pin-icon-btn" data-resend-group-msg-id="${escapeHtml(msg.id)}" data-tooltip="${tHtml("重发消息")}" aria-label="${tHtml("重发消息")}" type="button" ${groupSending ? "disabled" : ""}>${ICON_REFRESH}</button>
+                        ${quoteUserBtnHtml}
+                        <button class="group-pin-icon-btn" data-copy-group-msg-id="${escapeHtml(msg.id)}" data-tooltip="${tHtml("复制消息")}" aria-label="${tHtml("复制消息")}" type="button">${ICON_COPY}</button>
+                        <button class="group-pin-icon-btn" data-save-note-group-id="${escapeHtml(msg.id)}" data-tooltip="${tHtml("存到笔记本")}" aria-label="${tHtml("存到笔记本")}" type="button">${ICON_NOTEBOOK_SM}</button>
+                        <button class="group-pin-icon-btn" data-pin-msg-id="${escapeHtml(msg.id)}" data-tooltip="${tHtml("沉淀到共享上下文")}" aria-label="${tHtml("沉淀到共享上下文")}" type="button">${ICON_PIN}</button>
+                      </div>
+                    </div>
+                  </div>
+                  ${renderUserAvatarHtml()}
+                </div>
+              `;
+            }
+
+            const senderKey = msg.sender;
+            const meta = senderKey ? resolveMemberMeta(state, senderKey) : null;
+            const senderDisplayName = resolveGroupMessageSenderName(state, msg);
+            const jumpAttrs = senderKey
+              ? meta?.isExternal
+                ? `data-open-ext-agent-id="${escapeHtml(senderKey.uuid)}"`
+                : `data-jump-provider="${escapeHtml(senderKey.providerId)}" data-jump-uuid="${escapeHtml(senderKey.uuid)}"`
+              : "";
+            const statusPill =
+              msg.status === "queued"
+                ? `<span class="group-status-pill queued">${tHtml("候场中")}</span>`
+                : msg.status === "sending"
+                  ? `<span class="group-status-pill sending">${tHtml("思考中…")}</span>`
+                  : msg.status === "streaming"
+                    ? `<span class="group-status-pill streaming">${tHtml("输入中…")}</span>`
+                    : msg.status === "waiting_approval"
+                      ? `<span class="group-status-pill warn">${tHtml("待交互确认")}</span>`
+                      : msg.status === "needs_auth"
+                        ? `<span class="group-status-pill warn">${tHtml("需重新登录")}</span>`
+                        : msg.status === "error"
+                          ? `<span class="group-status-pill err">${tHtml("发送受阻")}</span>`
+                          : "";
+            const stagePill = msg.stageLabel
+              ? `<span class="group-stage-pill">${escapeHtml(msg.stageLabel)}</span>`
+              : "";
+
+            const mediaItems = msg.media ?? [];
+            const mediaHtml = renderMessageMediaHtml(mediaItems);
+
+            const hasNoteActions = (msg.noteActions?.length ?? 0) > 0;
+            const displayGroupContent = hasNoteActions
+              ? stripNoteActionBlocksForDisplay(msg.content)
+              : msg.content;
+            const noteActionsHtml = renderAiNoteActionsHtml(
+              state,
+              "group",
+              activeGroup.id,
+              msg
+            );
+            const bodyContent =
+              displayGroupContent.trim() || mediaHtml
+                ? `${displayGroupContent.trim() ? `<div class="group-msg-text md-rendered">${renderMessageTextWithMentions(displayGroupContent, memberAliases)}</div>` : ""}${mediaHtml}`
+                : hasNoteActions
+                  ? ""
+                  : msg.status === "queued"
+                    ? `<div class="group-msg-pending">${tHtml("正在协调成员次序，稍后接入发言…")}</div>`
+                    : msg.status === "sending"
+                      ? `<div class="group-msg-pending">${tHtml("已收到问题，正在组织思路…")}</div>`
+                      : msg.status === "streaming"
+                        ? `<div class="group-msg-pending">${tHtml("正在输入回复内容…")}</div>`
+                        : "";
+
+            const canSyncReply = Boolean(
+              senderKey &&
+                !meta?.isExternal &&
+                msg.status !== "queued" &&
+                msg.status !== "sending" &&
+                msg.status !== "streaming"
+            );
+            const isSyncing = syncingMsgIds.has(msg.id);
+            const syncBtnHtml = canSyncReply
+              ? `<button class="group-pin-icon-btn ${isSyncing ? "is-spinning" : ""}" data-sync-msg-id="${escapeHtml(msg.id)}" data-tooltip="${tHtml("同步最新回复（不重发）")}" aria-label="${tHtml("同步最新回复")}" type="button" ${isSyncing ? "disabled" : ""}>${ICON_REFRESH}</button>`
+              : "";
+            const pinBtnHtml = msg.content.trim()
+              ? `<button class="group-pin-icon-btn" data-pin-msg-id="${escapeHtml(msg.id)}" data-tooltip="${tHtml("沉淀到共享上下文")}" aria-label="${tHtml("沉淀到共享上下文")}" type="button">${ICON_PIN}</button>`
+              : "";
+            const quoteBtnHtml = msg.content.trim()
+              ? `<button class="group-pin-icon-btn" data-quote-group-msg-id="${escapeHtml(msg.id)}" data-tooltip="${tHtml("引用回复")}" aria-label="${tHtml("引用回复")}" type="button">${ICON_QUOTE}</button>`
+              : "";
+            const copyBtnHtml = msg.content.trim()
+              ? `${quoteBtnHtml}<button class="group-pin-icon-btn" data-copy-group-msg-id="${escapeHtml(msg.id)}" data-tooltip="${tHtml("复制消息")}" aria-label="${tHtml("复制消息")}" type="button">${ICON_COPY}</button><button class="group-pin-icon-btn" data-save-note-group-id="${escapeHtml(msg.id)}" data-tooltip="${tHtml("存到笔记本")}" aria-label="${tHtml("存到笔记本")}" type="button">${ICON_NOTEBOOK_SM}</button>`
+              : "";
+            const pinHoverAction =
+              syncBtnHtml || pinBtnHtml || copyBtnHtml
+                ? `<div class="group-save-ctx-wrap ${isSyncing ? "is-active" : ""}">${copyBtnHtml}${syncBtnHtml}${pinBtnHtml}</div>`
+                : "";
+
+            const groupApprovalCard =
+              msg.status === "waiting_approval" && msg.pendingApproval
+                ? (() => {
+                    const ap = msg.pendingApproval;
+                    const inputMode = ap.inputMode;
+                    const draftInputVal = groupApprovalInputDrafts[msg.id] ?? "";
+                    const defaultPh =
+                      inputMode === "password"
+                        ? t("请输入密码或口令（不会保存到记录）")
+                        : t("请输入内容后继续");
+                    const inputHtml = inputMode
+                      ? `<input id="group-approval-input-${escapeHtml(msg.id)}" class="modal-input group-approval-input" type="${inputMode === "password" ? "password" : "text"}" data-group-approval-input="${escapeHtml(msg.id)}" placeholder="${escapeHtml(ap.inputPlaceholder ? tBackend(ap.inputPlaceholder) : defaultPh)}" value="${escapeHtml(draftInputVal)}" autocomplete="off" />`
+                      : "";
+                    return `
+                      <div class="direct-approval-card">
+                        <div class="direct-approval-title">${inputMode ? tHtml("需要输入信息继续") : tHtml("需要授权确认")}</div>
+                        <div class="direct-approval-summary">${escapeHtml(ap.summary)}</div>
+                        ${inputHtml}
+                        <div class="direct-approval-actions">
+                          ${ap.options
+                            .map(
+                              (opt) =>
+                                `<button class="btn mini-test-btn ${opt.destructive ? "danger-outline" : "primary"}" data-group-approve-msg-id="${escapeHtml(msg.id)}" data-group-approve-decision="${escapeHtml(opt.decision)}" type="button">${escapeHtml(opt.label)}</button>`
+                            )
+                            .join("")}
+                          ${senderKey && !meta?.isExternal ? `<button class="btn mini-test-btn" type="button" ${jumpAttrs}>${tHtml("切回网页端")}</button>` : ""}
+                        </div>
+                      </div>
+                    `;
+                  })()
+                : "";
+
+            const authCard =
+              msg.status === "needs_auth"
+                ? `
+                  <div class="group-auth-card">
+                    <span>${escapeHtml(msg.error ? tBackend(msg.error) : t("检测到安全授权弹窗，请切到该账号确认后重试"))}</span>
+                    <div class="group-error-ops">
+                      <button class="mini-btn primary-text" data-retry-msg-id="${escapeHtml(msg.id)}" type="button">${tHtml("重试")}</button>
+                      ${canSyncReply ? `<button class="mini-btn" data-sync-msg-id="${escapeHtml(msg.id)}" type="button" ${isSyncing ? "disabled" : ""}>${isSyncing ? t("同步中…") : t("同步回复")}</button>` : ""}
+                      ${senderKey ? `<button class="mini-btn warn-btn" type="button" ${jumpAttrs}>${tHtml("前往该账号授权 →")}</button>` : ""}
+                    </div>
+                  </div>
+                `
+                : msg.status === "error" && msg.error
+                  ? `
+                    <div class="group-error-box">
+                      <span>${escapeHtml(tBackend(msg.error))}</span>
+                      <div class="group-error-ops">
+                        <button class="mini-btn primary-text" data-retry-msg-id="${escapeHtml(msg.id)}" type="button">${tHtml("重试")}</button>
+                        ${canSyncReply ? `<button class="mini-btn" data-sync-msg-id="${escapeHtml(msg.id)}" type="button" ${isSyncing ? "disabled" : ""}>${isSyncing ? t("同步中…") : t("同步回复")}</button>` : ""}
+                        ${senderKey ? `<button class="mini-btn" type="button" ${jumpAttrs}>${meta?.isExternal ? t("检查配置") : t("前往查看")}</button>` : ""}
+                      </div>
+                    </div>
+                  `
+                  : "";
+
+            return `
+              ${timeDividerHtml}
+              <div class="group-msg assistant" data-msg-id="${escapeHtml(msg.id)}">
+                <button class="group-msg-avatar-btn" type="button" title="${meta?.isExternal ? t("点击编辑「{0}」配置", escapeHtml(senderDisplayName)) : t("点击切换到「{0}」原生会话页", escapeHtml(senderDisplayName))}" ${jumpAttrs}>
+                  ${renderMemberAvatarNode(state, meta?.acc, senderDisplayName, "", meta?.ext?.kind)}
+                </button>
+                <div class="group-msg-col">
+                  <div class="group-msg-head">
+                    <span class="group-msg-name">${escapeHtml(senderDisplayName)}</span>
+                    ${meta ? `<span class="group-provider-tag">${escapeHtml(meta.providerShort)}</span>` : ""}
+                    ${msg.autoRoutedChannel ? `<span class="group-auto-pill" title="${tHtml("由渠道按剩余额度自动选号")}">${tHtml("自动选号")}</span>` : ""}
+                    ${stagePill}
+                    ${statusPill}
+                  </div>
+                  <div class="group-bubble assistant ${msg.status === "needs_auth" || msg.status === "waiting_approval" ? "needs-auth" : msg.status === "error" ? "has-error" : ""}">
+                    ${bodyContent}
+                    ${noteActionsHtml}
+                    ${groupApprovalCard}
+                    ${authCard}
+                    ${pinHoverAction}
+                  </div>
+                </div>
+              </div>
+            `;
+          })
+          .join("");
+}
+
 function renderGroupRightStage(state: ManagerSnapshot): string {
   const activeGroup = state.activeGroupId
     ? state.groupChats.find((g) => g.id === state.activeGroupId)
@@ -10279,7 +11585,15 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
 
   const workflowMode: GroupWorkflowMode = activeGroup.workflowMode ?? "parallel";
   const maxRelayHops = activeGroup.maxRelayHops ?? 2;
+  const crossMemberContext = activeGroup.crossMemberContext !== false;
   const draftVal = groupDrafts[activeGroup.id] ?? "";
+  const activeQuoteId = groupReplyToMsgId[activeGroup.id] ?? null;
+  const activeQuoteMsg = activeQuoteId
+    ? activeGroup.messages.find((m) => m.id === activeQuoteId && Boolean(m.content.trim()))
+    : undefined;
+  if (activeQuoteId && !activeQuoteMsg) {
+    groupReplyToMsgId[activeGroup.id] = null;
+  }
   const selectedTargets = (groupTargets[activeGroup.id] ?? []).filter((t) =>
     activeGroup.members.some((m) => sameAccountKey(m, t))
   );
@@ -10388,229 +11702,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
       )
     : activeGroup.messages;
 
-  let prevGroupMsgMs: number | null = null;
-  const msgsHtml =
-    activeGroup.messages.length === 0
-      ? `
-        <div class="group-empty-chat">
-          <div class="group-empty-title">${tHtml("群聊已就绪")}</div>
-          <div class="group-empty-desc">${tHtml("可在下方切换「并行」「评审流」或「A2A 接力」协作模式；输入 @ 可模糊点名，网页成员将自动绑定独立专属会话。")}</div>
-        </div>
-      `
-      : visibleGroupMessages.length === 0
-        ? `
-          <div class="group-empty-chat">
-            <div class="group-empty-title">${tHtml("未找到匹配消息")}</div>
-            <div class="group-empty-desc">${tHtml("关键词「{0}」无命中结果。", escapeHtml(groupSearchQuery))}</div>
-          </div>
-        `
-        : visibleGroupMessages
-            .map((msg: GroupChatMessage) => {
-            const showTimeDivider = shouldShowChatTimeDivider(prevGroupMsgMs, msg.createdAtMs);
-            prevGroupMsgMs = msg.createdAtMs;
-            const timeDividerHtml = showTimeDivider
-              ? `<div class="chat-time-divider"><span>${escapeHtml(formatChatDividerTime(msg.createdAtMs))}</span></div>`
-              : "";
-            if (msg.role === "user") {
-              const targetSummary =
-                !msg.content.includes("@") &&
-                msg.targets.length > 0 &&
-                msg.targets.length < activeGroup.members.length
-                  ? `<div class="group-msg-targets">@${msg.targets
-                      .map((t) => {
-                        const meta = resolveMemberMeta(state, t);
-                        const isDup =
-                          (groupAliasCounts.get(meta.alias.trim().toLowerCase()) ?? 0) > 1;
-                        return isDup
-                          ? `${meta.alias}(${memberProviderTag(t.providerId)})`
-                          : meta.alias;
-                      })
-                      .map(escapeHtml)
-                      .join(" · @")}</div>`
-                  : "";
-              const userMediaHtml = renderMessageMediaHtml(msg.media ?? []);
-              const userTextHtml = msg.content.trim()
-                ? `<div class="group-msg-text md-rendered">${renderMessageTextWithMentions(msg.content, memberAliases)}</div>`
-                : !userMediaHtml
-                  ? `<div class="group-msg-text md-rendered"></div>`
-                  : "";
-              return `
-                ${timeDividerHtml}
-                <div class="group-msg user" data-msg-id="${escapeHtml(msg.id)}">
-                  <div class="group-msg-user-col">
-                    <div class="group-bubble user">
-                      ${targetSummary}
-                      ${userTextHtml}
-                      ${userMediaHtml}
-                      <div class="group-save-ctx-wrap">
-                        <button class="group-pin-icon-btn" data-copy-group-msg-id="${escapeHtml(msg.id)}" data-tooltip="${tHtml("复制消息")}" aria-label="${tHtml("复制消息")}" type="button">${ICON_COPY}</button>
-                        <button class="group-pin-icon-btn" data-save-note-group-id="${escapeHtml(msg.id)}" data-tooltip="${tHtml("存到笔记本")}" aria-label="${tHtml("存到笔记本")}" type="button">${ICON_NOTEBOOK_SM}</button>
-                        <button class="group-pin-icon-btn" data-pin-msg-id="${escapeHtml(msg.id)}" data-tooltip="${tHtml("沉淀到共享上下文")}" aria-label="${tHtml("沉淀到共享上下文")}" type="button">${ICON_PIN}</button>
-                      </div>
-                    </div>
-                  </div>
-                  ${renderUserAvatarHtml()}
-                </div>
-              `;
-            }
-
-            const senderKey = msg.sender;
-            const meta = senderKey ? resolveMemberMeta(state, senderKey) : null;
-            const senderDisplayName = resolveGroupMessageSenderName(state, msg);
-            const jumpAttrs = senderKey
-              ? meta?.isExternal
-                ? `data-open-ext-agent-id="${escapeHtml(senderKey.uuid)}"`
-                : `data-jump-provider="${escapeHtml(senderKey.providerId)}" data-jump-uuid="${escapeHtml(senderKey.uuid)}"`
-              : "";
-            const statusPill =
-              msg.status === "queued"
-                ? `<span class="group-status-pill queued">${tHtml("候场中")}</span>`
-                : msg.status === "sending"
-                  ? `<span class="group-status-pill sending">${tHtml("思考中…")}</span>`
-                  : msg.status === "streaming"
-                    ? `<span class="group-status-pill streaming">${tHtml("输入中…")}</span>`
-                    : msg.status === "waiting_approval"
-                      ? `<span class="group-status-pill warn">${tHtml("待交互确认")}</span>`
-                      : msg.status === "needs_auth"
-                        ? `<span class="group-status-pill warn">${tHtml("需重新登录")}</span>`
-                        : msg.status === "error"
-                          ? `<span class="group-status-pill err">${tHtml("发送受阻")}</span>`
-                          : "";
-            const stagePill = msg.stageLabel
-              ? `<span class="group-stage-pill">${escapeHtml(msg.stageLabel)}</span>`
-              : "";
-
-            const mediaItems = msg.media ?? [];
-            const mediaHtml = renderMessageMediaHtml(mediaItems);
-
-            const hasNoteActions = (msg.noteActions?.length ?? 0) > 0;
-            const displayGroupContent = hasNoteActions
-              ? stripNoteActionBlocksForDisplay(msg.content)
-              : msg.content;
-            const noteActionsHtml = renderAiNoteActionsHtml(
-              state,
-              "group",
-              activeGroup.id,
-              msg
-            );
-            const bodyContent =
-              displayGroupContent.trim() || mediaHtml
-                ? `${displayGroupContent.trim() ? `<div class="group-msg-text md-rendered">${renderMessageTextWithMentions(displayGroupContent, memberAliases)}</div>` : ""}${mediaHtml}`
-                : hasNoteActions
-                  ? ""
-                  : msg.status === "queued"
-                    ? `<div class="group-msg-pending">${tHtml("正在协调成员次序，稍后接入发言…")}</div>`
-                    : msg.status === "sending"
-                      ? `<div class="group-msg-pending">${tHtml("已收到问题，正在组织思路…")}</div>`
-                      : msg.status === "streaming"
-                        ? `<div class="group-msg-pending">${tHtml("正在输入回复内容…")}</div>`
-                        : "";
-
-            const canSyncReply = Boolean(
-              senderKey &&
-                !meta?.isExternal &&
-                msg.status !== "queued" &&
-                msg.status !== "sending" &&
-                msg.status !== "streaming"
-            );
-            const isSyncing = syncingMsgIds.has(msg.id);
-            const syncBtnHtml = canSyncReply
-              ? `<button class="group-pin-icon-btn ${isSyncing ? "is-spinning" : ""}" data-sync-msg-id="${escapeHtml(msg.id)}" data-tooltip="${tHtml("同步最新回复（不重发）")}" aria-label="${tHtml("同步最新回复")}" type="button" ${isSyncing ? "disabled" : ""}>${ICON_REFRESH}</button>`
-              : "";
-            const pinBtnHtml = msg.content.trim()
-              ? `<button class="group-pin-icon-btn" data-pin-msg-id="${escapeHtml(msg.id)}" data-tooltip="${tHtml("沉淀到共享上下文")}" aria-label="${tHtml("沉淀到共享上下文")}" type="button">${ICON_PIN}</button>`
-              : "";
-            const copyBtnHtml = msg.content.trim()
-              ? `<button class="group-pin-icon-btn" data-copy-group-msg-id="${escapeHtml(msg.id)}" data-tooltip="${tHtml("复制消息")}" aria-label="${tHtml("复制消息")}" type="button">${ICON_COPY}</button><button class="group-pin-icon-btn" data-save-note-group-id="${escapeHtml(msg.id)}" data-tooltip="${tHtml("存到笔记本")}" aria-label="${tHtml("存到笔记本")}" type="button">${ICON_NOTEBOOK_SM}</button>`
-              : "";
-            const pinHoverAction =
-              syncBtnHtml || pinBtnHtml || copyBtnHtml
-                ? `<div class="group-save-ctx-wrap ${isSyncing ? "is-active" : ""}">${copyBtnHtml}${syncBtnHtml}${pinBtnHtml}</div>`
-                : "";
-
-            const groupApprovalCard =
-              msg.status === "waiting_approval" && msg.pendingApproval
-                ? (() => {
-                    const ap = msg.pendingApproval;
-                    const inputMode = ap.inputMode;
-                    const draftInputVal = groupApprovalInputDrafts[msg.id] ?? "";
-                    const defaultPh =
-                      inputMode === "password"
-                        ? t("请输入密码或口令（不会保存到记录）")
-                        : t("请输入内容后继续");
-                    const inputHtml = inputMode
-                      ? `<input id="group-approval-input-${escapeHtml(msg.id)}" class="modal-input group-approval-input" type="${inputMode === "password" ? "password" : "text"}" data-group-approval-input="${escapeHtml(msg.id)}" placeholder="${escapeHtml(ap.inputPlaceholder ? tBackend(ap.inputPlaceholder) : defaultPh)}" value="${escapeHtml(draftInputVal)}" autocomplete="off" />`
-                      : "";
-                    return `
-                      <div class="direct-approval-card">
-                        <div class="direct-approval-title">${inputMode ? tHtml("需要输入信息继续") : tHtml("需要授权确认")}</div>
-                        <div class="direct-approval-summary">${escapeHtml(ap.summary)}</div>
-                        ${inputHtml}
-                        <div class="direct-approval-actions">
-                          ${ap.options
-                            .map(
-                              (opt) =>
-                                `<button class="btn mini-test-btn ${opt.destructive ? "danger-outline" : "primary"}" data-group-approve-msg-id="${escapeHtml(msg.id)}" data-group-approve-decision="${escapeHtml(opt.decision)}" type="button">${escapeHtml(opt.label)}</button>`
-                            )
-                            .join("")}
-                          ${senderKey && !meta?.isExternal ? `<button class="btn mini-test-btn" type="button" ${jumpAttrs}>${tHtml("切回网页端")}</button>` : ""}
-                        </div>
-                      </div>
-                    `;
-                  })()
-                : "";
-
-            const authCard =
-              msg.status === "needs_auth"
-                ? `
-                  <div class="group-auth-card">
-                    <span>${escapeHtml(msg.error ? tBackend(msg.error) : t("检测到安全授权弹窗，请切到该账号确认后重试"))}</span>
-                    <div class="group-error-ops">
-                      <button class="mini-btn primary-text" data-retry-msg-id="${escapeHtml(msg.id)}" type="button">${tHtml("重试")}</button>
-                      ${canSyncReply ? `<button class="mini-btn" data-sync-msg-id="${escapeHtml(msg.id)}" type="button" ${isSyncing ? "disabled" : ""}>${isSyncing ? t("同步中…") : t("同步回复")}</button>` : ""}
-                      ${senderKey ? `<button class="mini-btn warn-btn" type="button" ${jumpAttrs}>${tHtml("前往该账号授权 →")}</button>` : ""}
-                    </div>
-                  </div>
-                `
-                : msg.status === "error" && msg.error
-                  ? `
-                    <div class="group-error-box">
-                      <span>${escapeHtml(tBackend(msg.error))}</span>
-                      <div class="group-error-ops">
-                        <button class="mini-btn primary-text" data-retry-msg-id="${escapeHtml(msg.id)}" type="button">${tHtml("重试")}</button>
-                        ${canSyncReply ? `<button class="mini-btn" data-sync-msg-id="${escapeHtml(msg.id)}" type="button" ${isSyncing ? "disabled" : ""}>${isSyncing ? t("同步中…") : t("同步回复")}</button>` : ""}
-                        ${senderKey ? `<button class="mini-btn" type="button" ${jumpAttrs}>${meta?.isExternal ? t("检查配置") : t("前往查看")}</button>` : ""}
-                      </div>
-                    </div>
-                  `
-                  : "";
-
-            return `
-              ${timeDividerHtml}
-              <div class="group-msg assistant" data-msg-id="${escapeHtml(msg.id)}">
-                <button class="group-msg-avatar-btn" type="button" title="${meta?.isExternal ? t("点击编辑「{0}」配置", escapeHtml(senderDisplayName)) : t("点击切换到「{0}」原生会话页", escapeHtml(senderDisplayName))}" ${jumpAttrs}>
-                  ${renderMemberAvatarNode(state, meta?.acc, senderDisplayName, "", meta?.ext?.kind)}
-                </button>
-                <div class="group-msg-col">
-                  <div class="group-msg-head">
-                    <span class="group-msg-name">${escapeHtml(senderDisplayName)}</span>
-                    ${meta ? `<span class="group-provider-tag">${escapeHtml(meta.providerShort)}</span>` : ""}
-                    ${msg.autoRoutedChannel ? `<span class="group-auto-pill" title="${tHtml("由渠道按剩余额度自动选号")}">${tHtml("自动选号")}</span>` : ""}
-                    ${stagePill}
-                    ${statusPill}
-                  </div>
-                  <div class="group-bubble assistant ${msg.status === "needs_auth" || msg.status === "waiting_approval" ? "needs-auth" : msg.status === "error" ? "has-error" : ""}">
-                    ${bodyContent}
-                    ${noteActionsHtml}
-                    ${groupApprovalCard}
-                    ${authCard}
-                    ${pinHoverAction}
-                  </div>
-                </div>
-              </div>
-            `;
-          })
-          .join("");
+  const msgsHtml = renderGroupMessagesHtml(state, activeGroup, memberAliases);
 
   const isMobile = isMobilePlatform(state.platform);
   const selectedTargetLabel =
@@ -10834,6 +11926,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
                   : ""
               }
               <button id="wx-group-target-popover-btn" class="wx-toolbar-chip ${selectedTargets.length > 0 || selectedAutoChannels.length > 0 || groupTargetPopoverOpen ? "active" : ""}" type="button" title="${tHtml("指定接收成员（输入 @ 也可快捷点名）")}">@ ${escapeHtml(selectedTargetLabel)}</button>
+              <button class="wx-toolbar-chip ${crossMemberContext ? "active" : ""}" data-toggle-cross-ctx="1" type="button" title="${tHtml("开启后成员可互看未读回复；盲测对比时可关闭")}">${tHtml("成员互看")}</button>
             </div>
             <div class="wx-toolbar-right">
               ${
@@ -10882,6 +11975,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
               <button class="workflow-hop-btn ${maxRelayHops === 3 ? "active" : ""}" data-relay-hops="3" type="button">${workflowMode === "commander" ? tHtml("3轮") : tHtml("3跳")}</button>
             </div>
           ` : ""}
+          <button class="workflow-mode-btn ${crossMemberContext ? "active" : ""}" data-toggle-cross-ctx="1" type="button" title="${tHtml("开启后成员可互看未读回复；盲测对比时可关闭")}">${tHtml("成员互看")}</button>
         </div>
         ${harkWorkflowHintHtml}
         <div class="group-target-chips grouped">
@@ -10944,36 +12038,29 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
         <div class="group-input-wrap">
           <div id="group-mention-menu" class="group-mention-menu" hidden></div>
           <div id="group-slash-menu" class="group-mention-menu slash-menu" hidden></div>
-          ${(() => {
-            const gAtts = groupAttachedFiles[activeGroup.id] ?? [];
-            if (gAtts.length === 0) return "";
-            return `<div class="direct-attach-row">${gAtts
-              .map((f, idx) => {
-                const isVid = f.mimeType.startsWith("video/");
-                const isAud = f.mimeType.startsWith("audio/");
-                const badge = f.previewDataUrl
-                  ? `<img class="direct-attach-thumb" src="${escapeHtml(f.previewDataUrl)}" alt="" />`
-                  : isVid
-                    ? `<span class="group-attach-kind-pill">VIDEO</span>`
-                    : isAud
-                      ? `<span class="group-attach-kind-pill">AUDIO</span>`
-                      : "";
-                return `<span class="direct-attach-chip">${badge}<span>${escapeHtml(f.name)}</span><button class="direct-attach-remove" data-remove-group-attach-idx="${idx}" type="button" aria-label="${tHtml("移除附件")}">×</button></span>`;
-              })
-              .join("")}</div>`;
-          })()}
           <input id="group-file-input" type="file" multiple hidden />
           <div class="group-input-row">
-            <button id="group-attach-btn" class="btn direct-attach-btn" type="button" title="${tHtml("添加图片、视频或文件（支持拖拽与粘贴，单次最多 3 个，单文件 ≤ 20MB）")}" ${groupSending ? "disabled" : ""}>+</button>
+            <button id="group-attach-btn" class="btn direct-attach-btn" type="button" title="${tHtml(isMobilePlatform(state.platform) ? "附加图片或文件（单次最多 6 个，单文件 ≤ 20MB）" : "附加图片或文件（≤ 20MB 直接上传，> 20MB 自动按本地路径引用；最多 6 个）")}" ${groupSending ? "disabled" : ""}>+</button>
             <button id="group-template-btn" class="btn direct-attach-btn" type="button" title="${tHtml("Prompt 快捷指令模板（输入 / 呼出）")}">${ICON_TEMPLATE}</button>
             <button id="group-note-btn" class="btn direct-attach-btn" type="button" title="${tHtml("从笔记本引用内容")}">${ICON_NOTEBOOK_SM}</button>
-            <textarea
-              id="group-chat-input"
-              class="group-chat-input"
-              rows="${isMobilePlatform(state.platform) ? 1 : 2}"
-              maxlength="4000"
-              placeholder="${isMobilePlatform(state.platform) ? t("输入消息，@ 点名…") : t("输入消息，输入 @ 可点名成员，输入 / 可调出提示词模板（Enter 发送，Shift+Enter 换行）")}"
-            >${escapeHtml(draftVal)}</textarea>
+            <div class="composer-input-box">
+              ${
+                activeQuoteMsg
+                  ? `<div class="group-quote-bar">
+                      <span class="group-quote-bar-text">${tHtml("引用")} <strong>${escapeHtml(activeQuoteMsg.role === "user" ? t("我") : resolveGroupMessageSenderName(state, activeQuoteMsg))}</strong>：${escapeHtml(activeQuoteMsg.content.replace(/\s+/g, " ").trim().slice(0, 120))}</span>
+                      <button id="group-quote-clear-btn" class="group-quote-clear" type="button" title="${tHtml("取消引用")}" aria-label="${tHtml("取消引用")}">×</button>
+                    </div>`
+                  : ""
+              }
+              ${renderComposerAttachTray(groupAttachedFiles[activeGroup.id] ?? [], "data-remove-group-attach-idx")}
+              <textarea
+                id="group-chat-input"
+                class="group-chat-input"
+                rows="1"
+                maxlength="4000"
+                placeholder="${isMobilePlatform(state.platform) ? t("输入消息，@ 点名…") : t("输入消息，输入 @ 可点名成员，输入 / 可调出提示词模板（Enter 发送，Shift+Enter 换行）")}"
+              >${escapeHtml(draftVal)}</textarea>
+            </div>
             <button id="group-send-btn" class="btn primary group-send-btn" type="button" ${groupSending ? "disabled" : ""}>${groupSending ? t("发送中…") : t("发送")}</button>
           </div>
         </div>
@@ -11114,6 +12201,7 @@ function render(): void {
         ${renderDesktopLeftRail(snapshot)}
         ${renderDesktopMiddleColumn(snapshot, provider)}
         ${renderDesktopStageArea(snapshot, provider, isGroupsView)}
+        ${renderDesktopControlFloatingBar()}
         ${renderDesktopNoticeToast(snapshot)}
         ${renderDownloadToast()}
         ${renderModal(snapshot, provider)}
@@ -11170,6 +12258,431 @@ function render(): void {
   } else if (activeQuotaHoverKey) {
     hideQuotaHoverPopover();
   }
+}
+
+let suppressMobileRowClickUntilMs = 0;
+
+function bindGroupMessageRegionEvents(
+  state: ManagerSnapshot,
+  scopeRoot: ParentNode
+): void {
+  scopeRoot.querySelectorAll<HTMLElement>("[data-open-ext-agent-id]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      if (modal.kind !== "none") return;
+      const eid = btn.dataset.openExtAgentId;
+      const ext = (state.externalAgents ?? []).find((a) => a.id === eid);
+      if (ext) {
+        await openExternalAgentsModal(ext);
+      }
+    });
+  });
+
+  scopeRoot.querySelectorAll<HTMLButtonElement>("[data-pin-msg-id]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      if (modal.kind !== "none" || !state.activeGroupId) return;
+      const msgId = btn.dataset.pinMsgId;
+      const activeGroup = state.groupChats.find((g) => g.id === state.activeGroupId);
+      const msg = activeGroup?.messages.find((m) => m.id === msgId);
+      if (!msg || !msg.content.trim()) return;
+      const prefix =
+        msg.role === "user"
+          ? t("[用户]")
+          : `[${resolveGroupMessageSenderName(state, msg)}]`;
+      await callCommand("append_group_shared_context", {
+        groupId: state.activeGroupId,
+        snippet: `${prefix}: ${msg.content.trim()}`,
+      });
+    });
+  });
+
+  scopeRoot.querySelectorAll<HTMLButtonElement>("[data-retry-msg-id]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      if (modal.kind !== "none" || !state.activeGroupId) return;
+      const msgId = btn.dataset.retryMsgId;
+      if (!msgId) return;
+      delete groupApprovalInputDrafts[msgId];
+      await callCommand("retry_group_message", {
+        groupId: state.activeGroupId,
+        msgId,
+      });
+    });
+  });
+
+  const submitGroupApproval = async (msgId: string, decision: string) => {
+    if (!state.activeGroupId || !msgId || !decision) return;
+    const inp = scopeRoot.querySelector<HTMLInputElement>(
+      `[data-group-approval-input="${CSS.escape(msgId)}"]`
+    );
+    const inputText = inp ? inp.value : groupApprovalInputDrafts[msgId];
+    delete groupApprovalInputDrafts[msgId];
+    if (inp) inp.value = "";
+    try {
+      snapshot = await invoke<ManagerSnapshot>("resolve_group_approval", {
+        groupId: state.activeGroupId,
+        msgId,
+        decision,
+        inputText: inputText != null ? inputText : null,
+      });
+      rerenderPreservingScroll();
+    } catch (err) {
+      showInlineNotice(String(err));
+    }
+  };
+
+  scopeRoot.querySelectorAll<HTMLInputElement>("[data-group-approval-input]").forEach((inp) => {
+    const msgId = inp.dataset.groupApprovalInput ?? "";
+    if (!msgId) return;
+    inp.addEventListener("input", () => {
+      groupApprovalInputDrafts[msgId] = inp.value;
+    });
+    inp.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter" && !isImeComposingKeyEvent(ev)) {
+        ev.preventDefault();
+        void submitGroupApproval(msgId, "submit");
+      }
+    });
+  });
+
+  scopeRoot.querySelectorAll<HTMLButtonElement>("[data-group-approve-msg-id]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const msgId = btn.dataset.groupApproveMsgId ?? "";
+      const decision = btn.dataset.groupApproveDecision ?? "";
+      if (!msgId || !decision) return;
+      void submitGroupApproval(msgId, decision);
+    });
+  });
+
+  scopeRoot.querySelectorAll<HTMLElement>("[data-media-preview-btn]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      if (modal.kind !== "none") return;
+      const mediaKind = (btn.dataset.mediaKind || "file") as
+        | "image"
+        | "video"
+        | "audio"
+        | "document"
+        | "file";
+      const url = btn.dataset.mediaUrl || "";
+      const localPath = btn.dataset.mediaCache || null;
+      const mimeType = btn.dataset.mediaMime || null;
+      const name = btn.dataset.mediaName || t("附件");
+      const textPreview = btn.dataset.mediaPreviewText || null;
+      const sizeRaw = btn.dataset.mediaSize ? Number(btn.dataset.mediaSize) : null;
+      const isPdf =
+        (mimeType || "").toLowerCase().includes("pdf") ||
+        name.toLowerCase().endsWith(".pdf");
+      const cachedPdf = localPath ? pdfPreviewPagesCache.get(localPath) : url ? pdfPreviewPagesCache.get(url) : undefined;
+      const previewModal = {
+        kind: "media-preview" as const,
+        mediaKind,
+        url,
+        localPath,
+        mimeType,
+        name,
+        textPreview,
+        sizeBytes: Number.isFinite(sizeRaw) ? sizeRaw : null,
+        loading: isPdf ? !cachedPdf && Boolean(localPath || url) : Boolean(localPath),
+        loadedText: null as string | null,
+        loadedBlobUrl: localPath ? mediaObjectUrlCache.get(localPath) ?? null : null,
+        pdfPages: cachedPdf?.pages ?? null,
+        pdfPageCount: cachedPdf?.pageCount ?? null,
+        error: null as string | null,
+      };
+      await setModal(previewModal);
+      if (localPath) {
+        try {
+          const payload = await fetchCachedMediaPayload(localPath);
+          const payloadIsPdf = isPdf || (payload.mimeType || "").toLowerCase().includes("pdf");
+          if (payloadIsPdf) {
+            const rendered = await renderPdfPagesFromBase64(localPath, payload.dataBase64);
+            if ((modal as unknown) === previewModal) {
+              previewModal.loading = false;
+              previewModal.loadedText = payload.textContent ?? previewModal.textPreview ?? null;
+              previewModal.pdfPages = rendered.pages;
+              previewModal.pdfPageCount = rendered.pageCount;
+              if (!previewModal.mimeType) previewModal.mimeType = payload.mimeType;
+              render();
+            }
+          } else {
+            const blobUrl = await getOrCreateMediaBlobUrl(localPath);
+            if ((modal as unknown) === previewModal) {
+              previewModal.loading = false;
+              previewModal.loadedText = payload.textContent ?? previewModal.textPreview ?? null;
+              previewModal.loadedBlobUrl = blobUrl;
+              if (!previewModal.mimeType) previewModal.mimeType = payload.mimeType;
+              render();
+            }
+          }
+        } catch (err) {
+          if ((modal as unknown) === previewModal) {
+            previewModal.loading = false;
+            previewModal.error = String(err);
+            render();
+          }
+        }
+      } else if (isPdf && url) {
+        try {
+          const rendered = await renderPdfPagesFromUrl(url);
+          if ((modal as unknown) === previewModal) {
+            previewModal.loading = false;
+            previewModal.pdfPages = rendered.pages;
+            previewModal.pdfPageCount = rendered.pageCount;
+            render();
+          }
+        } catch (err) {
+          if ((modal as unknown) === previewModal) {
+            previewModal.loading = false;
+            previewModal.error = String(err);
+            render();
+          }
+        }
+      }
+    });
+  });
+
+  scopeRoot.querySelectorAll<HTMLElement>("[data-media-save-cache]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const cacheFile = btn.dataset.mediaSaveCache;
+      const suggestedName = btn.dataset.mediaSaveName || null;
+      if (!cacheFile) return;
+      try {
+        const savedPath = await invoke<string>("save_cached_media_to_downloads", {
+          cacheFile,
+          suggestedName,
+        });
+        showInlineNotice(t("已保存：{0}", savedPath));
+      } catch (err) {
+        showInlineNotice(String(err));
+      }
+    });
+  });
+
+  scopeRoot.querySelectorAll<HTMLButtonElement>("[data-sync-msg-id]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      if (modal.kind !== "none" || !state.activeGroupId || busy) return;
+      const msgId = btn.dataset.syncMsgId;
+      if (!msgId || syncingMsgIds.has(msgId)) return;
+      syncingMsgIds.add(msgId);
+      rerenderPreservingScroll();
+      try {
+        await callCommand("sync_group_message_reply", {
+          groupId: state.activeGroupId,
+          msgId,
+        });
+      } finally {
+        syncingMsgIds.delete(msgId);
+        rerenderPreservingScroll();
+      }
+    });
+  });
+
+  scopeRoot.querySelectorAll<HTMLButtonElement>("[data-resend-group-msg-id]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const gid = state.activeGroupId;
+      if (!gid || groupSending) return;
+      const mid = btn.dataset.resendGroupMsgId;
+      const activeGroup = state.groupChats.find((g) => g.id === gid);
+      const msg = activeGroup?.messages.find((m) => m.id === mid);
+      if (!activeGroup || !msg) return;
+      groupSending = true;
+      forceChatScrollBottomKeys.add(`group:${gid}`);
+      render();
+      restoreScrollPosition();
+      try {
+        const uploadAttachments = await rebuildAttachmentsFromMessageMedia(msg.media);
+        if (!msg.content.trim() && uploadAttachments.length === 0) return;
+        const validTargets = (msg.targets ?? []).filter((t) =>
+          activeGroup.members.some((m) => sameAccountKey(m, t))
+        );
+        const targetMembers =
+          validTargets.length > 0 && validTargets.length < activeGroup.members.length
+            ? validTargets
+            : null;
+        await callCommand("send_group_message", {
+          groupId: gid,
+          content: msg.content,
+          targetMembers,
+          autoChannels: null,
+          attachments: uploadAttachments.length > 0 ? uploadAttachments : undefined,
+          replyToId: msg.replyToId ?? null,
+        });
+      } catch (err) {
+        if (snapshot) snapshot.notice = String(err);
+      } finally {
+        groupSending = false;
+        render();
+        restoreScrollPosition();
+      }
+    });
+  });
+
+  scopeRoot.querySelectorAll<HTMLButtonElement>("[data-quote-group-msg-id]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (modal.kind !== "none" || !state.activeGroupId) return;
+      const mid = btn.dataset.quoteGroupMsgId ?? "";
+      if (!mid) return;
+      groupReplyToMsgId[state.activeGroupId] = mid;
+      rerenderPreservingScroll();
+      const input = document.querySelector<HTMLTextAreaElement>("#group-chat-input");
+      if (input) {
+        input.focus();
+      }
+    });
+  });
+
+  scopeRoot.querySelectorAll<HTMLButtonElement>("[data-copy-group-msg-id]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const mid = btn.dataset.copyGroupMsgId;
+      const activeGroup = state.activeGroupId
+        ? state.groupChats.find((g) => g.id === state.activeGroupId)
+        : undefined;
+      const msg = activeGroup?.messages.find((m) => m.id === mid);
+      if (msg?.content) {
+        void copyTextWithFlash(msg.content, null);
+      }
+    });
+  });
+
+  scopeRoot.querySelectorAll<HTMLButtonElement>("[data-save-note-group-id]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const mid = btn.dataset.saveNoteGroupId;
+      const activeGroup = state.activeGroupId
+        ? state.groupChats.find((g) => g.id === state.activeGroupId)
+        : undefined;
+      const msg = activeGroup?.messages.find((m) => m.id === mid);
+      if (!activeGroup || !msg?.content?.trim()) return;
+      const senderName =
+        msg.role === "user" ? t("我") : resolveGroupMessageSenderName(state, msg);
+      const firstLine = msg.content
+        .trim()
+        .split(/\r?\n/)[0]
+        .replace(/^#+\s*/, "")
+        .slice(0, 36);
+      const saved = await callCommand("upsert_note", {
+        id: null,
+        title: firstLine || `${activeGroup.name} · ${senderName}`,
+        content: msg.content.trim(),
+        tags: [activeGroup.name],
+        pinned: false,
+        sourceLabel: `${activeGroup.name} · ${senderName}`,
+      });
+      if (saved && snapshot) {
+        snapshot.notice = t("已收藏到笔记本");
+        rerenderPreservingScroll();
+      }
+    });
+  });
+
+  scopeRoot.querySelectorAll<HTMLButtonElement>(".md-copy-code-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const codeEl = btn.closest(".md-code-block")?.querySelector("code");
+      if (codeEl?.textContent) {
+        void copyTextWithFlash(codeEl.textContent, btn);
+      }
+    });
+  });
+
+  scopeRoot.querySelectorAll<HTMLElement>("[data-jump-provider]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      if (modal.kind !== "none") return;
+      const pid = btn.dataset.jumpProvider;
+      const rawUuid = btn.dataset.jumpUuid;
+      if (!pid || !rawUuid) return;
+      const uuid = pid === "cue" ? parseCueRoleUuid(rawUuid).baseUuid : rawUuid;
+      viewMode = "provider";
+      const alreadyWarm = state.warmAccounts.some(
+        (k) => k.providerId === pid && k.uuid === uuid
+      );
+      const ok = await callCommand(
+        "switch_account",
+        { providerId: pid, uuid },
+        alreadyWarm ? null : { providerId: pid, uuid }
+      );
+      if (ok && isMobilePlatform(state.platform)) {
+        const refreshed = snapshot?.accounts.find(
+          (a) => a.providerId === pid && a.uuid === uuid
+        );
+        if (usesNativeDirectStage(refreshed)) {
+          await setModal({ kind: "cue-auth", providerId: pid as ProviderId, uuid });
+        }
+      }
+    });
+  });
+
+  scopeRoot.querySelectorAll<HTMLButtonElement>("[data-ai-note-open]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const nid = btn.dataset.aiNoteOpen;
+      if (!nid) return;
+      const note = (state.notes ?? []).find((n) => n.id === nid);
+      if (!note) {
+        if (snapshot) {
+          snapshot.notice = t("该笔记已被移除");
+          rerenderPreservingScroll();
+        }
+        return;
+      }
+      void setModal({
+        kind: "note-editor",
+        noteId: note.id,
+        titleDraft: note.title,
+        contentDraft: note.content,
+        tagsDraft: (note.tags ?? []).join(", "),
+        pinnedDraft: note.pinned,
+        sourceLabelDraft: note.sourceLabel ?? null,
+        previewMode: true,
+      });
+    });
+  });
+
+  scopeRoot.querySelectorAll<HTMLButtonElement>("[data-ai-note-approve], [data-ai-note-reject]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const approve = Boolean(btn.dataset.aiNoteApprove);
+      const actionId = btn.dataset.aiNoteApprove || btn.dataset.aiNoteReject;
+      const scope = btn.dataset.aiNoteScope;
+      const targetId = btn.dataset.aiNoteTarget;
+      const msgId = btn.dataset.aiNoteMsg;
+      if (!actionId || !scope || !targetId || !msgId) return;
+      try {
+        snapshot = await invoke<ManagerSnapshot>("resolve_ai_note_action", {
+          scope,
+          targetId,
+          msgId,
+          actionId,
+          approve,
+        });
+        rerenderPreservingScroll();
+      } catch (err) {
+        if (snapshot) {
+          snapshot.notice = String(err);
+          rerenderPreservingScroll();
+        }
+      }
+    });
+  });
+
+  scopeRoot.querySelectorAll<HTMLButtonElement>("[data-ai-note-undo]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const actionId = btn.dataset.aiNoteUndo;
+      const scope = btn.dataset.aiNoteScope;
+      const targetId = btn.dataset.aiNoteTarget;
+      const msgId = btn.dataset.aiNoteMsg;
+      if (!actionId || !scope || !targetId || !msgId) return;
+      try {
+        snapshot = await invoke<ManagerSnapshot>("undo_ai_note_action", {
+          scope,
+          targetId,
+          msgId,
+          actionId,
+        });
+        snapshot.notice = t("已撤销 AI 笔记修改");
+        rerenderPreservingScroll();
+      } catch (err) {
+        if (snapshot) {
+          snapshot.notice = String(err);
+          rerenderPreservingScroll();
+        }
+      }
+    });
+  });
 }
 
 function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
@@ -11421,6 +12934,70 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       render();
       restoreScrollPosition();
     });
+  });
+
+  document.querySelector("#chat-filter-config-btn")?.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    const orderDraft = buildAllChatPlatformFilterPills(state)
+      .filter((p) => p.id !== "all")
+      .map((p) => p.id);
+    const hiddenDraft = chatFilterPrefs.hidden.filter((id) => orderDraft.includes(id));
+    void setModal({
+      kind: "chat-filter-config",
+      orderDraft,
+      hiddenDraft,
+    });
+  });
+
+  document.querySelectorAll<HTMLInputElement>("[data-filter-toggle-id]").forEach((cb) => {
+    cb.addEventListener("change", () => {
+      if (modal.kind !== "chat-filter-config") return;
+      const id = cb.dataset.filterToggleId;
+      if (!id) return;
+      const nextHidden = new Set(modal.hiddenDraft);
+      if (cb.checked) nextHidden.delete(id);
+      else nextHidden.add(id);
+      modal.hiddenDraft = [...nextHidden];
+    });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-filter-move-id]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (modal.kind !== "chat-filter-config") return;
+      const id = btn.dataset.filterMoveId;
+      const dir = btn.dataset.filterMoveDir;
+      if (!id || (dir !== "up" && dir !== "down")) return;
+      const idx = modal.orderDraft.indexOf(id);
+      if (idx === -1) return;
+      const targetIdx = dir === "up" ? idx - 1 : idx + 1;
+      if (targetIdx < 0 || targetIdx >= modal.orderDraft.length) return;
+      const next = [...modal.orderDraft];
+      [next[idx], next[targetIdx]] = [next[targetIdx], next[idx]];
+      modal.orderDraft = next;
+      rerenderPreservingScroll();
+    });
+  });
+
+  document.querySelector("#chat-filter-reset-btn")?.addEventListener("click", () => {
+    if (modal.kind !== "chat-filter-config") return;
+    modal.orderDraft = buildDefaultChatPlatformFilterPills(state)
+      .filter((p) => p.id !== "all")
+      .map((p) => p.id);
+    modal.hiddenDraft = [];
+    rerenderPreservingScroll();
+  });
+
+  document.querySelector("#chat-filter-save-btn")?.addEventListener("click", async () => {
+    if (modal.kind !== "chat-filter-config") return;
+    saveChatFilterPrefs({
+      order: modal.orderDraft,
+      hidden: modal.hiddenDraft,
+    });
+    if (chatPlatformFilter !== "all" && chatFilterPrefs.hidden.includes(chatPlatformFilter)) {
+      setChatPlatformFilter("all");
+    }
+    await setModal({ kind: "none" });
+    showInlineNotice(t("已保存筛选栏设置"));
   });
 
   const desktopSearchInput = document.querySelector<HTMLInputElement>("#desktop-search-input");
@@ -11843,6 +13420,14 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   document
     .querySelector("#manage-external-agents-btn")
     ?.addEventListener("click", handleOpenExternalAgents);
+  document.querySelector("#rail-brain-btn")?.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    void openBrainModal("model");
+  });
+  document.querySelector("#open-brain-mobile-btn")?.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    void openBrainModal("model");
+  });
   document
     .querySelector("#open-external-agents-from-group-btn")
     ?.addEventListener("click", handleOpenExternalAgents);
@@ -11969,7 +13554,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       groupApprovalInputDrafts[msgId] = inp.value;
     });
     inp.addEventListener("keydown", (ev) => {
-      if (ev.key === "Enter" && !ev.isComposing) {
+      if (ev.key === "Enter" && !isImeComposingKeyEvent(ev)) {
         ev.preventDefault();
         void submitGroupApproval(msgId, "submit");
       }
@@ -12167,6 +13752,66 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     );
   });
 
+  document.querySelectorAll<HTMLButtonElement>("[data-resend-group-msg-id]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const gid = state.activeGroupId;
+      if (!gid || groupSending) return;
+      const mid = btn.dataset.resendGroupMsgId;
+      const activeGroup = state.groupChats.find((g) => g.id === gid);
+      const msg = activeGroup?.messages.find((m) => m.id === mid);
+      if (!activeGroup || !msg) return;
+      groupSending = true;
+      forceChatScrollBottomKeys.add(`group:${gid}`);
+      render();
+      restoreScrollPosition();
+      try {
+        const uploadAttachments = await rebuildAttachmentsFromMessageMedia(msg.media);
+        if (!msg.content.trim() && uploadAttachments.length === 0) return;
+        const validTargets = (msg.targets ?? []).filter((t) =>
+          activeGroup.members.some((m) => sameAccountKey(m, t))
+        );
+        const targetMembers =
+          validTargets.length > 0 && validTargets.length < activeGroup.members.length
+            ? validTargets
+            : null;
+        await callCommand("send_group_message", {
+          groupId: gid,
+          content: msg.content,
+          targetMembers,
+          autoChannels: null,
+          attachments: uploadAttachments.length > 0 ? uploadAttachments : undefined,
+          replyToId: msg.replyToId ?? null,
+        });
+      } catch (err) {
+        if (snapshot) snapshot.notice = String(err);
+      } finally {
+        groupSending = false;
+        render();
+        restoreScrollPosition();
+      }
+    });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-quote-group-msg-id]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (modal.kind !== "none" || !state.activeGroupId) return;
+      const mid = btn.dataset.quoteGroupMsgId ?? "";
+      if (!mid) return;
+      groupReplyToMsgId[state.activeGroupId] = mid;
+      rerenderPreservingScroll();
+      const input = document.querySelector<HTMLTextAreaElement>("#group-chat-input");
+      if (input) {
+        input.focus();
+      }
+    });
+  });
+
+  document.querySelector("#group-quote-clear-btn")?.addEventListener("click", () => {
+    if (!state.activeGroupId) return;
+    groupReplyToMsgId[state.activeGroupId] = null;
+    rerenderPreservingScroll();
+  });
+
   document.querySelectorAll<HTMLButtonElement>("[data-copy-group-msg-id]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const mid = btn.dataset.copyGroupMsgId;
@@ -12314,6 +13959,22 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
   });
 
+  document.querySelectorAll<HTMLButtonElement>("[data-toggle-cross-ctx]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      if (modal.kind !== "none" || !state.activeGroupId) return;
+      const activeGroup = state.groupChats.find((g) => g.id === state.activeGroupId);
+      if (!activeGroup) return;
+      const current = activeGroup.crossMemberContext !== false;
+      await callCommand("update_group_workflow", {
+        groupId: activeGroup.id,
+        workflowMode: activeGroup.workflowMode ?? "parallel",
+        maxRelayHops: activeGroup.maxRelayHops ?? 2,
+        commander: activeGroup.commander ?? null,
+        crossMemberContext: !current,
+      });
+    });
+  });
+
   document.querySelectorAll<HTMLElement>("[data-jump-provider]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       if (modal.kind !== "none") return;
@@ -12422,41 +14083,35 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
   });
 
-  const readGroupFileBase64 = (file: File): Promise<{ dataUrl: string; base64: string }> =>
-    new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => {
-        const dataUrl = typeof reader.result === "string" ? reader.result : "";
-        const comma = dataUrl.indexOf(",");
-        resolve({
-          dataUrl,
-          base64: comma >= 0 ? dataUrl.slice(comma + 1) : "",
-        });
-      };
-      reader.onerror = () => reject(reader.error ?? new Error("read_failed"));
-      reader.readAsDataURL(file);
-    });
-
-  const appendGroupFiles = async (files: FileList | File[] | null) => {
-    const gid = state.activeGroupId;
-    if (!gid || !files || files.length === 0) return;
+  const appendComposerFiles = async (
+    files: FileList | File[] | null,
+    store: Record<string, DirectDraftAttachment[]>,
+    key: string,
+    onError: (msg: string) => void
+  ) => {
+    if (!files || files.length === 0) return;
     const maxSize = 20 * 1024 * 1024;
-    const current = [...(groupAttachedFiles[gid] ?? [])];
+    const current = [...(store[key] ?? [])];
     for (const file of Array.from(files)) {
-      if (current.length >= 3) {
-        if (snapshot) snapshot.notice = t("单次最多附加 3 个文件");
+      if (current.length >= 6) {
+        onError(t("单次最多附加 6 个文件"));
         break;
       }
       if (file.size > maxSize) {
-        if (snapshot) snapshot.notice = t("文件「{0}」超过 {1} 限制", file.name, "20MB");
+        onError(
+          isMobilePlatform(state.platform)
+            ? t("文件「{0}」超过 {1} 限制", file.name, "20MB")
+            : t("文件「{0}」超过 20MB，请点击「+」选择以本地路径附加", file.name)
+        );
         continue;
       }
-      const mime = (file.type || "application/octet-stream").trim();
+      const rawMime = (file.type || "").trim();
+      const inferredImgMime = inferImageMimeFromName(file.name);
+      const mime = rawMime || inferredImgMime || "application/octet-stream";
       const lowerMime = mime.toLowerCase();
+      const isImg = lowerMime.startsWith("image/") || Boolean(inferredImgMime);
       const isMedia =
-        lowerMime.startsWith("image/") ||
-        lowerMime.startsWith("video/") ||
-        lowerMime.startsWith("audio/");
+        isImg || lowerMime.startsWith("video/") || lowerMime.startsWith("audio/");
       try {
         if (!isMedia && file.size <= 60 * 1024) {
           const text = await file.text();
@@ -12471,26 +14126,81 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             continue;
           }
         }
-        const { dataUrl, base64 } = await readGroupFileBase64(file);
+        const { dataUrl, base64 } = await readFileAsBase64(file);
+        const fallbackExt = isImg ? "png" : "bin";
         current.push({
-          name: file.name || `file-${Date.now()}.bin`,
-          mimeType: mime,
+          name: file.name || `${isImg ? "image" : "file"}-${Date.now()}.${fallbackExt}`,
+          mimeType: isImg && !lowerMime.startsWith("image/") ? inferredImgMime || "image/png" : mime,
           size: file.size,
           isBinary: true,
           dataBase64: base64,
-          previewDataUrl:
-            lowerMime.startsWith("image/") && file.size <= 4 * 1024 * 1024 ? dataUrl : undefined,
+          previewDataUrl: isImg && file.size <= 12 * 1024 * 1024 ? dataUrl : undefined,
         });
       } catch {
-        if (snapshot) snapshot.notice = t("读取文件「{0}」失败", file.name);
+        onError(t("读取文件「{0}」失败", file.name));
       }
     }
-    groupAttachedFiles[gid] = current;
+    store[key] = current;
     rerenderPreservingScroll();
   };
 
+  const appendGroupFiles = async (files: FileList | File[] | null) => {
+    const gid = state.activeGroupId;
+    if (!gid) return;
+    await appendComposerFiles(files, groupAttachedFiles, gid, (msg) => {
+      if (snapshot) snapshot.notice = msg;
+    });
+  };
+
+  const pickDesktopComposerFiles = async (
+    store: Record<string, DirectDraftAttachment[]>,
+    key: string,
+    fallbackInputSel: string,
+    onError: (msg: string) => void
+  ) => {
+    if (isMobilePlatform(state.platform)) {
+      document.querySelector<HTMLInputElement>(fallbackInputSel)?.click();
+      return;
+    }
+    const current = [...(store[key] ?? [])];
+    const remaining = 6 - current.length;
+    if (remaining <= 0) {
+      onError(t("单次最多附加 6 个文件"));
+      rerenderPreservingScroll();
+      return;
+    }
+    try {
+      const picked = await invoke<PickedLocalAttachment[]>("pick_local_attachment_files", {
+        maxCount: remaining,
+      });
+      if (!picked || picked.length === 0) return;
+      for (const item of picked) {
+        if (current.length >= 6) break;
+        current.push({
+          name: item.name,
+          mimeType: item.mimeType,
+          size: item.size,
+          isBinary: item.isBinary,
+          textContent: item.textContent,
+          dataBase64: item.dataBase64,
+          previewDataUrl: item.previewDataUrl,
+          localPath: item.localPath,
+        });
+      }
+      store[key] = current;
+      rerenderPreservingScroll();
+    } catch (err) {
+      onError(String(err));
+      rerenderPreservingScroll();
+    }
+  };
+
   document.querySelector("#group-attach-btn")?.addEventListener("click", () => {
-    document.querySelector<HTMLInputElement>("#group-file-input")?.click();
+    const gid = state.activeGroupId;
+    if (!gid) return;
+    void pickDesktopComposerFiles(groupAttachedFiles, gid, "#group-file-input", (msg) => {
+      if (snapshot) snapshot.notice = msg;
+    });
   });
   document.querySelector<HTMLInputElement>("#group-file-input")?.addEventListener("change", (ev) => {
     const input = ev.currentTarget as HTMLInputElement;
@@ -12518,7 +14228,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     const files = groupAttachedFiles[gid] ?? [];
     if (!raw && files.length === 0) return;
     const textFiles = files.filter((f) => !f.isBinary && f.textContent != null);
-    const binFiles = files.filter((f) => f.isBinary && f.dataBase64);
+    const binFiles = files.filter((f) => f.isBinary && (f.dataBase64 || f.localPath));
     const attachBlock = textFiles
       .map((f) => {
         const ext = f.name.includes(".") ? f.name.split(".").pop()?.toLowerCase() ?? "text" : "text";
@@ -12529,8 +14239,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     const uploadAttachments: DirectUploadAttachment[] = binFiles.map((f) => ({
       name: f.name,
       mimeType: f.mimeType,
-      dataBase64: f.dataBase64!,
+      dataBase64: f.dataBase64 ?? "",
       size: f.size,
+      localPath: f.localPath,
     }));
     const group = state.groupChats.find((g) => g.id === gid);
     const chosen = (groupTargets[gid] ?? []).filter((t) =>
@@ -12558,10 +14269,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       );
       groupAutoChannels[gid] = chosenAutoChannels;
     }
+    const replyToId = groupReplyToMsgId[gid] ?? null;
     groupSending = true;
     forceChatScrollBottomKeys.add(`group:${gid}`);
     groupDrafts[gid] = "";
     groupAttachedFiles[gid] = [];
+    groupReplyToMsgId[gid] = null;
     render();
     restoreScrollPosition();
     let ok = false;
@@ -12572,6 +14285,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         targetMembers: chosen.length > 0 ? chosen : null,
         autoChannels: chosenAutoChannels.length > 0 ? chosenAutoChannels : null,
         attachments: uploadAttachments.length > 0 ? uploadAttachments : undefined,
+        replyToId,
       });
       if (ok) {
         forceChatScrollBottomKeys.add(`group:${gid}`);
@@ -12582,6 +14296,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         if (!groupDrafts[gid] && raw) groupDrafts[gid] = raw;
         if ((groupAttachedFiles[gid] ?? []).length === 0 && files.length > 0) {
           groupAttachedFiles[gid] = files;
+        }
+        if (!groupReplyToMsgId[gid] && replyToId) {
+          groupReplyToMsgId[gid] = replyToId;
         }
       }
       render();
@@ -12707,7 +14424,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           renderMenu();
           return true;
         }
-        if ((ev.key === "Enter" && !ev.isComposing) || ev.key === "Tab") {
+        if ((ev.key === "Enter" && !isImeComposingKeyEvent(ev)) || ev.key === "Tab") {
           ev.preventDefault();
           applyCandidate(activeIdx);
           return true;
@@ -12975,11 +14692,14 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       document.querySelector<HTMLElement>("#group-slash-menu"),
       (nextVal) => {
         groupDrafts[activeGid] = nextVal;
+        autoResizeComposerTextarea(groupInputEl);
       }
     );
 
+    autoResizeComposerTextarea(groupInputEl);
     groupInputEl.addEventListener("input", () => {
       groupDrafts[activeGid] = groupInputEl.value;
+      autoResizeComposerTextarea(groupInputEl);
       syncInlineMentionAutoExclusion();
       updateComposerHint();
       syncMentionMenu();
@@ -13000,10 +14720,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       }
     });
     groupInputEl.addEventListener("paste", (ev) => {
-      const files = ev.clipboardData?.files;
-      if (files && files.length > 0) {
+      const pasted = extractClipboardFiles(ev.clipboardData);
+      if (pasted.length > 0) {
         ev.preventDefault();
-        void appendGroupFiles(files);
+        void appendGroupFiles(pasted);
       }
     });
     groupInputEl.addEventListener("keydown", (ev) => {
@@ -13021,7 +14741,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           renderMentionMenu();
           return;
         }
-        if ((ev.key === "Enter" && !ev.isComposing) || ev.key === "Tab") {
+        if ((ev.key === "Enter" && !isImeComposingKeyEvent(ev)) || ev.key === "Tab") {
           ev.preventDefault();
           applyMentionCandidate(activeMentionIdx);
           return;
@@ -13036,12 +14756,23 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       if (groupSlashMenuCtrl.handleKeyDown(ev)) {
         return;
       }
-      if (ev.key === "Enter" && !ev.isComposing && (!ev.shiftKey || ev.metaKey || ev.ctrlKey)) {
+      if (ev.key === "Enter" && !isImeComposingKeyEvent(ev) && (!ev.shiftKey || ev.metaKey || ev.ctrlKey)) {
         ev.preventDefault();
         void submitGroupMessage();
       }
     });
   }
+
+  groupInputEl?.addEventListener("blur", () => {
+    if (pendingFullRenderAfterBlur) {
+      pendingFullRenderAfterBlur = false;
+      requestAnimationFrame(() => {
+        if (!imeComposing && document.activeElement?.id !== "group-chat-input") {
+          render();
+        }
+      });
+    }
+  });
 
   document.querySelector("#group-send-btn")?.addEventListener("click", () => {
     void submitGroupMessage();
@@ -15020,90 +16751,53 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         }
       });
     });
+    document.querySelectorAll<HTMLButtonElement>("[data-resend-direct-msg-id]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        if (cueDirectSending) return;
+        const mid = btn.dataset.resendDirectMsgId;
+        const chat = (state.cueDirectChats ?? []).find(
+          (c) => (c.providerId ?? "cue") === activeDirectPid && c.accountUuid === activeCueUuid
+        );
+        const msg = chat?.messages.find((m) => m.id === mid);
+        if (!msg) return;
+        const directScrollKey = `direct:${activeDirectPid}:${activeCueUuid}`;
+        cueDirectSending = true;
+        cueStageError = "";
+        forceChatScrollBottomKeys.add(directScrollKey);
+        rerenderPreservingScroll();
+        try {
+          const uploadAttachments = await rebuildAttachmentsFromMessageMedia(msg.media);
+          if (!msg.content.trim() && uploadAttachments.length === 0) return;
+          snapshot = await invoke<ManagerSnapshot>("send_direct_message", {
+            providerId: activeDirectPid,
+            uuid: activeCueUuid,
+            content: msg.content,
+            attachments: uploadAttachments.length > 0 ? uploadAttachments : undefined,
+          });
+          forceChatScrollBottomKeys.add(directScrollKey);
+        } catch (err) {
+          cueStageError = String(err);
+        } finally {
+          cueDirectSending = false;
+          rerenderPreservingScroll();
+        }
+      });
+    });
     document.querySelector("#ext-direct-edit-btn")?.addEventListener("click", async () => {
       if (activeDirectTarget.externalAgent) {
         await openExternalAgentsModal(activeDirectTarget.externalAgent);
       }
     });
 
-    const readFileBase64 = (file: File): Promise<{ dataUrl: string; base64: string }> =>
-      new Promise((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => {
-          const dataUrl = typeof reader.result === "string" ? reader.result : "";
-          const comma = dataUrl.indexOf(",");
-          resolve({
-            dataUrl,
-            base64: comma >= 0 ? dataUrl.slice(comma + 1) : "",
-          });
-        };
-        reader.onerror = () => reject(reader.error ?? new Error("read_failed"));
-        reader.readAsDataURL(file);
-      });
-
     const appendDirectFiles = async (files: FileList | File[] | null) => {
-      if (!files || files.length === 0) return;
-      const canBinary = activeDirectPid === "hark" || activeDirectPid === "muse";
-      const maxSize = canBinary ? 8 * 1024 * 1024 : 60 * 1024;
-      const current = directAttachedFiles[activeDraftKey] ?? [];
-      for (const file of Array.from(files)) {
-        if (current.length >= 3) {
-          cueStageError = t("单次最多附加 3 个文件");
-          break;
-        }
-        if (file.size > maxSize) {
-          cueStageError = t("文件「{0}」超过 {1} 限制", file.name, canBinary ? "8MB" : "60KB");
-          continue;
-        }
-        const mime = (file.type || "application/octet-stream").trim();
-        const isImg = mime.startsWith("image/");
-        try {
-          if (isImg && canBinary) {
-            const { dataUrl, base64 } = await readFileBase64(file);
-            current.push({
-              name: file.name || `image-${Date.now()}.png`,
-              mimeType: mime,
-              size: file.size,
-              isBinary: true,
-              dataBase64: base64,
-              previewDataUrl: file.size <= 4 * 1024 * 1024 ? dataUrl : undefined,
-            });
-            continue;
-          }
-          if (file.size <= 60 * 1024 && !isImg) {
-            const text = await file.text();
-            if (!text.includes("\u0000")) {
-              current.push({
-                name: file.name,
-                mimeType: mime,
-                size: file.size,
-                isBinary: false,
-                textContent: text,
-              });
-              continue;
-            }
-          }
-          if (!canBinary) {
-            cueStageError = t("「{0}」为二进制文件，当前仅支持代码/文本附件", file.name);
-            continue;
-          }
-          const { base64 } = await readFileBase64(file);
-          current.push({
-            name: file.name || `file-${Date.now()}.bin`,
-            mimeType: mime,
-            size: file.size,
-            isBinary: true,
-            dataBase64: base64,
-          });
-        } catch {
-          cueStageError = t("读取文件「{0}」失败", file.name);
-        }
-      }
-      directAttachedFiles[activeDraftKey] = current;
-      rerenderPreservingScroll();
+      await appendComposerFiles(files, directAttachedFiles, activeDraftKey, (msg) => {
+        cueStageError = msg;
+      });
     };
     document.querySelector("#direct-attach-btn")?.addEventListener("click", () => {
-      document.querySelector<HTMLInputElement>("#direct-file-input")?.click();
+      void pickDesktopComposerFiles(directAttachedFiles, activeDraftKey, "#direct-file-input", (msg) => {
+        cueStageError = msg;
+      });
     });
     document.querySelector<HTMLInputElement>("#direct-file-input")?.addEventListener("change", (ev) => {
       const input = ev.currentTarget as HTMLInputElement;
@@ -15520,7 +17214,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const files = directAttachedFiles[activeDraftKey] ?? [];
       if (!baseText && files.length === 0) return;
       const textFiles = files.filter((f) => !f.isBinary && f.textContent != null);
-      const binFiles = files.filter((f) => f.isBinary && f.dataBase64);
+      const binFiles = files.filter((f) => f.isBinary && (f.dataBase64 || f.localPath));
       const attachBlock = textFiles
         .map((f) => {
           const ext = f.name.includes(".") ? f.name.split(".").pop()?.toLowerCase() ?? "text" : "text";
@@ -15531,8 +17225,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const uploadAttachments: DirectUploadAttachment[] = binFiles.map((f) => ({
         name: f.name,
         mimeType: f.mimeType,
-        dataBase64: f.dataBase64!,
+        dataBase64: f.dataBase64 ?? "",
         size: f.size,
+        localPath: f.localPath,
       }));
       const directScrollKey = `direct:${activeDirectPid}:${activeCueUuid}`;
       cueDirectSending = true;
@@ -15557,8 +17252,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       }
     };
 
+    autoResizeComposerTextarea(cueDirectInput);
     cueDirectInput?.addEventListener("input", () => {
       cueDirectDrafts[activeDraftKey] = cueDirectInput.value;
+      autoResizeComposerTextarea(cueDirectInput);
     });
     cueDirectInput?.addEventListener("dragover", (e) => {
       e.preventDefault();
@@ -15570,20 +17267,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       }
     });
     cueDirectInput?.addEventListener("paste", (e) => {
-      const cd = e.clipboardData;
-      if (!cd) return;
-      const pasted: File[] = [];
-      if (cd.files?.length) {
-        pasted.push(...Array.from(cd.files));
-      } else if (cd.items?.length) {
-        for (const item of Array.from(cd.items)) {
-          if (item.kind === "file") {
-            const f = item.getAsFile();
-            if (f) pasted.push(f);
-          }
-        }
-      }
-      if (pasted.length > 0 && (activeDirectPid === "hark" || activeDirectPid === "muse")) {
+      const pasted = extractClipboardFiles(e.clipboardData);
+      if (pasted.length > 0) {
         e.preventDefault();
         void appendDirectFiles(pasted);
       }
@@ -15593,13 +17278,14 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       document.querySelector<HTMLElement>("#direct-slash-menu"),
       (nextVal) => {
         cueDirectDrafts[activeDraftKey] = nextVal;
+        autoResizeComposerTextarea(cueDirectInput);
       }
     );
     cueDirectInput?.addEventListener("keydown", (e) => {
       if (cueSlashCtrl.handleKeyDown(e)) {
         return;
       }
-      if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+      if (e.key === "Enter" && !e.shiftKey && !isImeComposingKeyEvent(e)) {
         e.preventDefault();
         void submitCueDirect();
       }
@@ -16093,7 +17779,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     row.addEventListener("mousedown", clearHoverPrewarmTimer);
 
     row.addEventListener("click", async (ev) => {
-      if ((ev.target as HTMLElement | null)?.closest(".reorder-stack")) return;
+      if (
+        (ev.target as HTMLElement | null)?.closest(".reorder-stack, .mob-drag-handle") ||
+        Date.now() < suppressMobileRowClickUntilMs
+      ) {
+        return;
+      }
       clearHoverPrewarmTimer();
       const uuid = row.dataset.switchUuid;
       if (!uuid) return;
@@ -16101,6 +17792,156 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       await openAccountSession(targetPid, uuid);
     });
   });
+
+  if (isMobilePlatform(state.platform) && modal.kind === "none" && state.conflicts.length === 0) {
+    document.querySelectorAll<HTMLButtonElement>(".mob-drag-handle").forEach((handle) => {
+      let pressTimer: number | null = null;
+      let startX = 0;
+      let startY = 0;
+      let dragActive = false;
+      let dragCancelled = false;
+      let dragRow: HTMLElement | null = null;
+      let dragParent: HTMLElement | null = null;
+      let dragPid: ProviderId | null = null;
+
+      const clearPressTimer = () => {
+        if (pressTimer !== null) {
+          window.clearTimeout(pressTimer);
+          pressTimer = null;
+        }
+      };
+
+      const finishDrag = async (commit: boolean) => {
+        clearPressTimer();
+        if (!dragActive || !dragRow || !dragParent || !dragPid) {
+          dragActive = false;
+          return;
+        }
+        dragActive = false;
+        dragRow.classList.remove("mob-dragging");
+        dragParent.classList.remove("mob-drag-active");
+        suppressMobileRowClickUntilMs = Date.now() + 350;
+
+        const pid = dragPid;
+        const siblings = Array.from(dragParent.children).filter(
+          (el): el is HTMLElement =>
+            el instanceof HTMLElement &&
+            el.dataset.providerId === pid &&
+            Boolean(el.dataset.switchUuid)
+        );
+        const orderedUuids = siblings
+          .map((el) => el.dataset.switchUuid || "")
+          .filter(Boolean);
+        const origUuids = state.accounts
+          .filter((a) => a.providerId === pid)
+          .map((a) => a.uuid);
+        dragRow = null;
+        dragParent = null;
+        dragPid = null;
+        if (
+          commit &&
+          orderedUuids.length === origUuids.length &&
+          orderedUuids.some((u, i) => u !== origUuids[i])
+        ) {
+          await callCommand("reorder_accounts", {
+            providerId: pid,
+            orderedUuids,
+          });
+        }
+      };
+
+      handle.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        ev.preventDefault();
+      });
+
+      handle.addEventListener(
+        "touchstart",
+        (ev) => {
+          if (ev.touches.length !== 1 || busy) return;
+          ev.stopPropagation();
+          const row = handle.closest<HTMLElement>("[data-switch-uuid]");
+          const parent = row?.parentElement;
+          const pid = handle.dataset.mobDragProvider as ProviderId | undefined;
+          if (!row || !parent || !pid) return;
+          dragRow = row;
+          dragParent = parent;
+          dragPid = pid;
+          dragActive = false;
+          dragCancelled = false;
+          startX = ev.touches[0].clientX;
+          startY = ev.touches[0].clientY;
+          clearPressTimer();
+          pressTimer = window.setTimeout(() => {
+            pressTimer = null;
+            if (dragCancelled || !dragRow || !dragParent) return;
+            dragActive = true;
+            dragRow.classList.add("mob-dragging");
+            dragParent.classList.add("mob-drag-active");
+            try {
+              navigator.vibrate?.(15);
+            } catch {}
+          }, 400);
+        },
+        { passive: true }
+      );
+
+      handle.addEventListener(
+        "touchmove",
+        (ev) => {
+          if (ev.touches.length !== 1) return;
+          const touch = ev.touches[0];
+          if (!dragActive) {
+            if (Math.hypot(touch.clientX - startX, touch.clientY - startY) > 8) {
+              dragCancelled = true;
+              clearPressTimer();
+            }
+            return;
+          }
+          ev.preventDefault();
+          ev.stopPropagation();
+          if (!dragRow || !dragParent || !dragPid) return;
+          const siblings = Array.from(dragParent.children).filter(
+            (el): el is HTMLElement =>
+              el instanceof HTMLElement &&
+              el.dataset.providerId === dragPid &&
+              Boolean(el.dataset.switchUuid)
+          );
+          const dragIdx = siblings.indexOf(dragRow);
+          if (dragIdx === -1) return;
+          const y = touch.clientY;
+          for (let i = 0; i < siblings.length; i++) {
+            const sib = siblings[i];
+            if (sib === dragRow) continue;
+            const rect = sib.getBoundingClientRect();
+            const mid = rect.top + rect.height / 2;
+            if (i < dragIdx && y < mid) {
+              dragParent.insertBefore(dragRow, sib);
+              break;
+            }
+            if (i > dragIdx && y > mid) {
+              dragParent.insertBefore(dragRow, sib.nextElementSibling);
+              break;
+            }
+          }
+        },
+        { passive: false }
+      );
+
+      handle.addEventListener("touchend", (ev) => {
+        if (dragActive) {
+          ev.stopPropagation();
+          ev.preventDefault();
+        }
+        void finishDrag(true);
+      });
+
+      handle.addEventListener("touchcancel", () => {
+        dragCancelled = true;
+        void finishDrag(false);
+      });
+    });
+  }
 
   document.querySelectorAll<HTMLButtonElement>("[data-shortcut-preset]").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -17030,6 +18871,212 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
   });
 
+  document.querySelectorAll<HTMLButtonElement>("[data-brain-tab]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (modal.kind !== "brain" || modal.saving) return;
+      const next = btn.dataset.brainTab as "model" | "computer" | "mcp" | undefined;
+      if (next && modal.tab !== next) {
+        modal.tab = next;
+        modal.error = undefined;
+        rerenderPreservingScroll();
+      }
+    });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-brain-preset-id]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (modal.kind !== "brain" || modal.saving) return;
+      const pid = btn.dataset.brainPresetId ?? "";
+      const preset = BRAIN_MODEL_PRESETS.find((p) => p.presetId === pid);
+      if (!preset) return;
+      if (!modal.nameDraft.trim()) modal.nameDraft = preset.name;
+      modal.baseUrlDraft = preset.baseUrl;
+      modal.modelDraft = preset.model;
+      modal.providerPresetDraft = preset.presetId;
+      modal.supportsVisionDraft = preset.supportsVision;
+      modal.fetchedModels = [];
+      modal.error = undefined;
+      rerenderPreservingScroll();
+    });
+  });
+
+  document.querySelector<HTMLSelectElement>("#brain-local-pick-select")?.addEventListener("change", (ev) => {
+    if (modal.kind !== "brain") return;
+    const picked = (ev.currentTarget as HTMLSelectElement).value || MOBILE_BRAIN_AGENT_ID;
+    modal.localBrainIdDraft = picked;
+    const found = (snapshot?.externalAgents ?? []).find((a) => a.id === picked);
+    if (found) {
+      modal.nameDraft = found.name;
+      modal.baseUrlDraft = found.baseUrl;
+      modal.apiKeyDraft = found.apiKey;
+      modal.modelDraft = found.model;
+      modal.providerPresetDraft = found.providerPreset ?? "";
+      modal.supportsVisionDraft = Boolean(found.supportsVision);
+    } else {
+      modal.nameDraft = t("本机内置大脑");
+      modal.baseUrlDraft = "";
+      modal.apiKeyDraft = "";
+      modal.modelDraft = "";
+      modal.providerPresetDraft = "";
+      modal.supportsVisionDraft = true;
+    }
+    modal.fetchedModels = [];
+    modal.error = undefined;
+    rerenderPreservingScroll();
+  });
+
+  document
+    .querySelectorAll<HTMLInputElement>(
+      "#brain-name-input, #brain-url-input, #brain-key-input, #brain-model-input"
+    )
+    .forEach((input) => {
+      input.addEventListener("input", () => {
+        if (modal.kind !== "brain") return;
+        if (input.id === "brain-name-input") modal.nameDraft = input.value;
+        else if (input.id === "brain-url-input") modal.baseUrlDraft = input.value;
+        else if (input.id === "brain-key-input") modal.apiKeyDraft = input.value;
+        else if (input.id === "brain-model-input") modal.modelDraft = input.value;
+        if (modal.error) {
+          modal.error = undefined;
+          document.querySelector("#modal-error-box")?.remove();
+        }
+      });
+    });
+
+  document.querySelector("#brain-fetch-models-btn")?.addEventListener("click", async () => {
+    const cur = modal;
+    if (cur.kind !== "brain" || cur.saving || cur.fetchingModels) return;
+    cur.fetchingModels = true;
+    cur.error = undefined;
+    rerenderPreservingScroll();
+    try {
+      const models = await invoke<string[]>("fetch_openai_models", {
+        baseUrl: cur.baseUrlDraft.trim(),
+        apiKey: cur.apiKeyDraft.trim(),
+      });
+      if (modal === cur) {
+        cur.fetchedModels = models;
+        if (!cur.modelDraft.trim() && models.length > 0) {
+          cur.modelDraft = models[0];
+        }
+      }
+    } catch (err) {
+      if (modal === cur) cur.error = String(err);
+    } finally {
+      cur.fetchingModels = false;
+      if (modal === cur) rerenderPreservingScroll();
+    }
+  });
+
+  document.querySelector<HTMLSelectElement>("#brain-model-select")?.addEventListener("change", (ev) => {
+    if (modal.kind !== "brain") return;
+    const picked = (ev.currentTarget as HTMLSelectElement).value.trim();
+    if (picked) {
+      modal.modelDraft = picked;
+      const inp = document.querySelector<HTMLInputElement>("#brain-model-input");
+      if (inp) inp.value = picked;
+    }
+  });
+
+  document.querySelector<HTMLInputElement>("#brain-vision-checkbox")?.addEventListener("change", (ev) => {
+    if (modal.kind !== "brain") return;
+    modal.supportsVisionDraft = (ev.currentTarget as HTMLInputElement).checked;
+  });
+
+  document.querySelector("#brain-open-direct-btn")?.addEventListener("click", async () => {
+    if (modal.kind !== "brain" || modal.saving) return;
+    const targetBrain = getConfiguredLocalBrainAgent(state);
+    const targetUuid = targetBrain?.id ?? (isMobilePlatform(state.platform) ? MOBILE_BRAIN_AGENT_ID : BUILTIN_BRAIN_AGENT_ID);
+    cueStageError = "";
+    viewMode = "provider";
+    await setModal({ kind: "none" });
+    const ok = await callCommand("switch_account", { providerId: "api", uuid: targetUuid }, null);
+    if (ok && isMobilePlatform(state.platform)) {
+      await setModal({ kind: "cue-auth", providerId: "api", uuid: targetUuid });
+    }
+  });
+
+  document.querySelector("#brain-open-external-btn")?.addEventListener("click", () => {
+    if (modal.kind !== "brain" || modal.saving) return;
+    void openExternalAgentsModal();
+  });
+
+  document.querySelector("#brain-save-btn")?.addEventListener("click", async () => {
+    const cur = modal;
+    if (cur.kind !== "brain" || cur.saving) return;
+    const hasModelInput = Boolean(cur.baseUrlDraft.trim() || cur.modelDraft.trim());
+    if (hasModelInput && (!cur.baseUrlDraft.trim() || !cur.modelDraft.trim())) {
+      cur.tab = "model";
+      cur.error = t("请填写完整的 Base URL 和模型名称");
+      rerenderPreservingScroll();
+      return;
+    }
+    cur.saving = true;
+    cur.error = undefined;
+    rerenderPreservingScroll();
+    try {
+      const isDesktop = !isMobilePlatform(state.platform);
+      const targetBrainId =
+        cur.localBrainIdDraft?.trim() || (isDesktop ? BUILTIN_BRAIN_AGENT_ID : MOBILE_BRAIN_AGENT_ID);
+      if (hasModelInput) {
+        const saved = await callCommand("upsert_external_agent", {
+          id: targetBrainId,
+          kind: "openai_api",
+          name: cur.nameDraft.trim() || (isDesktop ? t("内置大脑") : t("本机内置大脑")),
+          baseUrl: cur.baseUrlDraft.trim(),
+          apiKey: cur.apiKeyDraft.trim(),
+          model: cur.modelDraft.trim(),
+          command: "",
+          args: [],
+          workdir: null,
+          providerPreset: cur.providerPresetDraft || null,
+          supportsVision: cur.supportsVisionDraft,
+          enableComputerUse: isDesktop ? cur.cuEnabledDraft : false,
+        });
+        if (!saved) return;
+      }
+      if (isDesktop) {
+        const blocklist = cur.cuBlocklistDraft
+          .split(/\r?\n/)
+          .map((s) => s.trim())
+          .filter(Boolean);
+        snapshot = await invoke<ManagerSnapshot>("update_computer_use_settings", {
+          settings: {
+            enabled: cur.cuEnabledDraft,
+            approvalMode: cur.cuApprovalModeDraft,
+            maxSteps: cur.cuMaxStepsDraft,
+            appBlocklist: blocklist,
+            appAllowlist: snapshot?.settings.computerUse?.appAllowlist ?? [],
+            allowRemoteControl: cur.cuAllowRemoteControlDraft,
+            localBrainAgentId: hasModelInput ? targetBrainId : (cur.localBrainIdDraft || null),
+          },
+        });
+      } else {
+        const prevCu = snapshot?.settings.computerUse;
+        snapshot = await invoke<ManagerSnapshot>("update_computer_use_settings", {
+          settings: {
+            enabled: prevCu?.enabled ?? false,
+            approvalMode: prevCu?.approvalMode ?? "auto_gui_ask_shell",
+            maxSteps: prevCu?.maxSteps ?? 0,
+            appBlocklist: prevCu?.appBlocklist ?? [],
+            appAllowlist: prevCu?.appAllowlist ?? [],
+            allowRemoteControl: prevCu?.allowRemoteControl ?? false,
+            localBrainAgentId: hasModelInput ? targetBrainId : (cur.localBrainIdDraft || null),
+          },
+        });
+      }
+      if (modal === cur) {
+        await setModal({ kind: "none" });
+        showInlineNotice(t("内置大脑配置已保存"));
+      }
+    } catch (err) {
+      if (modal === cur) cur.error = String(err);
+    } finally {
+      cur.saving = false;
+      if (modal === cur) rerenderPreservingScroll();
+    }
+  });
+
   document.querySelectorAll<HTMLButtonElement>("[data-ext-preset-idx]").forEach((btn) => {
     btn.addEventListener("click", () => {
       if (modal.kind !== "external-agents" || modal.saving) return;
@@ -17042,8 +19089,319 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       modal.modelDraft = preset.model ?? "";
       modal.commandDraft = preset.command ?? "";
       modal.argsDraft = preset.args ?? "";
+      modal.providerPresetDraft = preset.presetId;
+      modal.supportsVisionDraft = preset.supportsVision;
+      modal.fetchedModels = [];
       modal.error = undefined;
       render();
+    });
+  });
+
+  document.querySelector("#ext-agent-fetch-models-btn")?.addEventListener("click", async () => {
+    const cur = modal;
+    if (cur.kind !== "external-agents" || cur.saving || cur.fetchingModels) return;
+    cur.fetchingModels = true;
+    cur.error = undefined;
+    rerenderPreservingScroll();
+    try {
+      const models = await invoke<string[]>("fetch_openai_models", {
+        baseUrl: cur.baseUrlDraft.trim(),
+        apiKey: cur.apiKeyDraft.trim(),
+      });
+      if (modal === cur) {
+        cur.fetchedModels = models;
+        if (!cur.modelDraft.trim() && models.length > 0) {
+          cur.modelDraft = models[0];
+        }
+      }
+    } catch (err) {
+      if (modal === cur) cur.error = String(err);
+    } finally {
+      cur.fetchingModels = false;
+      if (modal === cur) rerenderPreservingScroll();
+    }
+  });
+
+  document.querySelector<HTMLSelectElement>("#ext-agent-model-select")?.addEventListener("change", (ev) => {
+    if (modal.kind !== "external-agents") return;
+    const picked = (ev.currentTarget as HTMLSelectElement).value.trim();
+    if (picked) {
+      modal.modelDraft = picked;
+      const inp = document.querySelector<HTMLInputElement>("#ext-agent-model-input");
+      if (inp) inp.value = picked;
+    }
+  });
+
+  document.querySelector<HTMLInputElement>("#ext-agent-vision-checkbox")?.addEventListener("change", (ev) => {
+    if (modal.kind !== "external-agents") return;
+    modal.supportsVisionDraft = (ev.currentTarget as HTMLInputElement).checked;
+  });
+
+  document.querySelector<HTMLInputElement>("#ext-agent-cu-checkbox")?.addEventListener("change", (ev) => {
+    if (modal.kind !== "external-agents") return;
+    modal.enableComputerUseDraft = (ev.currentTarget as HTMLInputElement).checked;
+  });
+
+  document.querySelector<HTMLInputElement>("#cu-enabled-checkbox")?.addEventListener("change", (ev) => {
+    if (modal.kind !== "brain") return;
+    modal.cuEnabledDraft = (ev.currentTarget as HTMLInputElement).checked;
+  });
+
+  document.querySelector<HTMLInputElement>("#cu-remote-control-checkbox")?.addEventListener("change", (ev) => {
+    if (modal.kind !== "brain") return;
+    modal.cuAllowRemoteControlDraft = (ev.currentTarget as HTMLInputElement).checked;
+  });
+
+  document.querySelector<HTMLSelectElement>("#cu-approval-select")?.addEventListener("change", (ev) => {
+    if (modal.kind !== "brain") return;
+    modal.cuApprovalModeDraft = (ev.currentTarget as HTMLSelectElement).value as ComputerUseApprovalMode;
+  });
+
+  document.querySelector<HTMLInputElement>("#cu-max-steps-input")?.addEventListener("input", (ev) => {
+    if (modal.kind !== "brain") return;
+    const raw = (ev.currentTarget as HTMLInputElement).value.trim();
+    if (!raw) {
+      modal.cuMaxStepsDraft = 0;
+      return;
+    }
+    const val = Number(raw);
+    if (Number.isFinite(val)) modal.cuMaxStepsDraft = Math.max(0, Math.min(100, Math.round(val)));
+  });
+
+  document.querySelector<HTMLTextAreaElement>("#cu-blocklist-input")?.addEventListener("input", (ev) => {
+    if (modal.kind !== "brain") return;
+    modal.cuBlocklistDraft = (ev.currentTarget as HTMLTextAreaElement).value;
+  });
+
+  document.querySelector("#cu-refresh-perms-btn")?.addEventListener("click", async () => {
+    const cur = modal;
+    if (cur.kind !== "brain") return;
+    try {
+      const perms = await invoke<DesktopPermissionStatus>("check_desktop_control_permissions");
+      if (modal === cur) {
+        cur.cuPerms = perms;
+        rerenderPreservingScroll();
+      }
+    } catch (err) {
+      if (modal === cur) {
+        cur.error = String(err);
+        rerenderPreservingScroll();
+      }
+    }
+  });
+
+  document.querySelector("#cu-open-screen-perm-btn")?.addEventListener("click", () => {
+    void invoke("open_desktop_permission_settings", { kind: "screen_recording" }).catch(() => {});
+  });
+
+  document.querySelector("#cu-open-ax-perm-btn")?.addEventListener("click", () => {
+    void invoke("open_desktop_permission_settings", { kind: "accessibility" }).catch(() => {});
+  });
+
+  document.querySelector("#desktop-control-stop-btn")?.addEventListener("click", () => {
+    void invoke("stop_desktop_control").catch(() => {});
+  });
+
+  document.querySelector<HTMLInputElement>("#mcp-local-enabled")?.addEventListener("change", (ev) => {
+    if (modal.kind !== "brain") return;
+    modal.localMcpEnabledDraft = (ev.currentTarget as HTMLInputElement).checked;
+  });
+  document.querySelector<HTMLInputElement>("#mcp-local-port")?.addEventListener("input", (ev) => {
+    if (modal.kind !== "brain") return;
+    const val = Number((ev.currentTarget as HTMLInputElement).value);
+    if (Number.isFinite(val)) modal.localMcpPortDraft = Math.round(val);
+  });
+  const saveLocalMcp = async (regenerateToken: boolean) => {
+    const cur = modal;
+    if (cur.kind !== "brain" || cur.saving) return;
+    cur.saving = true;
+    cur.error = undefined;
+    rerenderPreservingScroll();
+    try {
+      const st = await invoke<LocalMcpStatus>("update_local_mcp_server", {
+        enabled: cur.localMcpEnabledDraft,
+        port: Math.max(1024, Math.min(65535, cur.localMcpPortDraft || 19732)),
+        regenerateToken,
+      });
+      if (modal === cur) {
+        cur.localMcpStatus = st;
+        cur.localMcpEnabledDraft = st.enabled;
+        cur.localMcpPortDraft = st.port;
+        showInlineNotice(regenerateToken ? t("本地 MCP 密钥已重置") : t("本地 MCP 服务配置已保存"));
+      }
+    } catch (err) {
+      if (modal === cur) cur.error = String(err);
+    } finally {
+      cur.saving = false;
+      if (modal === cur) rerenderPreservingScroll();
+    }
+  };
+  document.querySelector("#mcp-local-save-btn")?.addEventListener("click", () => {
+    void saveLocalMcp(false);
+  });
+  document.querySelector("#mcp-local-regen-btn")?.addEventListener("click", () => {
+    void saveLocalMcp(true);
+  });
+  document.querySelector("#mcp-local-copy-cfg-btn")?.addEventListener("click", (ev) => {
+    if (modal.kind !== "brain") return;
+    const st = modal.localMcpStatus;
+    const endpoint = st?.endpoint || `http://127.0.0.1:${modal.localMcpPortDraft || 19732}/mcp`;
+    const token = st?.token || "";
+    const jsonSnippet = JSON.stringify(
+      {
+        mcpServers: {
+          "diehao-desktop": {
+            type: "http",
+            url: endpoint,
+            headers: token ? { Authorization: `Bearer ${token}` } : {},
+          },
+        },
+      },
+      null,
+      2
+    );
+    void copyTextWithFlash(jsonSnippet, ev.currentTarget as HTMLButtonElement);
+    showInlineNotice(t("已复制 MCP 配置 JSON"));
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-mcp-preset]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (modal.kind !== "brain" || modal.saving) return;
+      const kind = btn.dataset.mcpPreset;
+      if (kind === "playwright") {
+        modal.mcpNameDraft = "Playwright";
+        modal.mcpTransportDraft = "stdio";
+        modal.mcpCommandDraft = "npx";
+        modal.mcpArgsDraft = "-y @playwright/mcp@latest";
+      } else if (kind === "filesystem") {
+        modal.mcpNameDraft = "Filesystem";
+        modal.mcpTransportDraft = "stdio";
+        modal.mcpCommandDraft = "npx";
+        modal.mcpArgsDraft = "-y @modelcontextprotocol/server-filesystem ~/Desktop";
+      } else if (kind === "http") {
+        modal.mcpNameDraft = "HTTP MCP";
+        modal.mcpTransportDraft = "http";
+        modal.mcpUrlDraft = "http://127.0.0.1:8931/mcp";
+        modal.mcpTokenDraft = "";
+      }
+      modal.error = undefined;
+      rerenderPreservingScroll();
+    });
+  });
+
+  document.querySelector<HTMLSelectElement>("#mcp-srv-transport")?.addEventListener("change", (ev) => {
+    if (modal.kind !== "brain") return;
+    modal.mcpTransportDraft = (ev.currentTarget as HTMLSelectElement).value as McpTransportKind;
+    rerenderPreservingScroll();
+  });
+  document
+    .querySelectorAll<HTMLInputElement>("#mcp-srv-name, #mcp-srv-cmd, #mcp-srv-args, #mcp-srv-url, #mcp-srv-token")
+    .forEach((inp) => {
+      inp.addEventListener("input", () => {
+        if (modal.kind !== "brain") return;
+        if (inp.id === "mcp-srv-name") modal.mcpNameDraft = inp.value;
+        else if (inp.id === "mcp-srv-cmd") modal.mcpCommandDraft = inp.value;
+        else if (inp.id === "mcp-srv-args") modal.mcpArgsDraft = inp.value;
+        else if (inp.id === "mcp-srv-url") modal.mcpUrlDraft = inp.value;
+        else if (inp.id === "mcp-srv-token") modal.mcpTokenDraft = inp.value;
+      });
+    });
+
+  document.querySelector("#mcp-srv-add-btn")?.addEventListener("click", async () => {
+    const cur = modal;
+    if (cur.kind !== "brain" || cur.saving) return;
+    cur.saving = true;
+    cur.error = undefined;
+    rerenderPreservingScroll();
+    try {
+      const cfg: McpServerConfig = {
+        id: "",
+        name: cur.mcpNameDraft.trim(),
+        enabled: true,
+        transport: cur.mcpTransportDraft,
+        command: cur.mcpCommandDraft.trim(),
+        args: cur.mcpArgsDraft.trim() ? cur.mcpArgsDraft.trim().split(/\s+/) : [],
+        url: cur.mcpUrlDraft.trim(),
+        bearerToken: cur.mcpTokenDraft.trim(),
+      };
+      snapshot = await invoke<ManagerSnapshot>("upsert_mcp_server", { config: cfg });
+      if (modal === cur) {
+        cur.mcpNameDraft = "";
+        cur.mcpCommandDraft = "";
+        cur.mcpArgsDraft = "";
+        cur.mcpUrlDraft = "";
+        cur.mcpTokenDraft = "";
+      }
+    } catch (err) {
+      if (modal === cur) cur.error = String(err);
+    } finally {
+      cur.saving = false;
+      if (modal === cur) rerenderPreservingScroll();
+    }
+  });
+
+  document.querySelectorAll<HTMLInputElement>("[data-mcp-toggle-id]").forEach((cb) => {
+    cb.addEventListener("change", async () => {
+      const cur = modal;
+      if (cur.kind !== "brain" || cur.saving) return;
+      const id = cb.dataset.mcpToggleId;
+      const srv = state.settings.mcpServers?.find((s) => s.id === id);
+      if (!srv) return;
+      try {
+        snapshot = await invoke<ManagerSnapshot>("upsert_mcp_server", {
+          config: { ...srv, enabled: cb.checked },
+        });
+        if (modal === cur) rerenderPreservingScroll();
+      } catch (err) {
+        if (modal === cur) {
+          cur.error = String(err);
+          rerenderPreservingScroll();
+        }
+      }
+    });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-mcp-test-id]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const cur = modal;
+      if (cur.kind !== "brain") return;
+      const id = btn.dataset.mcpTestId;
+      const srv = state.settings.mcpServers?.find((s) => s.id === id);
+      if (!srv || cur.mcpTestingId) return;
+      cur.mcpTestingId = srv.id;
+      cur.error = undefined;
+      rerenderPreservingScroll();
+      try {
+        const res = await invoke<McpToolTestResult>("test_mcp_server", { config: srv });
+        if (modal === cur) cur.mcpTestResults[srv.id] = res;
+      } catch (err) {
+        if (modal === cur) {
+          cur.mcpTestResults[srv.id] = { ok: false, tools: [], error: String(err) };
+        }
+      } finally {
+        if (modal === cur) {
+          cur.mcpTestingId = null;
+          rerenderPreservingScroll();
+        }
+      }
+    });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-mcp-del-id]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const cur = modal;
+      if (cur.kind !== "brain" || cur.saving) return;
+      const id = btn.dataset.mcpDelId;
+      if (!id) return;
+      try {
+        snapshot = await invoke<ManagerSnapshot>("delete_mcp_server", { id });
+        if (modal === cur) rerenderPreservingScroll();
+      } catch (err) {
+        if (modal === cur) {
+          cur.error = String(err);
+          rerenderPreservingScroll();
+        }
+      }
     });
   });
 
@@ -17079,6 +19437,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       modal.commandDraft = ext.command;
       modal.argsDraft = ext.args.join(" ");
       modal.workdirDraft = ext.workdir ?? "";
+      modal.providerPresetDraft = ext.providerPreset ?? "";
+      modal.supportsVisionDraft = Boolean(ext.supportsVision);
+      modal.enableComputerUseDraft = Boolean(ext.enableComputerUse);
+      modal.fetchedModels = [];
       modal.error = undefined;
       render();
     });
@@ -17174,6 +19536,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         command: currentModal.commandDraft.trim(),
         args,
         workdir: currentModal.workdirDraft.trim() || null,
+        providerPreset: currentModal.providerPresetDraft || null,
+        supportsVision: currentModal.supportsVisionDraft,
+        enableComputerUse: currentModal.enableComputerUseDraft,
       });
       if (saved && modal === currentModal) {
         currentModal.editingId = null;
@@ -17184,6 +19549,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         currentModal.commandDraft = "";
         currentModal.argsDraft = "";
         currentModal.workdirDraft = "";
+        currentModal.providerPresetDraft = "";
+        currentModal.supportsVisionDraft = false;
+        currentModal.enableComputerUseDraft = false;
+        currentModal.fetchedModels = [];
       }
     } finally {
       currentModal.saving = false;
@@ -17228,7 +19597,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         }
       });
       input.addEventListener("keydown", async (ev) => {
-        if (ev.key === "Enter" && !ev.isComposing) {
+        if (ev.key === "Enter" && !isImeComposingKeyEvent(ev)) {
           ev.preventDefault();
           document.querySelector<HTMLButtonElement>("#modal-confirm-btn")?.click();
         } else if (ev.key === "Escape") {
@@ -18197,9 +20566,35 @@ function groupModalVisualSignature(s: ManagerSnapshot): string {
 }
 
 async function bootstrap(): Promise<void> {
+  document.addEventListener(
+    "compositionstart",
+    () => {
+      imeComposing = true;
+    },
+    true
+  );
+  const finishComposition = (): void => {
+    if (!imeComposing) return;
+    imeComposing = false;
+    lastCompositionEndMs = Date.now();
+    if (pendingRenderAfterComposition) {
+      pendingRenderAfterComposition = false;
+      queueMicrotask(() => render());
+    }
+  };
+  document.addEventListener("compositionend", finishComposition, true);
+  document.addEventListener("focusout", finishComposition, true);
+
   await listen<ManagerSnapshot>("manager-state-changed", (event) => {
     const prevSnapshot = snapshot;
     const nextSnapshot = event.payload;
+    if (imeComposing) {
+      const ae = document.activeElement;
+      if (!ae || (ae.tagName !== "INPUT" && ae.tagName !== "TEXTAREA")) {
+        imeComposing = false;
+        pendingRenderAfterComposition = false;
+      }
+    }
     if (
       modal.kind === "group" &&
       !modal.saving &&
@@ -18212,6 +20607,54 @@ async function bootstrap(): Promise<void> {
         optimisticSwitching = null;
       }
       return;
+    }
+    if (imeComposing) {
+      snapshot = nextSnapshot;
+      syncViewModeFromSnapshot(snapshot);
+      if (snapshot.activeAccount || !snapshot.switchingAccount) {
+        optimisticSwitching = null;
+      }
+      pendingRenderAfterComposition = true;
+      return;
+    }
+    if (
+      modal.kind === "none" &&
+      document.activeElement?.id === "group-chat-input" &&
+      viewMode === "groups" &&
+      prevSnapshot &&
+      prevSnapshot.activeGroupId &&
+      prevSnapshot.activeGroupId === nextSnapshot.activeGroupId
+    ) {
+      const prevGroup = prevSnapshot.groupChats.find((g) => g.id === prevSnapshot.activeGroupId);
+      const nextGroup = nextSnapshot.groupChats.find((g) => g.id === nextSnapshot.activeGroupId);
+      const groupMetaSame =
+        prevGroup &&
+        nextGroup &&
+        prevGroup.name === nextGroup.name &&
+        prevGroup.members.length === nextGroup.members.length &&
+        (prevGroup.workflowMode ?? "parallel") === (nextGroup.workflowMode ?? "parallel") &&
+        (prevGroup.maxRelayHops ?? 2) === (nextGroup.maxRelayHops ?? 2) &&
+        (prevGroup.crossMemberContext !== false) === (nextGroup.crossMemberContext !== false);
+      const msgContainer = nextGroup
+        ? document.querySelector<HTMLElement>(
+            `.group-messages[data-chat-scroll-key="group:${CSS.escape(nextGroup.id)}"]`
+          )
+        : null;
+      if (groupMetaSame && nextGroup && msgContainer) {
+        saveScrollPosition();
+        snapshot = nextSnapshot;
+        syncViewModeFromSnapshot(snapshot);
+        if (snapshot.activeAccount || !snapshot.switchingAccount) {
+          optimisticSwitching = null;
+        }
+        const memberAliases = computeGroupMemberAliasesForRender(snapshot, nextGroup);
+        msgContainer.innerHTML = renderGroupMessagesHtml(snapshot, nextGroup, memberAliases);
+        bindGroupMessageRegionEvents(snapshot, msgContainer);
+        bindChatMessageScrollTracking();
+        restoreScrollPosition();
+        pendingFullRenderAfterBlur = true;
+        return;
+      }
     }
     saveScrollPosition();
     snapshot = nextSnapshot;
@@ -18323,6 +20766,26 @@ async function bootstrap(): Promise<void> {
     }
   });
 
+  await listen<DesktopControlProgressPayload>("desktop-control-progress", (event) => {
+    const evt = event.payload;
+    desktopControlProgress = evt.active ? evt : null;
+    const existing = document.querySelector<HTMLElement>("#desktop-control-bar");
+    if (evt.active) {
+      if (existing) {
+        const textEl = existing.querySelector<HTMLElement>(".desktop-control-text");
+        if (textEl) {
+          const label = formatDesktopControlLabel(evt);
+          textEl.textContent = label;
+          textEl.title = label;
+        }
+      } else {
+        rerenderPreservingScroll();
+      }
+    } else if (existing) {
+      existing.remove();
+    }
+  });
+
   await listen<UpdateProgressEvent>("update-progress", (event) => {
     const evt = event.payload;
     updateState.progress = evt;
@@ -18404,6 +20867,7 @@ async function bootstrap(): Promise<void> {
         !(modal.kind === "rename" && modal.saving) &&
         !(modal.kind === "group" && modal.saving) &&
         !(modal.kind === "group-knowledge" && modal.saving) &&
+        !(modal.kind === "brain" && modal.saving) &&
         !(modal.kind === "external-agents" && modal.saving) &&
         !(modal.kind === "custom-provider" && modal.saving) &&
         !(modal.kind === "prompt-templates" && modal.saving) &&

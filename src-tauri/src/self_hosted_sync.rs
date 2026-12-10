@@ -89,6 +89,61 @@ pub enum SyncEventPayload {
     #[serde(rename = "deletedAtMs")]
     deleted_at_ms: u64,
   },
+  RemoteHostPresence {
+    #[serde(rename = "deviceId")]
+    device_id: String,
+    #[serde(rename = "deviceName")]
+    device_name: String,
+    platform: String,
+    #[serde(rename = "remoteControlEnabled")]
+    remote_control_enabled: bool,
+    #[serde(default, rename = "hostedAgentIds")]
+    hosted_agent_ids: Vec<String>,
+    #[serde(rename = "updatedAtMs")]
+    updated_at_ms: u64,
+  },
+  RemoteTaskDispatch {
+    #[serde(rename = "targetDeviceId")]
+    target_device_id: String,
+    #[serde(rename = "sourceDeviceId")]
+    source_device_id: String,
+    #[serde(rename = "providerId")]
+    provider_id: ProviderId,
+    #[serde(rename = "accountUuid")]
+    account_uuid: String,
+    #[serde(rename = "userMsgId")]
+    user_msg_id: String,
+    #[serde(rename = "assistantMsgId")]
+    assistant_msg_id: String,
+    content: String,
+    #[serde(default)]
+    attachments: Vec<crate::protocol_client::DirectUploadAttachment>,
+    #[serde(rename = "createdAtMs")]
+    created_at_ms: u64,
+  },
+  RemoteApprovalDecision {
+    #[serde(rename = "targetDeviceId")]
+    target_device_id: String,
+    #[serde(rename = "providerId")]
+    provider_id: ProviderId,
+    #[serde(rename = "accountUuid")]
+    account_uuid: String,
+    #[serde(rename = "msgId")]
+    msg_id: String,
+    #[serde(rename = "approvalId")]
+    approval_id: String,
+    decision: String,
+  },
+  RemoteTaskCancel {
+    #[serde(rename = "targetDeviceId")]
+    target_device_id: String,
+    #[serde(rename = "providerId")]
+    provider_id: ProviderId,
+    #[serde(rename = "accountUuid")]
+    account_uuid: String,
+    #[serde(rename = "msgId")]
+    msg_id: String,
+  },
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -152,7 +207,7 @@ fn parse_error_message(body: &str, fallback: String) -> String {
   fallback
 }
 
-fn default_device_name() -> String {
+pub fn default_device_name() -> String {
   match crate::platform::current_platform_name() {
     "macos" => "Diehao macOS".to_string(),
     "windows" => "Diehao Windows".to_string(),
@@ -168,6 +223,7 @@ pub async fn auth_register_or_login(
   username: &str,
   password: &str,
   invite_code: Option<&str>,
+  device_id: Option<&str>,
   is_register: bool,
 ) -> Result<(String, SelfHostedAuthResult), String> {
   let clean_base = normalize_self_hosted_url(base_url)?;
@@ -189,6 +245,9 @@ pub async fn auth_register_or_login(
     "deviceName": default_device_name(),
     "platform": crate::platform::current_platform_name(),
   });
+  if let Some(did) = device_id.map(str::trim).filter(|s| s.len() >= 8) {
+    body["deviceId"] = Value::String(did.to_string());
+  }
   if is_register {
     if let Some(code) = invite_code.map(str::trim).filter(|s| !s.is_empty()) {
       body["inviteCode"] = Value::String(code.to_string());
@@ -718,10 +777,18 @@ impl SelfHostedRealtimeRuntime {
           st.last_error = None;
         });
         mgr.emit_current_snapshot(&app).await;
+        {
+          let mgr_hb = Arc::clone(&mgr);
+          let app_hb = app.clone();
+          tauri::async_runtime::spawn(async move {
+            mgr_hb.push_local_host_presence(&app_hb).await;
+          });
+        }
 
         let (mut ws_tx, mut ws_rx) = ws_stream.split();
         let mut heartbeat = tokio::time::interval(Duration::from_secs(25));
         heartbeat.tick().await;
+        let mut hb_ticks = 0u64;
 
         loop {
           if rt.generation.load(Ordering::SeqCst) != next_gen {
@@ -737,6 +804,14 @@ impl SelfHostedRealtimeRuntime {
               let ping_msg = json!({ "type": "ping" }).to_string();
               if ws_tx.send(Message::Text(ping_msg.into())).await.is_err() {
                 break;
+              }
+              hb_ticks = hb_ticks.wrapping_add(1);
+              if hb_ticks % 2 == 0 {
+                let mgr_hb = Arc::clone(&mgr);
+                let app_hb = app.clone();
+                tauri::async_runtime::spawn(async move {
+                  mgr_hb.push_local_host_presence(&app_hb).await;
+                });
               }
             }
             msg_opt = ws_rx.next() => {
@@ -896,5 +971,58 @@ mod tests {
       crate::sync_bundle::decrypt_sync_blob_envelope(&env1, "wrong-pass", EVENT_SCOPE_DEFAULT)
         .is_err()
     );
+  }
+
+  #[test]
+  fn remote_control_sync_event_variants_roundtrip() {
+    let variants = vec![
+      SyncEventPayload::RemoteHostPresence {
+        device_id: "dev-mac-1".to_string(),
+        device_name: "Diehao macOS".to_string(),
+        platform: "macos".to_string(),
+        remote_control_enabled: true,
+        hosted_agent_ids: vec!["agent-1".to_string()],
+        updated_at_ms: 123456,
+      },
+      SyncEventPayload::RemoteTaskDispatch {
+        target_device_id: "dev-mac-1".to_string(),
+        source_device_id: "dev-phone-1".to_string(),
+        provider_id: ProviderId::api(),
+        account_uuid: "00000000-0000-4000-8000-000000000b01".to_string(),
+        user_msg_id: "u-1".to_string(),
+        assistant_msg_id: "a-1".to_string(),
+        content: "打开Safari查天气".to_string(),
+        attachments: vec![crate::protocol_client::DirectUploadAttachment {
+          name: "a.png".to_string(),
+          mime_type: "image/png".to_string(),
+          data_base64: "AA==".to_string(),
+          size: 1,
+          local_path: None,
+        }],
+        created_at_ms: 234567,
+      },
+      SyncEventPayload::RemoteApprovalDecision {
+        target_device_id: "dev-mac-1".to_string(),
+        provider_id: ProviderId::api(),
+        account_uuid: "00000000-0000-4000-8000-000000000b01".to_string(),
+        msg_id: "a-1".to_string(),
+        approval_id: "ap-1".to_string(),
+        decision: "allow_once".to_string(),
+      },
+      SyncEventPayload::RemoteTaskCancel {
+        target_device_id: "dev-mac-1".to_string(),
+        provider_id: ProviderId::api(),
+        account_uuid: "00000000-0000-4000-8000-000000000b01".to_string(),
+        msg_id: "a-1".to_string(),
+      },
+    ];
+    for p in variants {
+      let ct = crate::sync_bundle::encrypt_sync_event_json(&p, "pass1234", EVENT_SCOPE_DEFAULT)
+        .expect("encrypt remote event");
+      let dec = decrypt_event_payload(&ct, "pass1234").expect("decrypt remote event");
+      let raw1 = serde_json::to_value(&p).unwrap();
+      let raw2 = serde_json::to_value(&dec).unwrap();
+      assert_eq!(raw1, raw2);
+    }
   }
 }

@@ -1,11 +1,14 @@
 #[cfg(desktop)]
 mod browser_bridge;
+mod desktop_tools;
 mod group_orchestrator;
 mod group_transport;
 #[cfg(all(desktop, target_os = "macos"))]
 mod macos_route_events;
 #[cfg(desktop)]
 mod im_channel;
+#[cfg(desktop)]
+mod mcp_bridge;
 #[cfg(any(desktop, test))]
 mod muse_web_diagnostics;
 mod note_agent;
@@ -33,9 +36,10 @@ use session_manager::{
 };
 use site_adapters::SiteAdaptersSnapshot;
 use storage::{
-  AccountKey, BrowserBridgeStatus, ExternalAgentKind, GroupMemberRole, GroupSharedSkill,
-  GroupWorkflowMode, ImChannelConfig, ImChannelRuntimeStatus, ImWechatQrPollResult,
-  ImWechatQrStartResult, SubscriptionNode,
+  AccountKey, BrowserBridgeStatus, ComputerUseSettings, ExternalAgentKind, GroupMemberRole,
+  GroupSharedSkill, GroupWorkflowMode, ImChannelConfig, ImChannelRuntimeStatus,
+  ImWechatQrPollResult, ImWechatQrStartResult, LocalMcpStatus, McpServerConfig, McpToolTestResult,
+  SubscriptionNode,
 };
 use sync_bundle::{
   CloudSyncConfigQrResult, CloudSyncPushResult, CloudSyncRequestConfig, CloudSyncTestResult,
@@ -738,6 +742,178 @@ async fn pick_download_directory(
   }
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PickedLocalAttachment {
+  name: String,
+  mime_type: String,
+  size: u64,
+  is_binary: bool,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  text_content: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  data_base64: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  preview_data_url: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  local_path: Option<String>,
+}
+
+#[cfg(desktop)]
+fn infer_picked_mime(path: &std::path::Path) -> &'static str {
+  let ext = path
+    .extension()
+    .and_then(|s| s.to_str())
+    .map(|s| s.to_ascii_lowercase())
+    .unwrap_or_default();
+  match ext.as_str() {
+    "png" => "image/png",
+    "jpg" | "jpeg" => "image/jpeg",
+    "webp" => "image/webp",
+    "gif" => "image/gif",
+    "bmp" => "image/bmp",
+    "svg" => "image/svg+xml",
+    "avif" => "image/avif",
+    "heic" => "image/heic",
+    "heif" => "image/heif",
+    "ico" => "image/x-icon",
+    "mp4" | "m4v" => "video/mp4",
+    "webm" => "video/webm",
+    "mov" => "video/quicktime",
+    "mkv" => "video/x-matroska",
+    "avi" => "video/x-msvideo",
+    "mp3" => "audio/mpeg",
+    "wav" => "audio/wav",
+    "ogg" | "opus" => "audio/ogg",
+    "m4a" => "audio/mp4",
+    "flac" => "audio/flac",
+    "aac" => "audio/aac",
+    "pdf" => "application/pdf",
+    "zip" => "application/zip",
+    "7z" => "application/x-7z-compressed",
+    "tar" => "application/x-tar",
+    "gz" | "tgz" => "application/gzip",
+    "json" => "application/json",
+    "md" | "markdown" => "text/markdown",
+    "csv" => "text/csv",
+    "xml" => "application/xml",
+    "html" | "htm" => "text/html",
+    "txt" | "log" | "py" | "rs" | "ts" | "tsx" | "js" | "jsx" | "css" | "sql" | "sh"
+    | "yaml" | "yml" | "toml" | "ini" => "text/plain",
+    _ => "application/octet-stream",
+  }
+}
+
+#[tauri::command]
+async fn pick_local_attachment_files(
+  app: AppHandle,
+  webview: tauri::Webview,
+  max_count: Option<usize>,
+) -> Result<Vec<PickedLocalAttachment>, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以选择附件".to_string());
+  }
+  #[cfg(desktop)]
+  {
+    use base64::Engine as _;
+    use tauri_plugin_dialog::DialogExt;
+
+    let cap = max_count.unwrap_or(6).clamp(1, 6);
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    app
+      .dialog()
+      .file()
+      .set_parent(&webview.window())
+      .pick_files(move |paths| {
+        let _ = sender.send(paths);
+      });
+    let picked = receiver
+      .await
+      .map_err(|_| "无法打开文件选择器".to_string())?;
+    let Some(file_paths) = picked else {
+      return Ok(Vec::new());
+    };
+    const INLINE_UPLOAD_LIMIT: u64 = 20 * 1024 * 1024;
+    let mut out = Vec::new();
+    for fp in file_paths.into_iter().take(cap) {
+      let Ok(path) = fp.into_path() else {
+        continue;
+      };
+      let Ok(meta) = std::fs::metadata(&path) else {
+        continue;
+      };
+      if !meta.is_file() {
+        continue;
+      }
+      let size = meta.len();
+      let name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "file.bin".to_string());
+      let abs_str = path.to_string_lossy().to_string();
+      let mime = infer_picked_mime(&path).to_string();
+      let is_img = mime.starts_with("image/");
+      let is_media = is_img || mime.starts_with("video/") || mime.starts_with("audio/");
+
+      if size > INLINE_UPLOAD_LIMIT {
+        out.push(PickedLocalAttachment {
+          name,
+          mime_type: mime,
+          size,
+          is_binary: true,
+          text_content: None,
+          data_base64: None,
+          preview_data_url: None,
+          local_path: Some(abs_str),
+        });
+        continue;
+      }
+
+      let Ok(bytes) = std::fs::read(&path) else {
+        continue;
+      };
+      if !is_media && bytes.len() <= 60 * 1024 && !bytes.contains(&0) {
+        if let Ok(text) = std::str::from_utf8(&bytes) {
+          out.push(PickedLocalAttachment {
+            name,
+            mime_type: mime,
+            size,
+            is_binary: false,
+            text_content: Some(text.to_string()),
+            data_base64: None,
+            preview_data_url: None,
+            local_path: Some(abs_str),
+          });
+          continue;
+        }
+      }
+      let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+      let preview_data_url = if is_img && bytes.len() <= 12 * 1024 * 1024 {
+        Some(format!("data:{mime};base64,{b64}"))
+      } else {
+        None
+      };
+      out.push(PickedLocalAttachment {
+        name,
+        mime_type: mime,
+        size,
+        is_binary: true,
+        text_content: None,
+        data_base64: Some(b64),
+        preview_data_url,
+        local_path: Some(abs_str),
+      });
+    }
+    Ok(out)
+  }
+  #[cfg(not(desktop))]
+  {
+    let _ = (app, max_count);
+    Err("移动端请使用系统文件选择器".to_string())
+  }
+}
+
 #[tauri::command]
 async fn switch_account(
   app: AppHandle,
@@ -1387,6 +1563,131 @@ async fn get_browser_bridge_status(
       last_error: None,
       extension_dir: None,
     })
+  }
+}
+
+#[tauri::command]
+async fn get_local_mcp_status(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+) -> Result<LocalMcpStatus, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以查看本地 MCP 状态".to_string());
+  }
+  #[cfg(desktop)]
+  {
+    Ok(mgr.get_local_mcp_status())
+  }
+  #[cfg(not(desktop))]
+  {
+    let _ = mgr;
+    Ok(LocalMcpStatus {
+      supported: false,
+      enabled: false,
+      running: false,
+      port: storage::default_local_mcp_port(),
+      token: String::new(),
+      endpoint: String::new(),
+      last_error: None,
+    })
+  }
+}
+
+#[tauri::command]
+async fn update_local_mcp_server(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  enabled: bool,
+  port: u16,
+  regenerate_token: Option<bool>,
+) -> Result<LocalMcpStatus, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以配置本地 MCP Server".to_string());
+  }
+  #[cfg(desktop)]
+  {
+    let (_snap, status) = mgr
+      .update_local_mcp_server(&app, enabled, port, regenerate_token.unwrap_or(false))
+      .await?;
+    Ok(status)
+  }
+  #[cfg(not(desktop))]
+  {
+    let _ = (app, mgr, enabled, port, regenerate_token);
+    Err("本地 MCP Server 仅支持桌面端".to_string())
+  }
+}
+
+#[tauri::command]
+async fn upsert_mcp_server(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  config: McpServerConfig,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以管理 MCP 扩展".to_string());
+  }
+  #[cfg(desktop)]
+  {
+    mgr.upsert_mcp_server(&app, config).await
+  }
+  #[cfg(not(desktop))]
+  {
+    let _ = (app, mgr, config);
+    Err("MCP 扩展仅支持桌面端".to_string())
+  }
+}
+
+#[tauri::command]
+async fn delete_mcp_server(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  id: String,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以管理 MCP 扩展".to_string());
+  }
+  #[cfg(desktop)]
+  {
+    mgr.delete_mcp_server(&app, &id).await
+  }
+  #[cfg(not(desktop))]
+  {
+    let _ = (app, mgr, id);
+    Err("MCP 扩展仅支持桌面端".to_string())
+  }
+}
+
+#[tauri::command]
+async fn test_mcp_server(
+  webview: tauri::Webview,
+  config: McpServerConfig,
+) -> Result<McpToolTestResult, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以测试 MCP 扩展".to_string());
+  }
+  #[cfg(desktop)]
+  {
+    match mcp_bridge::list_server_tools(&config).await {
+      Ok(tools) => Ok(McpToolTestResult {
+        ok: true,
+        tools,
+        error: None,
+      }),
+      Err(err) => Ok(McpToolTestResult {
+        ok: false,
+        tools: Vec::new(),
+        error: Some(err),
+      }),
+    }
+  }
+  #[cfg(not(desktop))]
+  {
+    let _ = config;
+    Err("MCP 扩展仅支持桌面端".to_string())
   }
 }
 
@@ -2078,12 +2379,13 @@ async fn send_group_message(
   target_members: Option<Vec<AccountKey>>,
   auto_channels: Option<Vec<String>>,
   attachments: Option<Vec<crate::protocol_client::DirectUploadAttachment>>,
+  reply_to_id: Option<String>,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
     return Err("仅账号管理页可以发送群聊消息".to_string());
   }
   mgr
-    .send_group_message(&app, group_id, content, target_members, auto_channels, attachments)
+    .send_group_message(&app, group_id, content, target_members, auto_channels, attachments, reply_to_id)
     .await
 }
 
@@ -2228,6 +2530,7 @@ async fn append_group_shared_context(
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 async fn upsert_external_agent(
+  app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
   webview: tauri::Webview,
   id: Option<String>,
@@ -2239,17 +2542,122 @@ async fn upsert_external_agent(
   command: String,
   args: Vec<String>,
   workdir: Option<String>,
+  provider_preset: Option<String>,
+  supports_vision: Option<bool>,
+  enable_computer_use: Option<bool>,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
     return Err("仅账号管理页可以管理 API / CLI 成员".to_string());
   }
+  let res = mgr
+    .upsert_external_agent(
+      id,
+      kind,
+      name,
+      base_url,
+      api_key,
+      model,
+      command,
+      args,
+      workdir,
+      provider_preset,
+      supports_vision,
+      enable_computer_use,
+    )
+    .await?;
+  mgr.push_local_host_presence(&app).await;
+  Ok(res)
+}
+
+#[tauri::command]
+async fn fetch_openai_models(
+  webview: tauri::Webview,
+  base_url: String,
+  api_key: String,
+) -> Result<Vec<String>, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以拉取模型列表".to_string());
+  }
+  group_transport::fetch_openai_models(&base_url, &api_key).await
+}
+
+#[tauri::command]
+async fn check_desktop_control_permissions(
+  webview: tauri::Webview,
+) -> Result<desktop_tools::DesktopPermissionStatus, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以检查桌面控制权限".to_string());
+  }
+  Ok(desktop_tools::check_permissions())
+}
+
+#[tauri::command]
+async fn open_desktop_permission_settings(
+  webview: tauri::Webview,
+  kind: String,
+) -> Result<(), String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以打开权限设置".to_string());
+  }
+  desktop_tools::open_permission_settings(&kind)
+}
+
+#[tauri::command]
+async fn update_computer_use_settings(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  settings: ComputerUseSettings,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以修改桌面控制设置".to_string());
+  }
+  mgr.update_computer_use_settings(&app, settings).await
+}
+
+#[tauri::command]
+async fn stop_desktop_control(
+  app: AppHandle,
+  webview: tauri::Webview,
+) -> Result<(), String> {
+  use tauri::Emitter;
+
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以停止桌面控制".to_string());
+  }
+  desktop_tools::trigger_emergency_stop();
+  let _ = app.emit(
+    "desktop-control-progress",
+    desktop_tools::DesktopControlProgress {
+      active: false,
+      step: 0,
+      max_steps: 0,
+      action: "已手动停止".to_string(),
+      target_name: String::new(),
+    },
+  );
+  Ok(())
+}
+
+#[tauri::command]
+async fn resolve_desktop_approval(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  approval_id: String,
+  decision: String,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以处理桌面控制审批".to_string());
+  }
   mgr
-    .upsert_external_agent(id, kind, name, base_url, api_key, model, command, args, workdir)
+    .resolve_desktop_approval_by_id(&app, &approval_id, &decision)
     .await
 }
 
 #[tauri::command]
 async fn delete_external_agent(
+  app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
   webview: tauri::Webview,
   id: String,
@@ -2257,7 +2665,9 @@ async fn delete_external_agent(
   if webview.label() != "manager" {
     return Err("仅账号管理页可以删除 API / CLI 成员".to_string());
   }
-  mgr.delete_external_agent(id).await
+  let res = mgr.delete_external_agent(id).await?;
+  mgr.push_local_host_presence(&app).await;
+  Ok(res)
 }
 
 #[tauri::command]
@@ -2268,12 +2678,13 @@ async fn update_group_workflow(
   workflow_mode: GroupWorkflowMode,
   max_relay_hops: u8,
   commander: Option<AccountKey>,
+  cross_member_context: Option<bool>,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
     return Err("仅账号管理页可以修改协作模式".to_string());
   }
   mgr
-    .update_group_workflow(group_id, workflow_mode, max_relay_hops, commander)
+    .update_group_workflow(group_id, workflow_mode, max_relay_hops, commander, cross_member_context)
     .await
 }
 
@@ -2519,6 +2930,7 @@ pub fn run() {
           toggle: toggle_item,
           quit: quit_item,
         });
+        SessionManager::register_desktop_stop_shortcut(app.handle());
 
         let main_window_builder = tauri::window::WindowBuilder::new(app, "main")
           .title(APP_TITLE)
@@ -2753,6 +3165,18 @@ pub fn run() {
       append_group_shared_context,
       upsert_external_agent,
       delete_external_agent,
+      fetch_openai_models,
+      check_desktop_control_permissions,
+      open_desktop_permission_settings,
+      update_computer_use_settings,
+      stop_desktop_control,
+      resolve_desktop_approval,
+      get_local_mcp_status,
+      update_local_mcp_server,
+      upsert_mcp_server,
+      delete_mcp_server,
+      test_mcp_server,
+      pick_local_attachment_files,
       update_group_workflow,
       reset_group_thread_binding,
       get_site_adapters,

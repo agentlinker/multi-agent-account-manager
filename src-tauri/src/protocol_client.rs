@@ -14,9 +14,12 @@ static PROTOCOL_CLIENT_CACHE: OnceLock<Mutex<HashMap<(String, u64), reqwest::Cli
 pub struct DirectUploadAttachment {
   pub name: String,
   pub mime_type: String,
+  #[serde(default)]
   pub data_base64: String,
   #[serde(default)]
   pub size: usize,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub local_path: Option<String>,
 }
 
 #[derive(Debug)]
@@ -155,7 +158,7 @@ fn has_any_ext(s: &str, exts: &[&str]) -> bool {
 }
 
 const IMAGE_EXTS: &[&str] = &[
-  ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".svg", ".avif", ".heic", ".ico",
+  ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".svg", ".avif", ".heic", ".heif", ".ico",
 ];
 const VIDEO_EXTS: &[&str] = &[".mp4", ".webm", ".mov", ".m4v", ".mkv", ".avi"];
 const AUDIO_EXTS: &[&str] = &[".mp3", ".wav", ".ogg", ".m4a", ".aac", ".flac", ".opus"];
@@ -164,7 +167,9 @@ const DOC_EXTS: &[&str] = &[
   ".tsv", ".json", ".xml", ".yaml", ".yml", ".log", ".html", ".htm", ".py", ".rs", ".ts", ".js",
   ".tsx", ".jsx", ".css", ".sql", ".sh", ".toml", ".ini", ".conf", ".rtf",
 ];
-const ARCHIVE_EXTS: &[&str] = &[".zip", ".tar", ".gz", ".tgz", ".7z", ".rar"];
+const ARCHIVE_EXTS: &[&str] = &[
+  ".zip", ".tar", ".gz", ".tgz", ".7z", ".rar", ".dmg", ".exe", ".apk", ".ipa",
+];
 
 pub fn classify_media_kind(url: &str, mime: Option<&str>, name: Option<&str>) -> &'static str {
   if let Some(m) = mime.map(str::trim).filter(|s| !s.is_empty()) {
