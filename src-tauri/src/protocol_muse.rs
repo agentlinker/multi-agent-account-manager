@@ -1,7 +1,7 @@
 use crate::protocol_client::{
   build_fresh_protocol_http_client, build_protocol_http_client, classify_media_kind,
   evict_protocol_http_client, fetch_media_as_data_url, format_reqwest_error,
-  DirectUploadAttachment, ProtocolOutcome, ProtocolReply,
+  DirectUploadAttachment, ProtocolOutcome, ProtocolReply, SubmissionCheckpoint,
 };
 use crate::storage::{
   DirectApprovalOption, DirectApprovalRequest, GroupMediaAttachment, QuotaDetail,
@@ -24,6 +24,11 @@ const DEFAULT_MUSE_SUB_ACTION_ID: &str = "40e0249eeae158685b6a8d0c3b203f53dd4f2c
 const NOISE_PATTERN: &str = "Noise_XX_25519_AESGCM_SHA256";
 const MAX_NOISE_CHUNK: usize = 60_000;
 const MUSE_FS_CHUNK_BYTES: usize = 262_144;
+const MUSE_INLINE_SINGLE_IMAGE_MAX: usize = 2 * 1024 * 1024;
+const MUSE_INLINE_TOTAL_IMAGE_MAX: usize = 3 * 1024 * 1024;
+const MUSE_SINGLE_WRITE_FALLBACK_MAX: usize = 8 * 1024 * 1024;
+#[cfg(desktop)]
+const MUSE_MAX_LOCAL_STREAM_BYTES: u64 = 200 * 1024 * 1024;
 const CREDS_CACHE_TTL: Duration = Duration::from_secs(240);
 const SERVICE_DAEMON: u64 = 0;
 const SERVICE_SENTINEL: u64 = 1;
@@ -1757,24 +1762,257 @@ async fn send_muse_fs_write(
     .await
 }
 
+async fn upload_muse_chunked_bytes(
+  conn: &mut MuseNoiseConn,
+  rel_path: &str,
+  filename: &str,
+  raw_bytes: &[u8],
+) -> Result<(), String> {
+  let mut write_path = format!("/{rel_path}");
+  if raw_bytes.is_empty() {
+    let (mut st, mut resp) = send_muse_fs_write(
+      conn,
+      &write_path,
+      "",
+      true,
+      false,
+      true,
+      Duration::from_secs(20),
+    )
+    .await?;
+    if st == 400 {
+      let (retry_st, retry_resp) = send_muse_fs_write(
+        conn,
+        rel_path,
+        "",
+        true,
+        false,
+        true,
+        Duration::from_secs(20),
+      )
+      .await?;
+      st = retry_st;
+      resp = retry_resp;
+    }
+    if !(200..300).contains(&st) {
+      let detail = format_muse_fs_error_detail(&resp);
+      return Err(if detail.is_empty() {
+        format!("Muse 写入空文件「{filename}」返回 HTTP {st}")
+      } else {
+        format!("Muse 写入空文件「{filename}」返回 HTTP {st}: {detail}")
+      });
+    }
+    return Ok(());
+  }
+
+  let mut need_single_write_fallback = false;
+  let mut last_append_err: Option<(u64, Value)> = None;
+  for (c_idx, chunk) in raw_bytes.chunks(MUSE_FS_CHUNK_BYTES).enumerate() {
+    let chunk_b64 = base64::engine::general_purpose::STANDARD.encode(chunk);
+    let (mut st, mut resp) = send_muse_fs_write(
+      conn,
+      &write_path,
+      &chunk_b64,
+      c_idx == 0,
+      c_idx > 0,
+      c_idx == 0,
+      Duration::from_secs(30),
+    )
+    .await?;
+    if st == 400 && c_idx == 0 && write_path != rel_path {
+      let (retry_st, retry_resp) = send_muse_fs_write(
+        conn,
+        rel_path,
+        &chunk_b64,
+        true,
+        false,
+        true,
+        Duration::from_secs(30),
+      )
+      .await?;
+      if (200..300).contains(&retry_st) {
+        write_path = rel_path.to_string();
+      }
+      st = retry_st;
+      resp = retry_resp;
+    }
+    if st == 400 && c_idx > 0 {
+      last_append_err = Some((st, resp));
+      need_single_write_fallback = true;
+      break;
+    }
+    if !(200..300).contains(&st) {
+      let detail = format_muse_fs_error_detail(&resp);
+      return Err(if detail.is_empty() {
+        format!("Muse 分片上传「{filename}」返回 HTTP {st}")
+      } else {
+        format!("Muse 分片上传「{filename}」返回 HTTP {st}: {detail}")
+      });
+    }
+  }
+  if need_single_write_fallback {
+    if raw_bytes.len() > MUSE_SINGLE_WRITE_FALLBACK_MAX {
+      let (st, resp) = last_append_err.unwrap_or((400, Value::Null));
+      let detail = format_muse_fs_error_detail(&resp);
+      return Err(if detail.is_empty() {
+        format!("Muse 分片追加上传「{filename}」返回 HTTP {st}")
+      } else {
+        format!("Muse 分片追加上传「{filename}」返回 HTTP {st}: {detail}")
+      });
+    }
+    let full_b64 = base64::engine::general_purpose::STANDARD.encode(raw_bytes);
+    let (mut st, mut resp) = send_muse_fs_write(
+      conn,
+      &write_path,
+      &full_b64,
+      true,
+      false,
+      true,
+      Duration::from_secs(45),
+    )
+    .await?;
+    if st == 400 && write_path != rel_path {
+      let (retry_st, retry_resp) = send_muse_fs_write(
+        conn,
+        rel_path,
+        &full_b64,
+        true,
+        false,
+        true,
+        Duration::from_secs(45),
+      )
+      .await?;
+      st = retry_st;
+      resp = retry_resp;
+    }
+    if !(200..300).contains(&st) {
+      let detail = format_muse_fs_error_detail(&resp);
+      return Err(if detail.is_empty() {
+        format!("Muse 上传「{filename}」返回 HTTP {st}")
+      } else {
+        format!("Muse 上传「{filename}」返回 HTTP {st}: {detail}")
+      });
+    }
+  }
+  Ok(())
+}
+
+#[cfg(desktop)]
+async fn upload_muse_local_file(
+  conn: &mut MuseNoiseConn,
+  rel_path: &str,
+  filename: &str,
+  local_path: &str,
+) -> Result<(), String> {
+  use std::io::Read as _;
+  let meta = std::fs::metadata(local_path)
+    .map_err(|e| format!("无法读取本地附件「{filename}」: {e}"))?;
+  if !meta.is_file() {
+    return Err(format!("本地附件「{filename}」不是普通文件"));
+  }
+  if meta.len() > MUSE_MAX_LOCAL_STREAM_BYTES {
+    return Err(format!("本地附件「{filename}」超过 200MB 上传上限"));
+  }
+  if meta.len() == 0 {
+    return upload_muse_chunked_bytes(conn, rel_path, filename, &[]).await;
+  }
+  let mut file = std::fs::File::open(local_path)
+    .map_err(|e| format!("打开本地附件「{filename}」失败: {e}"))?;
+  let mut write_path = format!("/{rel_path}");
+  let mut buf = vec![0u8; MUSE_FS_CHUNK_BYTES];
+  let mut c_idx = 0usize;
+  loop {
+    let n = file
+      .read(&mut buf)
+      .map_err(|e| format!("读取本地附件「{filename}」失败: {e}"))?;
+    if n == 0 {
+      break;
+    }
+    let chunk_b64 = base64::engine::general_purpose::STANDARD.encode(&buf[..n]);
+    let (mut st, mut resp) = send_muse_fs_write(
+      conn,
+      &write_path,
+      &chunk_b64,
+      c_idx == 0,
+      c_idx > 0,
+      c_idx == 0,
+      Duration::from_secs(30),
+    )
+    .await?;
+    if st == 400 && c_idx == 0 && write_path != rel_path {
+      let (retry_st, retry_resp) = send_muse_fs_write(
+        conn,
+        rel_path,
+        &chunk_b64,
+        true,
+        false,
+        true,
+        Duration::from_secs(30),
+      )
+      .await?;
+      if (200..300).contains(&retry_st) {
+        write_path = rel_path.to_string();
+      }
+      st = retry_st;
+      resp = retry_resp;
+    }
+    if !(200..300).contains(&st) {
+      let detail = format_muse_fs_error_detail(&resp);
+      return Err(if detail.is_empty() {
+        format!("Muse 分片上传本地大文件「{filename}」返回 HTTP {st}")
+      } else {
+        format!("Muse 分片上传本地大文件「{filename}」返回 HTTP {st}: {detail}")
+      });
+    }
+    c_idx += 1;
+  }
+  Ok(())
+}
+
 async fn upload_muse_attachments(
   conn: &mut MuseNoiseConn,
   attachments: &[DirectUploadAttachment],
 ) -> Result<Vec<Value>, String> {
   let mut items = Vec::with_capacity(attachments.len());
+  let mut inline_image_bytes: usize = 0;
   for (idx, att) in attachments.iter().enumerate() {
-    if att.data_base64.trim().is_empty() && att.local_path.is_some() {
-      continue;
-    }
-    let raw_bytes = base64::engine::general_purpose::STANDARD
-      .decode(att.data_base64.trim())
-      .map_err(|e| format!("解码附件「{}」失败: {e}", att.name))?;
     let mime = if att.mime_type.trim().is_empty() {
       "application/octet-stream"
     } else {
       att.mime_type.trim()
     };
-    if mime.starts_with("image/") && raw_bytes.len() <= 4 * 1024 * 1024 {
+    let rel_path = build_muse_upload_rel_path(&att.name, idx);
+
+    if att.data_base64.trim().is_empty() {
+      if let Some(local_p) = att.local_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        #[cfg(desktop)]
+        {
+          upload_muse_local_file(conn, &rel_path, &att.name, local_p).await?;
+          items.push(serde_json::json!({
+            "type": "file_ref",
+            "mime_type": mime,
+            "path": rel_path,
+            "filename": att.name,
+          }));
+          continue;
+        }
+        #[cfg(not(desktop))]
+        {
+          let _ = local_p;
+          return Err(format!("移动端无法直接读取本地路径附件「{}」", att.name));
+        }
+      }
+    }
+
+    let raw_bytes = base64::engine::general_purpose::STANDARD
+      .decode(att.data_base64.trim())
+      .map_err(|e| format!("解码附件「{}」失败: {e}", att.name))?;
+    if mime.starts_with("image/")
+      && !raw_bytes.is_empty()
+      && raw_bytes.len() <= MUSE_INLINE_SINGLE_IMAGE_MAX
+      && inline_image_bytes.saturating_add(raw_bytes.len()) <= MUSE_INLINE_TOTAL_IMAGE_MAX
+    {
+      inline_image_bytes = inline_image_bytes.saturating_add(raw_bytes.len());
       items.push(serde_json::json!({
         "type": "image",
         "mime_type": mime,
@@ -1784,120 +2022,7 @@ async fn upload_muse_attachments(
       continue;
     }
 
-    let rel_path = build_muse_upload_rel_path(&att.name, idx);
-    let mut write_path = format!("/{rel_path}");
-    if raw_bytes.is_empty() {
-      let (mut st, mut resp) = send_muse_fs_write(
-        conn,
-        &write_path,
-        "",
-        true,
-        false,
-        true,
-        Duration::from_secs(20),
-      )
-      .await?;
-      if st == 400 {
-        let (retry_st, retry_resp) = send_muse_fs_write(
-          conn,
-          &rel_path,
-          "",
-          true,
-          false,
-          true,
-          Duration::from_secs(20),
-        )
-        .await?;
-        st = retry_st;
-        resp = retry_resp;
-      }
-      if !(200..300).contains(&st) {
-        let detail = format_muse_fs_error_detail(&resp);
-        return Err(if detail.is_empty() {
-          format!("Muse 写入空文件返回 HTTP {st}")
-        } else {
-          format!("Muse 写入空文件返回 HTTP {st}: {detail}")
-        });
-      }
-    } else {
-      let mut need_single_write_fallback = false;
-      for (c_idx, chunk) in raw_bytes.chunks(MUSE_FS_CHUNK_BYTES).enumerate() {
-        let chunk_b64 = base64::engine::general_purpose::STANDARD.encode(chunk);
-        let (mut st, mut resp) = send_muse_fs_write(
-          conn,
-          &write_path,
-          &chunk_b64,
-          c_idx == 0,
-          c_idx > 0,
-          c_idx == 0,
-          Duration::from_secs(30),
-        )
-        .await?;
-        if st == 400 && c_idx == 0 && write_path != rel_path {
-          let (retry_st, retry_resp) = send_muse_fs_write(
-            conn,
-            &rel_path,
-            &chunk_b64,
-            true,
-            false,
-            true,
-            Duration::from_secs(30),
-          )
-          .await?;
-          if (200..300).contains(&retry_st) {
-            write_path = rel_path.clone();
-          }
-          st = retry_st;
-          resp = retry_resp;
-        }
-        if st == 400 && c_idx > 0 {
-          need_single_write_fallback = true;
-          break;
-        }
-        if !(200..300).contains(&st) {
-          let detail = format_muse_fs_error_detail(&resp);
-          return Err(if detail.is_empty() {
-            format!("Muse 分片上传「{}」返回 HTTP {st}", att.name)
-          } else {
-            format!("Muse 分片上传「{}」返回 HTTP {st}: {detail}", att.name)
-          });
-        }
-      }
-      if need_single_write_fallback {
-        let (mut st, mut resp) = send_muse_fs_write(
-          conn,
-          &write_path,
-          att.data_base64.trim(),
-          true,
-          false,
-          true,
-          Duration::from_secs(45),
-        )
-        .await?;
-        if st == 400 && write_path != rel_path {
-          let (retry_st, retry_resp) = send_muse_fs_write(
-            conn,
-            &rel_path,
-            att.data_base64.trim(),
-            true,
-            false,
-            true,
-            Duration::from_secs(45),
-          )
-          .await?;
-          st = retry_st;
-          resp = retry_resp;
-        }
-        if !(200..300).contains(&st) {
-          let detail = format_muse_fs_error_detail(&resp);
-          return Err(if detail.is_empty() {
-            format!("Muse 分片上传「{}」返回 HTTP {st}", att.name)
-          } else {
-            format!("Muse 分片上传「{}」返回 HTTP {st}: {detail}", att.name)
-          });
-        }
-      }
-    }
+    upload_muse_chunked_bytes(conn, &rel_path, &att.name, &raw_bytes).await?;
 
     items.push(serde_json::json!({
       "type": "file_ref",
@@ -4337,6 +4462,8 @@ async fn stream_muse_reply(
     last_status_sig: None,
     had_progress_event: false,
   };
+  let mut chat_stream_err_status: Option<u64> = None;
+  let mut chat_stream_err_body: Vec<u8> = Vec::new();
 
   while tokio::time::Instant::now() < idle_deadline && tokio::time::Instant::now() < hard_deadline {
     if let Some(res) = drain_muse_queued_sub_lines(
@@ -4577,10 +4704,33 @@ async fn stream_muse_reply(
     match ev {
       MuseStreamEvent::Response {
         stream_id,
+        status,
         body,
         end_body,
-        ..
       } => {
+        if chat_stream_id == Some(stream_id) && !(200..300).contains(&status) {
+          chat_stream_err_status = Some(status);
+          chat_stream_err_body.extend_from_slice(&body);
+          if end_body {
+            let detail = serde_json::from_slice::<Value>(&chat_stream_err_body)
+              .map(|v| format_muse_fs_error_detail(&v))
+              .unwrap_or_else(|_| {
+                String::from_utf8_lossy(&chat_stream_err_body)
+                  .split_whitespace()
+                  .collect::<Vec<_>>()
+                  .join(" ")
+                  .chars()
+                  .take(180)
+                  .collect()
+              });
+            return ProtocolOutcome::FallbackWebView(if detail.is_empty() {
+              format!("Muse chat.stream 返回 HTTP {status}")
+            } else {
+              format!("Muse chat.stream 返回 HTTP {status}: {detail}")
+            });
+          }
+          continue;
+        }
         if chat_stream_id == Some(stream_id) && end_body {
           state.chat_stream_ended = true;
           if state.saw_message_done
@@ -4599,6 +4749,30 @@ async fn stream_muse_reply(
         data,
         end_body,
       } => {
+        if chat_stream_id == Some(stream_id) {
+          if let Some(status) = chat_stream_err_status {
+            chat_stream_err_body.extend_from_slice(&data);
+            if end_body {
+              let detail = serde_json::from_slice::<Value>(&chat_stream_err_body)
+                .map(|v| format_muse_fs_error_detail(&v))
+                .unwrap_or_else(|_| {
+                  String::from_utf8_lossy(&chat_stream_err_body)
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .chars()
+                    .take(180)
+                    .collect()
+                });
+              return ProtocolOutcome::FallbackWebView(if detail.is_empty() {
+                format!("Muse chat.stream 返回 HTTP {status}")
+              } else {
+                format!("Muse chat.stream 返回 HTTP {status}: {detail}")
+              });
+            }
+            continue;
+          }
+        }
         if chat_stream_id == Some(stream_id) && end_body {
           state.chat_stream_ended = true;
           if state.saw_message_done
@@ -4612,9 +4786,21 @@ async fn stream_muse_reply(
         }
         conn.push_sub_bytes(&data);
       }
-      MuseStreamEvent::Reset { stream_id, .. } => {
+      MuseStreamEvent::Reset {
+        stream_id,
+        code,
+        reason,
+      } => {
         if chat_stream_id == Some(stream_id) {
           state.chat_stream_ended = true;
+          if state.reply_text.trim().is_empty() && state.media.is_empty() && !state.saw_message_done {
+            let trimmed_reason = reason.trim();
+            return ProtocolOutcome::FallbackWebView(if trimmed_reason.is_empty() {
+              format!("Muse chat.stream 重置({code})")
+            } else {
+              format!("Muse chat.stream 重置({code}): {trimmed_reason}")
+            });
+          }
           if state.saw_message_done
             && state.active_subagent_count == 0
             && !is_muse_waiting_activity(&state.last_activity_code)
@@ -4705,6 +4891,7 @@ pub async fn send_and_stream_reply(
     attachments,
     progress_tx,
     None,
+    None,
   )
   .await
 }
@@ -4716,6 +4903,7 @@ pub async fn send_and_stream_reply_with_auto_approve(
   attachments: &[DirectUploadAttachment],
   progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
   auto_approve: Option<&MuseInlineAutoApprove<'_>>,
+  checkpoint: Option<SubmissionCheckpoint<'_, bool>>,
 ) -> ProtocolOutcome<ProtocolReply> {
   if cookie_header.trim().is_empty() {
     return ProtocolOutcome::NeedsAuth("缺少 Muse 登录 Cookie".to_string());
@@ -4748,8 +4936,13 @@ pub async fn send_and_stream_reply_with_auto_approve(
       Err(e) => return ProtocolOutcome::FallbackWebView(e),
     }
   };
-  if !prompt.trim().is_empty() || items.is_empty() {
-    items.push(serde_json::json!({ "type": "text", "text": prompt }));
+  let effective_prompt = if prompt.trim().is_empty() && !items.is_empty() {
+    "请查看并处理我上传的附件。"
+  } else {
+    prompt
+  };
+  if !effective_prompt.trim().is_empty() || items.is_empty() {
+    items.push(serde_json::json!({ "type": "text", "text": effective_prompt }));
   }
 
   let node_id = Uuid::new_v4().hyphenated().to_string();
@@ -4760,6 +4953,11 @@ pub async fn send_and_stream_reply_with_auto_approve(
   })
   .to_string();
   let stream_sid = conn.alloc_stream_id();
+  if let Some(checkpoint) = checkpoint {
+    if let Err(error) = checkpoint(true).await {
+      return ProtocolOutcome::FallbackWebView(error);
+    }
+  }
   if let Err(e) = conn
     .send_request_with_id(stream_sid, SERVICE_DAEMON, "POST", "/chat/stream", chat_body.as_bytes())
     .await

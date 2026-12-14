@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
+mod database;
+pub use database::{AccountStorage, MessageWrites};
 pub const STORE_VERSION: u32 = 2;
 
 fn default_true() -> bool {
@@ -1023,6 +1025,74 @@ pub struct AiNoteActionRecord {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct GroupAttachment {
+  pub filename: String,
+  pub mime_type: String,
+  pub content: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupTaskKind {
+  #[default]
+  Reply,
+  A2aRelay,
+  CommanderPlan,
+  CommanderWorker,
+  CommanderSummary,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupReplyTask {
+  pub user_msg_id: String,
+  pub prompt: String,
+  #[serde(default)]
+  pub kind: GroupTaskKind,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub instruction: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub fallback_instruction: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub attachment: Option<GroupAttachment>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub dot_receipt: Option<crate::protocol_dot::DotFollowupMeta>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub submitted_prompt: Option<String>,
+  #[serde(default)]
+  pub submission_unconfirmed: bool,
+  #[serde(default)]
+  pub await_dispatch: bool,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub commander_round_limit: Option<u8>,
+  #[serde(default)]
+  pub has_dispatch: bool,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub worker_label: Option<(String, String)>,
+}
+
+impl GroupReplyTask {
+  pub fn new(user_msg_id: &str, prompt: &str, kind: GroupTaskKind) -> Self {
+    Self {
+      user_msg_id: user_msg_id.to_string(),
+      prompt: prompt.to_string(),
+      kind,
+      instruction: None,
+      fallback_instruction: None,
+      attachment: None,
+      dot_receipt: None,
+      submitted_prompt: None,
+      submission_unconfirmed: false,
+      await_dispatch: false,
+      commander_round_limit: None,
+      has_dispatch: false,
+      worker_label: None,
+    }
+  }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct GroupChatMessage {
   pub id: String,
   pub role: String,
@@ -1056,6 +1126,8 @@ pub struct GroupChatMessage {
   pub note_actions: Vec<AiNoteActionRecord>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub reply_to_id: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub task: Option<Box<GroupReplyTask>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1193,7 +1265,7 @@ pub struct CueDirectChatRecord {
   pub messages: Vec<GroupChatMessage>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AccountsStoreFile {
   pub version: u32,
@@ -1238,6 +1310,7 @@ impl Default for AccountsStoreFile {
 }
 
 pub struct LoadedAccountsStore {
+  pub storage: AccountStorage,
   pub store: AccountsStoreFile,
   pub conflicts: Vec<ConflictItem>,
   pub startup_notice: Option<String>,
@@ -1351,7 +1424,8 @@ fn parse_key_or_legacy_muse(val: &Value) -> Option<AccountKey> {
   Some(AccountKey { provider_id, uuid })
 }
 
-fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> {
+fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(AccountsStoreFile, bool), String> {
+  let root = root.borrow();
   let obj = root
     .as_object()
     .ok_or_else(|| "accounts.json 根节点不是对象".to_string())?;
@@ -2378,10 +2452,17 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
             .and_then(|v| v.as_str())
             .map(|s| s.to_string())
             .filter(|s| !s.is_empty());
+          let mut task = msg_obj
+            .get("task")
+            .and_then(|value| serde_json::from_value::<Box<GroupReplyTask>>(value.clone()).ok());
           let status = match raw_status {
             GroupReplyStatus::Queued | GroupReplyStatus::Sending | GroupReplyStatus::Streaming => {
               dirty = true;
-              if content.trim().is_empty() {
+              if let Some(task) = task.as_mut() {
+                task.submission_unconfirmed |= raw_status == GroupReplyStatus::Streaming;
+                error.get_or_insert_with(|| "上次应用退出时未完成生成".to_string());
+                GroupReplyStatus::Error
+              } else if content.trim().is_empty() {
                 error.get_or_insert_with(|| "上次应用退出时未完成生成".to_string());
                 GroupReplyStatus::Error
               } else {
@@ -2487,15 +2568,10 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
             remote_id,
             note_actions,
             reply_to_id,
+            task,
           });
         }
       }
-      if messages.len() > 120 {
-        let excess = messages.len() - 120;
-        messages.drain(..excess);
-        dirty = true;
-      }
-
       let shared_context: String = item_obj
         .get("sharedContext")
         .or_else(|| item_obj.get("shared_context"))
@@ -2748,11 +2824,6 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         msg.status = GroupReplyStatus::Error;
       }
     }
-    if chat.messages.len() > 80 {
-      let excess = chat.messages.len() - 80;
-      chat.messages.drain(..excess);
-      dirty = true;
-    }
     for topic in &mut chat.archived_topics {
       for msg in &mut topic.messages {
         if matches!(
@@ -2854,73 +2925,88 @@ pub fn save_store_atomic(path: &Path, store: &AccountsStoreFile) -> Result<(), S
   })
 }
 
-pub fn load_or_migrate_store(path: &Path) -> LoadedAccountsStore {
-  if !path.exists() {
-    return LoadedAccountsStore {
-      store: AccountsStoreFile::default(),
-      conflicts: Vec::new(),
-      startup_notice: None,
+fn read_legacy(path: &Path) -> Result<AccountsStoreFile, String> {
+  let bytes = fs::read(path).map_err(|error| format!("读取旧账号文件失败：{error}"))?;
+  let raw: Value = serde_json::from_slice(&bytes).map_err(|error| format!("旧账号文件格式错误：{error}"))?;
+  drop(bytes);
+  let version = raw.get("version").map_or(Some(1), Value::as_u64)
+    .ok_or_else(|| "旧账号文件版本无效".to_string())?;
+  if version > u64::from(STORE_VERSION) || !raw.get("accounts").is_some_and(Value::is_array) {
+    return Err("旧账号文件版本或账号列表无效".to_string());
+  }
+  let uses_legacy_keys = |value: &Value| value.as_object().is_some_and(|obj| {
+    obj.keys().any(|name| name.contains('_'))
+  });
+  if version == u64::from(STORE_VERSION) && !uses_legacy_keys(&raw)
+    && !raw.get("settings").is_some_and(uses_legacy_keys)
+    && !raw["accounts"].as_array().is_some_and(|items| items.iter().any(uses_legacy_keys))
+    && raw.get("lastOpened").is_none()
+  {
+    if let Ok(store) = AccountsStoreFile::deserialize(&raw) {
+      if store.accounts.iter().all(|account| {
+        normalize_uuid(&account.uuid).as_ref() == Some(&account.uuid)
+          && ProviderId::parse(account.provider_id.as_str()).as_ref() == Some(&account.provider_id)
+      }) {
+        validate_legacy_counts(&raw, &store)?;
+        return Ok(store);
+      }
+    }
+  }
+  let (store, _) = migrate_from_value(&raw)?;
+  validate_legacy_counts(&raw, &store)?;
+  Ok(store)
+}
+
+fn validate_legacy_counts(raw: &Value, store: &AccountsStoreFile) -> Result<(), String> {
+  fn checked<'a>(raw: &'a Value, field: &str, alias: &str, count: usize) -> Result<&'a [Value], String> {
+    let Some(records) = raw.get(field).or_else(|| raw.get(alias)) else {
+      return Ok(&[]);
     };
+    records.as_array().filter(|items| items.len() == count).map(Vec::as_slice)
+      .ok_or_else(|| format!("旧数据 {field} 条数校验失败"))
   }
 
-  let raw = match fs::read_to_string(path) {
-    Ok(content) => content,
-    Err(err) => {
-      return LoadedAccountsStore {
-        store: AccountsStoreFile::default(),
-        conflicts: Vec::new(),
-        startup_notice: Some(format!("读取 accounts.json 失败，已回退管理页: {err}")),
-      };
+  for (field, alias, count) in [
+    ("accounts", "accounts", store.accounts.len()),
+    ("externalAgents", "external_agents", store.external_agents.len()),
+    ("customProviders", "custom_providers", store.custom_providers.len()),
+    ("notes", "notes", store.notes.len()),
+    ("promptTemplates", "prompt_templates", store.prompt_templates.len()),
+  ] {
+    checked(raw, field, alias, count)?;
+  }
+  let groups = checked(raw, "groupChats", "group_chats", store.group_chats.len())?;
+  for (item, group) in groups.iter().zip(&store.group_chats) {
+    let messages = checked(item, "messages", "messages", group.messages.len())?;
+    for (entry, message) in messages.iter().zip(&group.messages) {
+      if entry.get("task").is_some_and(|task| !task.is_null()) && message.task.is_none() {
+        return Err("旧数据群聊任务校验失败".to_string());
+      }
     }
-  };
-
-  let parsed: Value = match serde_json::from_str(&raw) {
-    Ok(v) => v,
-    Err(_) => {
-      return LoadedAccountsStore {
-        store: AccountsStoreFile::default(),
-        conflicts: Vec::new(),
-        startup_notice: Some("本地 accounts.json 配置损坏，已回退管理页".to_string()),
-      };
+  }
+  let chats = checked(raw, "cueDirectChats", "cue_direct_chats", store.cue_direct_chats.len())?;
+  for (item, chat) in chats.iter().zip(&store.cue_direct_chats) {
+    checked(item, "messages", "messages", chat.messages.len())?;
+    let topics = checked(item, "archivedTopics", "archived_topics", chat.archived_topics.len())?;
+    for (entry, topic) in topics.iter().zip(&chat.archived_topics) {
+      checked(entry, "messages", "messages", topic.messages.len())?;
     }
-  };
+  }
+  let pools = checked(raw, "proxyPools", "proxy_pools", store.proxy_pools.len())?;
+  for (item, pool) in pools.iter().zip(&store.proxy_pools) {
+    checked(item, "subscriptionNodes", "subscription_nodes", pool.subscription_nodes.len())?;
+  }
+  Ok(())
+}
 
-  let (mut store, migrated) = match migrate_from_value(parsed) {
-    Ok(res) => res,
-    Err(reason) => {
-      return LoadedAccountsStore {
-        store: AccountsStoreFile::default(),
-        conflicts: Vec::new(),
-        startup_notice: Some(format!("解析 accounts.json 失败（{reason}），已回退管理页")),
-      };
-    }
-  };
-
+pub fn load_or_migrate_store(path: &Path) -> LoadedAccountsStore {
+  let (storage, mut store, mut startup_notice) = AccountStorage::open(path);
   let conflicts = detect_conflicts(&store.accounts);
   if !conflicts.is_empty() {
     store.last_committed = None;
-    return LoadedAccountsStore {
-      store,
-      conflicts,
-      startup_notice: Some("检测到账号 UUID 归属冲突，已停留在管理页等待处理".to_string()),
-    };
+    startup_notice = Some("检测到账号 UUID 归属冲突，已停留在管理页等待处理".to_string());
   }
-
-  if migrated {
-    if let Err(err) = save_store_atomic(path, &store) {
-      return LoadedAccountsStore {
-        store,
-        conflicts: Vec::new(),
-        startup_notice: Some(format!("旧版 Muse 配置原子迁移写盘失败: {err}")),
-      };
-    }
-  }
-
-  LoadedAccountsStore {
-    store,
-    conflicts: Vec::new(),
-    startup_notice: None,
-  }
+  LoadedAccountsStore { storage, store, conflicts, startup_notice }
 }
 
 #[cfg(test)]

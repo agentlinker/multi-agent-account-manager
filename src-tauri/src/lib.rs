@@ -1,6 +1,7 @@
 #[cfg(desktop)]
 mod browser_bridge;
 mod desktop_tools;
+mod extensions;
 mod group_orchestrator;
 mod group_transport;
 #[cfg(all(desktop, target_os = "macos"))]
@@ -36,8 +37,8 @@ use session_manager::{
 };
 use site_adapters::SiteAdaptersSnapshot;
 use storage::{
-  AccountKey, BrowserBridgeStatus, ComputerUseSettings, ExternalAgentKind, GroupMemberRole,
-  GroupSharedSkill, GroupWorkflowMode, ImChannelConfig, ImChannelRuntimeStatus,
+  AccountKey, BrowserBridgeStatus, ComputerUseSettings, ExternalAgentKind,
+  GroupMemberRole, GroupSharedSkill, GroupWorkflowMode, ImChannelConfig, ImChannelRuntimeStatus,
   ImWechatQrPollResult, ImWechatQrStartResult, LocalMcpStatus, McpServerConfig, McpToolTestResult,
   SubscriptionNode,
 };
@@ -62,6 +63,9 @@ struct TrayItems {
 
 #[tauri::command]
 async fn get_manager_state(mgr: State<'_, Arc<SessionManager>>) -> Result<ManagerSnapshot, String> {
+  if let Some(error) = mgr.storage_error().await {
+    return Err(error);
+  }
   Ok(mgr.get_snapshot().await)
 }
 
@@ -833,7 +837,7 @@ async fn pick_local_attachment_files(
     let Some(file_paths) = picked else {
       return Ok(Vec::new());
     };
-    const INLINE_UPLOAD_LIMIT: u64 = 20 * 1024 * 1024;
+    const INLINE_UPLOAD_LIMIT: u64 = 50 * 1024 * 1024;
     let mut out = Vec::new();
     for fp in file_paths.into_iter().take(cap) {
       let Ok(path) = fp.into_path() else {
@@ -964,11 +968,21 @@ async fn set_desktop_left_pane_width(
   mgr: State<'_, Arc<SessionManager>>,
   width: f64,
   top_offset: Option<f64>,
+  right_inset: Option<f64>,
+  bottom_inset: Option<f64>,
   viewport_width: Option<f64>,
   viewport_height: Option<f64>,
 ) -> Result<(), String> {
   mgr
-    .set_desktop_left_pane_width(&app, width, top_offset, viewport_width, viewport_height)
+    .set_desktop_left_pane_width(
+      &app,
+      width,
+      top_offset,
+      right_inset,
+      bottom_inset,
+      viewport_width,
+      viewport_height,
+    )
     .await
 }
 
@@ -2396,11 +2410,12 @@ async fn retry_group_message(
   webview: tauri::Webview,
   group_id: String,
   msg_id: String,
+  resume_commander: Option<bool>,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
     return Err("仅账号管理页可以重试群聊消息".to_string());
   }
-  mgr.retry_group_message(&app, group_id, msg_id).await
+  mgr.retry_group_message(&app, group_id, msg_id, resume_commander.unwrap_or(false)).await
 }
 
 #[tauri::command]
@@ -2419,6 +2434,19 @@ async fn resolve_group_approval(
   mgr
     .resolve_group_approval(&app, group_id, msg_id, decision, input_text)
     .await
+}
+
+#[tauri::command]
+async fn load_chat_history(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  owner: String,
+  before: usize,
+) -> Result<Vec<storage::GroupChatMessage>, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以读取历史消息".to_string());
+  }
+  mgr.load_chat_history(owner, before).await
 }
 
 #[tauri::command]
@@ -2872,8 +2900,18 @@ pub fn run() {
     return;
   }
 
-  let builder = tauri::Builder::default()
-    .plugin(tauri_plugin_notification::init());
+  let builder = tauri::Builder::default();
+
+  #[cfg(desktop)]
+  let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+    if let Some(win) = app.get_window("main") {
+      let _ = win.unminimize();
+      let _ = win.show();
+      let _ = win.set_focus();
+    }
+  }));
+
+  let builder = builder.plugin(tauri_plugin_notification::init());
 
   #[cfg(desktop)]
   let builder = builder
@@ -2882,6 +2920,8 @@ pub fn run() {
 
   #[cfg(mobile)]
   let builder = builder.plugin(platform::mobile::init());
+
+  let builder = extensions::register_plugins(builder);
 
   builder
     .setup(|app| {
@@ -2943,6 +2983,13 @@ pub fn run() {
         #[cfg(windows)]
         let main_window_builder = main_window_builder.decorations(false);
         let main_window = main_window_builder.build()?;
+        let initial_zoom = session_mgr.ui_zoom_factor();
+        #[cfg(target_os = "macos")]
+        platform::position_macos_traffic_lights(
+          &main_window,
+          28.0 * initial_zoom,
+          39.0 * initial_zoom,
+        );
 
         let manager_builder =
           tauri::webview::WebviewBuilder::new("manager", tauri::WebviewUrl::App("index.html".into()))
@@ -2958,7 +3005,6 @@ pub fn run() {
           tauri::LogicalPosition::new(0.0, 0.0),
           tauri::LogicalSize::new(1240.0, 800.0),
         )?;
-        let initial_zoom = session_mgr.ui_zoom_factor();
         #[cfg(windows)]
         platform::lock_windows_manager_webview_zoom(&_manager_wv, initial_zoom);
         #[cfg(not(windows))]
@@ -2970,6 +3016,11 @@ pub fn run() {
           tauri::WindowEvent::Resized(_)
           | tauri::WindowEvent::Moved(_)
           | tauri::WindowEvent::ScaleFactorChanged { .. } => {
+            #[cfg(target_os = "macos")]
+            if let Some(win) = app_for_resize.get_window("main") {
+              let z = mgr_for_resize.ui_zoom_factor();
+              platform::position_macos_traffic_lights(&win, 28.0 * z, 39.0 * z);
+            }
             let app_inner = app_for_resize.clone();
             let mgr_inner = Arc::clone(&mgr_for_resize);
             tauri::async_runtime::spawn(async move {
@@ -2978,6 +3029,11 @@ pub fn run() {
           }
           tauri::WindowEvent::Focused(focused) => {
             mgr_for_resize.set_main_window_focused(*focused);
+            #[cfg(target_os = "macos")]
+            if let Some(win) = app_for_resize.get_window("main") {
+              let z = mgr_for_resize.ui_zoom_factor();
+              platform::position_macos_traffic_lights(&win, 28.0 * z, 39.0 * z);
+            }
             if *focused {
               let app_inner = app_for_resize.clone();
               let mgr_inner = Arc::clone(&mgr_for_resize);
@@ -3157,6 +3213,7 @@ pub fn run() {
       retry_group_message,
       resolve_group_approval,
       load_cached_media,
+      load_chat_history,
       save_cached_media_to_downloads,
       sync_group_message_reply,
       clear_group_messages,
@@ -3218,6 +3275,7 @@ pub fn run() {
     .expect("error while building tauri application")
     .run(|app_handle, event| {
       if matches!(event, tauri::RunEvent::Exit) {
+        extensions::on_app_exit();
         singbox_sidecar::shutdown_all();
       }
       #[cfg(target_os = "macos")]

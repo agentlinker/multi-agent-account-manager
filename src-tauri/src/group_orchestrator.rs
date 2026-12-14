@@ -33,7 +33,6 @@ pub enum CommanderPlan {
 struct DispatchEnvelope {
   #[serde(default)]
   summary: Option<String>,
-  #[serde(default)]
   tasks: Vec<DispatchItem>,
 }
 
@@ -412,6 +411,16 @@ fn extract_dispatch_fenced_block(reply: &str) -> Option<(&str, &str)> {
   None
 }
 
+pub fn dot_dispatch_instruction(instruction: &str) -> String {
+  format!(
+    "{instruction}\n\n请在末尾附上完整的 ```dispatch 代码块，正文为 JSON。JSON 必须包含 tasks 数组，数组元素包含 member 和 task。member 保留上述完整成员标识，task 写出具体任务。直接答复时，把完整答复放在代码块前，tasks 留空。"
+  )
+}
+
+pub fn has_complete_dispatch(reply: &str) -> bool {
+  extract_dispatch_fenced_block(reply).is_some()
+}
+
 pub fn parse_commander_plan(
   reply: &str,
   workers: &[CommanderWorker],
@@ -458,6 +467,9 @@ pub fn parse_commander_plan(
           .unwrap_or(lead_text)
           .to_string();
         return CommanderPlan::Dispatch { summary, tasks };
+      }
+      if commander_key.provider_id.is_dot() {
+        return CommanderPlan::FinalAnswer(env.summary.unwrap_or_else(|| lead_text.to_string()));
       }
     }
   }

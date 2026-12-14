@@ -2,18 +2,39 @@
 
 **简体中文** | [English](README.en.md)
 
+[![Website](https://img.shields.io/badge/Website-diehao.ldjx7.qzz.io-1556e8?style=flat-square)](https://diehao.ldjx7.qzz.io)
+[![X](https://img.shields.io/badge/X-@ldjx__7-000000?style=flat-square&logo=x&logoColor=white)](https://x.com/ldjx_7)
+[![Release](https://img.shields.io/github/v/release/ldjx7/multi-agent-account-manager?style=flat-square&label=Release)](https://github.com/ldjx7/multi-agent-account-manager/releases)
+[![Platforms](https://img.shields.io/badge/Platforms-macOS%20%7C%20Windows%20%7C%20Android%20%7C%20iOS-2ea44f?style=flat-square)](#下载与安装)
+[![License](https://img.shields.io/badge/License-Apache--2.0-blue?style=flat-square)](LICENSE)
 [![LINUX DO](https://img.shields.io/badge/Community-LINUX%20DO-0064e0?style=flat-square)](https://linux.do/)
 
-## 加入「叠号」AI 交流群
+> **官网**：[https://diehao.ldjx7.qzz.io](https://diehao.ldjx7.qzz.io) ｜ **X**：[@ldjx_7](https://x.com/ldjx_7) ｜ **Telegram**：[加入交流群](https://t.me/+MvesIGdQFGxiODk9) ｜ **QQ 群**：**`1134249277`**
+
+[支持服务](#支持服务与核心特性) · [使用说明](#核心功能使用说明) · [电脑操控与 MCP](#10-内置大脑与本地--远程电脑操控computer-use) · [界面预览](#界面预览) · [下载与安装](#下载与安装) · [本地开发](#本地开发)
+
+## 加入交流群
 
 <p>
-  <img src="public/community-qr.jpg" alt="叠号 QQ 交流群二维码" width="220" />
-  <img src="public/community-wechat-qr.jpg" alt="叠号微信交流群二维码" width="220" />
+  <img src="public/community-qr.jpg" alt="叠号 QQ 交流群二维码" width="180" />
+  <img src="public/community-wechat-qr.jpg" alt="叠号微信交流群二维码" width="180" />
 </p>
 
-> 问题反馈 · 许愿新 AI 平台适配 · 交流多账号玩法｜QQ 群号 **`1134249277`** · 微信扫码入群 · [Telegram 交流群](https://t.me/+MvesIGdQFGxiODk9)
+> 问题反馈 · 许愿新 AI 平台适配 · 交流多账号与智能体玩法｜QQ 群号 **`1134249277`** · 微信扫码入群 · [Telegram](https://t.me/+MvesIGdQFGxiODk9) · [X (`@ldjx_7`)](https://x.com/ldjx_7)
 
-基于 Tauri 2 构建的跨平台（macOS / Windows / Android / iOS）AI 助手多账号隔离与快速切换工具，安装后应用名称为 **叠号**。
+## Token 赞助
+
+如果「叠号」帮你省下了时间，欢迎赞助一点 AI Token 续命 ☕（开源免费、纯属自愿，感谢每一份支持！）
+
+<p>
+  <img src="public/sponsor-wechat.jpg" alt="微信支付二维码" width="180" />
+  <img src="public/sponsor-alipay.jpg" alt="支付宝二维码" width="180" />
+  <img src="public/sponsor-binance.png" alt="币安支付二维码" width="180" />
+</p>
+
+---
+
+基于 Tauri 2 构建的跨平台（macOS / Windows / Android / iOS）AI 助手多账号隔离、多智能体群聊编排与本地/远程桌面操控工作台，安装后应用名称为 **叠号**。
 
 ## 支持服务与核心特性
 
@@ -21,15 +42,23 @@
 | --- | --- | --- |
 | **Muse · Meta** | 已启用 | 独立会话隔离、原生 Noise/Protobuf 协议通道（含富媒体回传）、邮箱识别、额度明细与额外额度同步、Space 预览 |
 | **Hark** | 已启用 | 独立会话隔离、原生协议收发与系统浏览器 PKCE 免粘贴登录、邮箱识别、每日/每月双上限额度同步 |
-| **Cue（`cue.im`）** | 已启用 | 原生 RPC + Socket.IO 流式协议、Google OAuth 免粘贴登录、多角色（官方 Agent 同步 + 自定义角色独立会话与群聊绑定）、每日/额外积分同步 |
-| **小豆（豆包原生通道）** | 已启用 | 纯原生协议流式单聊与群聊协作，支持手机号验证码、手机扫码、Cookie 三种方式免网页接入 |
+| **Cue · Manus（`cue.im`）** | 已启用 | 原生 RPC + Socket.IO 流式协议、Google OAuth 免粘贴登录、多角色（官方 Agent 同步 + 自定义角色独立会话与群聊绑定）、每日/额外积分同步 |
+| **小豆 · 豆包（原生通道）** | 已启用 | 纯原生协议流式单聊与群聊协作，支持手机号验证码、手机扫码、Cookie 三种方式免网页接入 |
 | **ChatGPT · Dot** | 已启用 | OpenAI 官方 OAuth PKCE（`localhost:1455` 自动回调）、原生 `aeon` 协议直连单聊/群聊、5 小时/周限额与 Credits 额度实时同步 |
-| **外部 API / CLI / 自定义站点** | 单聊/群聊可用 | OpenAI 兼容 API 与本地 CLI 支持群聊协同；支持添加 ChatGPT / Claude / Gemini 等自定义隔离网页站点 |
+| **Instinct / Grok Bot** | 网页隔离 | 内置独立容器隔离与独立代理路由（支持 `app.instinct.com`、`x.com/i/chat` 及 Cookie 导入登录） |
+| **内置大脑 / 外部 API / CLI / 自定义站点** | 单聊/群聊可用 | 内置大脑支持视觉识图、电脑操控与 MCP 工具调用；支持 OpenAI 兼容 API（自动拉取模型列表）、本地 CLI 协同及添加 ChatGPT / Claude / Gemini 等自定义隔离站点 |
 
-- **桌面端微信风格三栏布局与紧凑额度展示**：
-  - 顶部支持 **「导航」「列表」** 独立折叠切换，配合左侧栏可拖拽窄栏自动折叠。
+- **桌面端微信风格三栏布局、自定义排序与紧凑额度展示**：
+  - 顶部支持 **「导航」「列表」** 独立折叠切换，配合左侧栏可拖拽窄栏自动折叠；支持自定义拖拽/调整 **服务平台列表排序** 与 **群聊列表排序**。
   - 账号列表提供左侧 **紧凑额度进度条与简短重置倒计时**，鼠标悬浮自动弹出非遮挡 **完整额度 / 额外额度 / Credits 悬浮明细卡**。
-  - 顶部工具栏内置 **「智能切号」**（一键切至同平台剩余额度最高账号）、**「额度排序」**、**「刷额度」**、**「总览」** 与 **「+ 自定义站点」**。
+  - 顶部工具栏内置 **「智能切号」**（一键切至同平台剩余额度最高账号）、**「额度排序」**、**「刷额度」**、**「总览」** 与 **「+ 自定义站点」**；支持自定义文件 **下载目录**。
+- **内置大脑 & 本地 / 远程电脑操控（Computer Use）**：
+  - 支持配置主大模型作为 **内置大脑**（内置 Magpie 本地、OpenAI、OpenRouter、Gemini 兼容、DeepSeek、Ollama 本地预设，支持 Vision 视觉识图与自动拉取模型列表），移动端可独立配置「本机内置大脑」不覆盖桌面端配置。
+  - 桌面端提供 **10 项原生电脑操控工具**（UI 树识别、截屏识图、键鼠操控、剪贴板、应用启动、文件读写、Shell 命令、浏览器控制与本机文件回传），**Muse / Hark / Cue / 内置大脑均可直接调用**（无需强制配置大脑）。
+  - 内置 **三级安全审批策略**（键鼠自动+高危审批 / 每步确认 / 仅黑名单拦截）、前台应用黑名单、单次最大轮次上限与急停快捷键 **`Cmd/Ctrl+Shift+Esc`**；配合自建实时同步可开启 **端到端加密跨设备远程控电脑**（手机远程指挥电脑执行任务并回传文件）。
+- **双向 MCP 桥接（Local MCP Server + 外部 MCP 工具）**：
+  - **本地 MCP Server（对外开放）**：桌面端可在 `127.0.0.1` 启动带 Bearer Token 鉴权的 HTTP JSON-RPC 2.0 MCP 服务（`/mcp`），一键复制配置供 **Claude Code / Codex** 等外部工具调用叠号桌面能力（遵循安全审批策略）。
+  - **外部 MCP Client（对内接入）**：支持 **Stdio** 与 **HTTP（含 SSE / Bearer Token）** 两种传输协议接入外部 MCP Server（内置 Playwright 浏览器、桌面文件系统、HTTP MCP 预设），支持一键测试连接与工具发现，供内置大脑自动调用。
 - **原生级多账号隔离**：macOS 与 iOS（iOS 17+）使用独立 UUID `WKWebsiteDataStore`，Windows 使用独立 WebView2 `UserDataFolder`，Android 使用独立 WebView `MULTI_PROFILE`。
 - **原生轻量单聊 & 协议直连通道（全端）**：
   - **Muse**：基于 GraphQL 网关与 `Noise_XX_25519_AESGCM_SHA256` 加密 WebSocket + Protobuf 协议直连对话与多媒体回传，受限或异常时自动回退 WebView。
@@ -69,9 +98,9 @@
   - 支持「同代理仅保活当前账号」、自定义 **「后台保活窗口上限」（`2–24`）**、**「后台空闲自动回收」（分钟）** 与「后台静默保活 / 额度检测间隔」（`0–120` 分钟，设为 `0` 仅手动刷新）。
 - **工具权限自动审批 & 登录态校验恢复（全端）**：
   - 自动识别协议直连及保活网页中的安全读写授权请求并拦截删除/注销/退出/支付等高危操作；自动检测掉线/异常受限页并提供一键 **清理重登**。
-- **代理池进阶、动态轮换 IP & 全局前置线路二级中转**：
-  - 支持每个账号独立 HTTP / SOCKS5 代理，以及 **跨渠道路由器代理池**（支持机场订阅 Clash/Base64 与 `vmess / vless / ss / trojan / hysteria2 / tuic` 节点解析、地区过滤、按目标平台入口真实测速、**绕过系统 TUN 直连节点**、单账号固定节点、**动态轮换模式**、Resin `{account}` / `{session}` 粘性会话与 `{rand}` 每次请求换 IP、账号行一键 **「换 IP」** 以及故障自动切换）。
-  - 桌面端新增 **全局前置线路代理（二级中转）**：可在代理池或单账号开启 `前置线路 → 落地 IP` 双层链式代理，本机无需开启 Clash / 小火箭系统代理即可经前置节点访问落地代理。
+- **四端代理池进阶（含移动端内置 sing-box）、IPv6、动态轮换 IP & 全局前置二级中转**：
+  - 支持每个账号独立 `HTTP / HTTPS / SOCKS5` 代理，以及 **四端通用路由器代理池**（桌面端与 iOS / Android 均内置 sing-box 引擎，支持机场订阅 Clash/Base64 与 `vmess / vless / ss / trojan / hysteria2 / tuic / anytls` 节点解析、地区过滤、按目标平台入口真实测速、**IPv6 路由开关**、**绕过系统 TUN 直连节点**、单账号固定节点、**动态轮换模式**、Resin `{account}` / `{session}` 粘性会话与 `{rand}` 每次请求换 IP、账号行一键 **「换 IP」** 以及故障自动切换）。
+  - 支持 **全局前置线路代理（二级中转）**：可在代理池或单账号开启 `前置线路 → 落地 IP` 双层链式代理，本机无需开启 Clash / 小火箭系统代理即可经前置节点访问落地代理。
 - **快捷切号、托盘与更新**：
   - 支持 `⌘1~9` / `Ctrl+1~9` 及 `⌘↑`/`⌘↓`/`⌘[`/`⌘]` 快捷切号，全局呼出/隐藏快捷键，关闭最小化到系统托盘，Cookie 有效期展示与一键复制，以及应用内 GitHub Releases `SHA-256` 校验覆盖更新。
 
@@ -87,6 +116,8 @@
 | --- | --- | --- |
 | **界面语言** | `简体中文` / `English` | 切换后实时生效，支持中英文完整界面。 |
 | **字体与界面缩放** | `70%–150%`（常用 `80/90/100/110/125%`） | 实时预览主界面与内置网页字号（零空隙联动）；桌面端支持 `Cmd/Ctrl + +/-/0`，右侧网页支持 `Ctrl + 滚轮` 微调，点「取消」自动回滚。 |
+| **文件下载目录**（桌面） | 系统默认下载目录 | 自定义单聊/群聊附件与网页文件的本地保存路径，支持一键恢复默认。 |
+| **内置大脑 / 电脑控制 / MCP** | 左侧栏「内置大脑」入口 | 统一配置主大模型（含视觉识图）、本地/远程电脑操控审批策略与黑名单、本地 MCP Server 及外部 MCP 扩展工具。 |
 | **关闭主窗口时最小化到系统托盘**（桌面） | 开启 | 关闭主窗口时不退出进程，保留托盘图标与后台协议消息收发；可在托盘菜单彻底退出。 |
 | **自动审批权限请求** | 开启 | 自动允许协议单聊/群聊及保活网页中的安全读写授权，拦截删除、注销、退出登录、支付、改密等高危操作。 |
 | **启用协议直连加速** | 开启 | 覆盖 Hark / Muse / Cue / 小豆（Dot 固定原生协议），异常或受限时自动回退右侧 WebView。 |
@@ -134,8 +165,8 @@
 #### 方式一：内置「路由器代理池」（推荐，支持订阅解析、测速与多对多绑定）
 
 1. 在左侧栏切换到 **「代理池」** 或从 **设置 → 管理代理池** 打开弹窗，点击 **「+ 新建池」**，支持两种节点来源：
-   - **订阅节点（桌面端）**：直接粘贴机场订阅链接（Clash YAML / Base64）或 `vmess://` / `vless://` / `ss://` / `trojan://` / `hysteria2://` / `tuic://` 节点链接并点击 **「拉取解析」**；支持关键词/地区过滤（如 `美国|日本|新加坡`）、勾选启用节点，并在内置随机本机端口隔离转发，不修改系统代理。
-   - **手动节点 & 动态轮换代理**：支持每行一条 HTTP / SOCKS5 节点、端口区间展开，以及开启 **「动态轮换模式」**（适配按请求/连接自动换 IP 的住宅代理，自动免除同代理保活冲突）；支持 `{account}` / `{session}`（按账号粘性会话，编辑账号时可一键 **「换 IP」**）与 `{rand}`（每次连接随机换 IP）模板占位符：
+   - **订阅节点（桌面端 / iOS / Android 内置 sing-box）**：直接粘贴机场订阅链接（Clash YAML / Base64）或 `vmess://` / `vless://` / `ss://` / `trojan://` / `hysteria2://` / `tuic://` / `anytls://` 节点链接并点击 **「拉取解析」**；支持关键词/地区过滤（如 `美国|日本|新加坡`）、勾选启用节点、开启 **IPv6 路由**，并在内置随机本机端口隔离转发，不修改系统代理。
+   - **手动节点 & 动态轮换代理**：支持每行一条 `HTTP / HTTPS / SOCKS5` 节点、端口区间展开，以及开启 **「动态轮换模式」**（适配按请求/连接自动换 IP 的住宅代理，自动免除同代理保活冲突）；支持 `{account}` / `{session}`（按账号粘性会话，编辑账号时可一键 **「换 IP」**）与 `{rand}`（每次连接随机换 IP）模板占位符：
 
      ```text
      http://{account}:TOKEN@127.0.0.1:2260
@@ -196,9 +227,9 @@
    <p align="center">
      <img src="docs/screenshots/clash-verge-groups.jpg" alt="Clash Verge 为每个账号策略组选择不同节点" width="76%" />
    </p>
-3. **在叠号中绑定端口并测试**：打开叠号对应账号的 **「账号设置」**，在 **「独立代理（HTTP / SOCKS5）」** 中填入对应本地代理地址（如 `http://127.0.0.1:17891` ～ `http://127.0.0.1:17895`），点击 **「测速查IP」** 验证出口 IP 即可；也可在下方搭配 **「自定义时区」**。
+3. **在叠号中绑定端口并测试**：打开叠号对应账号的 **「账号设置」**，在 **「独立代理（HTTP / HTTPS / SOCKS5）」** 中填入对应本地代理地址（如 `http://127.0.0.1:17891` ～ `http://127.0.0.1:17895`），点击 **「测速查IP」** 验证出口 IP 即可；也可在下方搭配 **「自定义时区」**。
 
-> **平台补充说明**：Android 由于系统机制限制，暂不支持为每个账号单独配置底层独立代理；macOS / iOS 使用 Shadowrocket（小火箭）无法按端口分流，可使用内置「订阅节点」代理池或支持多 `listeners` 入站的 Clash 类客户端。
+> **移动端说明**：iOS 与 Android 均已内置原生 **sing-box 引擎**，可直接使用「订阅节点」代理池与单账号 `HTTP / HTTPS / SOCKS5` 独立代理（Android WebView 通过 `ProxyController` 按当前账号切换隔离代理，附件下载同步走账号代理）；若仅使用 Shadowrocket 等单入口系统代理，推荐直接使用叠号内置订阅代理池。
 
 <p align="center">
   <img src="docs/screenshots/proxy-muse1.jpg" alt="Muse1 独立代理配置" width="240" />
@@ -248,6 +279,29 @@
 2. **全局笔记本（左侧栏「笔记本」）**：
    - 支持新建、置顶、标签筛选、Markdown 实时预览与导出 `.md`，聊天中的任意 AI 回复可一键 **「存到笔记本」**，也可从输入框引用笔记发给单聊或写入群聊共享上下文。
    - 默认允许 AI 读取、新建与追加笔记；整篇改写或删除会生成确认卡片，执行后仍可一键 **「撤销」**。
+
+### 10. 内置大脑与本地 / 远程电脑操控（Computer Use）
+
+1. **配置内置大脑（左侧栏「内置大脑」 / 移动端「我的 → 本机内置大脑」）**：
+   - 支持 **Magpie 本地 / OpenAI / OpenRouter / Gemini 兼容 / DeepSeek / Ollama 本地** 快捷预设或任意 OpenAI 兼容接口，支持自动拉取模型列表与开启 **视觉识图（Vision）**。
+   - 移动端配置仅作用于本机，不会覆盖桌面端已配置的大脑；在手机端消息列表可直接点击在线的 **`💻` 电脑 Agent** 发起远程控制。
+2. **本地电脑操控（内置大脑 → 电脑控制）**：
+   - 勾选 **「允许叠号中的 AI 助手控制当前电脑」** 后，不仅内置大脑可用，**Muse / Hark / Cue 等协议与网页 AI 助手也可直接调用桌面工具**（无需强制配置内置大脑）。
+   - 内置 10 项桌面能力：`desktop_ui_tree`（UI 树）、`desktop_screenshot`（截屏）、`desktop_mouse`（鼠标）、`desktop_keyboard`（键盘）、`desktop_clipboard`（剪贴板）、`desktop_open`（启动应用）、`desktop_file`（文件读写）、`desktop_shell`（终端命令）、`desktop_browser`（浏览器控制）、`desktop_send_file`（回传本机文件到会话）。
+   - **安全防护与审批**：支持 **「键鼠自动 · Shell/写文件审批（推荐）」**、**「每步操作前都确认」**、**「全部自动执行（仅黑名单拦截）」** 三种模式，可配置前台应用安全黑名单与单次最大轮次（`0` 为不限）；macOS 内置屏幕录制与辅助功能权限检测，执行过程中随时按 **`Cmd/Ctrl+Shift+Esc`** 一键急停。
+3. **跨设备端到端加密远程控电脑**：
+   - 在桌面端登录 **自建实时同步** 后，勾选 **「允许已同步设备远程控制本机」**（默认关闭），即可在手机（iOS / Android）或其他已同步电脑上远程下达操作指令、实时审批高危步骤并接收电脑回传文件，全程经端到端加密通道传输。
+
+### 11. 双向 MCP 桥接（Local MCP Server & 外部 MCP 扩展）
+
+在桌面端 **内置大脑 → MCP 工具** 标签页统一管理：
+
+1. **本地 MCP Server（对外开放给 Claude Code / Codex）**：
+   - 勾选 **「开启本地 HTTP MCP 服务」**（仅监听 `127.0.0.1`，协议为 MCP JSON-RPC 2.0 `2024-11-05`，支持自定义端口与 Bearer Token 鉴权及密钥重置），点击 **「复制 Claude / Codex 配置」** 即可接入外部编码代理调用叠号桌面控制工具。
+   - 工具调用严格遵循桌面控制开关与安全审批策略（如「每次询问」模式仅允许只读工具，高危 Shell/写文件需开启完全自动模式）。
+2. **外部 MCP Client（对内接入供内置大脑调用）**：
+   - 支持 **Stdio**（本地命令行进程，如 `npx @playwright/mcp@latest`）与 **HTTP（支持 JSON / SSE 与可选 Bearer Token）** 两种接入方式，内置 **Playwright 浏览器 / 桌面文件 / HTTP MCP** 快捷预设。
+   - 添加后可一键 **「测试连接」** 自动发现并展示工具列表，启用后内置大脑在对话与任务执行时自动调用对应外部 MCP 工具。
 
 ---
 
@@ -376,15 +430,15 @@
   2. 提交并推送 `v*` 标签（GitHub Actions 将自动编译四端安装包并打包 `account-manager-browser-extension.zip`、生成 `latest.json` 并创建 Release）：
 
      ```bash
-     git tag v0.6.0
-     git push origin v0.6.0
+     git tag v0.7.0
+     git push origin v0.7.0
      ```
 
 ---
 
 ## 本地开发
 
-环境要求：Node.js 22+、Rust 1.85+；Android 构建需配置 Android SDK 与 NDK 26+；iOS 构建需在 macOS 上安装 Xcode。
+环境要求：Node.js 22+、Rust 1.85+；移动端内置 sing-box 编译需 Go 1.25+；Android 构建需配置 Android SDK 与 NDK 26+；iOS 构建需在 macOS 上安装 Xcode。
 
 ```bash
 npm ci
@@ -392,19 +446,9 @@ npm run tauri -- dev
 npm run tauri -- build
 bash scripts/build-ios-ipa.sh
 cd relay-worker && npx wrangler deploy
+cd sync-server && docker compose up -d
+cd sync-server-cf && npx wrangler deploy
 ```
-
----
-
-## Token 赞助
-
-如果「叠号」帮你省下了时间，欢迎赞助一点 AI Token 续命 ☕（开源免费、纯属自愿，感谢每一份支持！）
-
-<p>
-  <img src="public/sponsor-wechat.jpg" alt="微信支付二维码" width="200" />
-  <img src="public/sponsor-alipay.jpg" alt="支付宝二维码" width="200" />
-  <img src="public/sponsor-binance.png" alt="币安支付二维码" width="200" />
-</p>
 
 ---
 
@@ -413,3 +457,4 @@ cd relay-worker && npx wrangler deploy
 - [qybaihe/botark](https://github.com/qybaihe/botark)：参考了其原生协议直连工作台思路，用于完善 Muse（Noise + Protobuf）、Hark 原生会话收发及富媒体协议回传能力。
 - [Resinat/Resin](https://github.com/Resinat/Resin)：参考了其代理池网关的粘性路由（Sticky Session）与 `{account}` 会话分流设计，用于构建叠号内置路由器代理池与故障自动转移机制。
 - 本项目已加入并致谢 [LINUX DO](https://linux.do/) 开源社区，基于 [Apache-2.0](LICENSE) 协议开源。
+- **社区版与官方发行版说明**：本开源仓库包含全部核心功能并可完全独立构建（社区版）；官方 Releases 安装包沿用同一应用名称「叠号」，除全部开源功能外可能额外集成闭源 Pro 扩展模块。

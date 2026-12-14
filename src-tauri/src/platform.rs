@@ -753,6 +753,112 @@ pub fn windows_webview_options_in_use(error: &tauri::Error) -> bool {
 }
 
 #[cfg(windows)]
+#[derive(Default)]
+struct WindowsAccountWebView {
+  create_lock: tokio::sync::Mutex<()>,
+  browser_exit: std::sync::Mutex<Option<(u32, tokio::sync::watch::Receiver<bool>)>>,
+}
+
+#[cfg(windows)]
+pub async fn create_windows_account_webview(
+  window: &tauri::Window,
+  profile_dir: &Path,
+  position: tauri::LogicalPosition<f64>,
+  size: tauri::LogicalSize<f64>,
+  mut build: impl FnMut() -> Result<tauri::webview::WebviewBuilder<tauri::Wry>, String>,
+) -> Result<tauri::Webview, String> {
+  use std::collections::HashMap;
+  use std::path::PathBuf;
+  use std::sync::{Arc, Mutex, OnceLock};
+
+  static PROFILES: OnceLock<Mutex<HashMap<PathBuf, Arc<WindowsAccountWebView>>>> = OnceLock::new();
+  let profile = {
+    let mut profiles = PROFILES.get_or_init(Default::default).lock().unwrap();
+    profiles.retain(|_, profile| Arc::strong_count(profile) > 1
+      || profile.browser_exit.lock().unwrap().as_ref().is_some_and(|(_, receiver)| {
+        !*receiver.borrow() && receiver.has_changed().is_ok()
+      }));
+    Arc::clone(profiles.entry(profile_dir.to_path_buf()).or_default())
+  };
+  let _guard = profile.create_lock.lock().await;
+  let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(12);
+  loop {
+    match window.add_child(build()?, position, size) {
+      Ok(webview) => {
+        register_windows_browser_exit(&webview, Arc::clone(&profile)).await;
+        return Ok(webview);
+      }
+      Err(error) if windows_webview_options_in_use(&error) => {
+        if tokio::time::Instant::now() >= deadline {
+          return Err("该账号的旧 WebView2 会话尚未退出，请稍后重新打开账号".to_string());
+        }
+        let exit = profile.browser_exit.lock().unwrap().as_ref()
+          .filter(|(_, receiver)| !*receiver.borrow() && receiver.has_changed().is_ok())
+          .map(|(_, receiver)| receiver.clone());
+        if let Some(mut exit) = exit {
+          let _ = tokio::time::timeout_at(
+            deadline.min(tokio::time::Instant::now() + std::time::Duration::from_millis(500)),
+            exit.changed(),
+          ).await;
+        } else {
+          tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+      }
+      Err(error) => return Err(format!("创建独立账号视图失败: {error}")),
+    }
+  }
+}
+
+#[cfg(windows)]
+async fn register_windows_browser_exit(
+  webview: &tauri::Webview,
+  profile: std::sync::Arc<WindowsAccountWebView>,
+) {
+  use std::sync::atomic::{AtomicI64, Ordering};
+  use std::sync::Arc;
+  use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment5;
+  use webview2_com::BrowserProcessExitedEventHandler;
+  use windows::core::Interface;
+
+  let (registered, ready) = tokio::sync::oneshot::channel();
+  if webview.with_webview(move |view| unsafe {
+    let register = || -> windows::core::Result<()> {
+      let mut pid = 0;
+      view.controller().CoreWebView2()?.BrowserProcessId(&mut pid)?;
+      let mut tracked = profile.browser_exit.lock().unwrap();
+      if tracked.as_ref().is_some_and(|(previous_pid, receiver)| {
+        *previous_pid == pid && !*receiver.borrow() && receiver.has_changed().is_ok()
+      }) {
+        return Ok(());
+      }
+      let environment = view.environment().cast::<ICoreWebView2Environment5>()?;
+      let (exited, receiver) = tokio::sync::watch::channel(false);
+      let token = Arc::new(AtomicI64::new(0));
+      let handler_token = Arc::clone(&token);
+      let handler_environment = environment.clone();
+      let handler = BrowserProcessExitedEventHandler::create(Box::new(move |_, args| {
+        let Some(args) = args else { return Ok(()); };
+        let mut exited_pid = 0;
+        args.BrowserProcessId(&mut exited_pid)?;
+        if exited_pid == pid {
+          exited.send_replace(true);
+          let _ = handler_environment.remove_BrowserProcessExited(handler_token.load(Ordering::Relaxed));
+        }
+        Ok(())
+      }));
+      let mut event_token = 0;
+      environment.add_BrowserProcessExited(&handler, &mut event_token)?;
+      token.store(event_token, Ordering::Relaxed);
+      *tracked = Some((pid, receiver));
+      Ok(())
+    };
+    let _ = registered.send(register());
+  }).is_ok() {
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), ready).await;
+  }
+}
+
+#[cfg(windows)]
 pub async fn on_windows_navigation_completed(
   webview: &tauri::Webview,
   on_completed: impl Fn(Result<url::Url, ()>) + Send + 'static,
@@ -1017,6 +1123,393 @@ pub fn raise_macos_webview_to_front(webview: &tauri::Webview) {
     if let Some(superview) = ns_view.superview() {
       superview.addSubview(ns_view);
     }
+  });
+}
+
+#[cfg(target_os = "macos")]
+pub fn apply_macos_webview_bottom_corners(webview: &tauri::Webview, radius: f64) {
+  let _ = webview.with_webview(move |platform_wv| unsafe {
+    use objc2::msg_send;
+    use objc2::runtime::{AnyObject, Bool};
+    let ns_view: *mut AnyObject = platform_wv.inner().cast();
+    if ns_view.is_null() {
+      return;
+    }
+    let _: () = msg_send![ns_view, setWantsLayer: Bool::YES];
+    let layer: *mut AnyObject = msg_send![ns_view, layer];
+    if layer.is_null() {
+      return;
+    }
+    let flipped: Bool = msg_send![layer, isGeometryFlipped];
+    let mask: usize = if flipped.as_bool() { 12usize } else { 3usize };
+    let _: () = msg_send![layer, setCornerRadius: radius];
+    let _: () = msg_send![layer, setMasksToBounds: Bool::YES];
+    let _: () = msg_send![layer, setMaskedCorners: mask];
+  });
+}
+
+#[cfg(target_os = "macos")]
+mod macos_traffic_lights {
+  use objc2::runtime::{AnyObject, Bool};
+  use objc2::{class, msg_send};
+  use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
+  use std::cell::Cell;
+  use std::collections::HashMap;
+  use std::sync::{Mutex, OnceLock};
+
+  struct WindowTrafficLightState {
+    x: f64,
+    center_y: f64,
+    installed: bool,
+    observers: Vec<usize>,
+  }
+
+  static STATES: OnceLock<Mutex<HashMap<usize, WindowTrafficLightState>>> = OnceLock::new();
+  static RUNLOOP_OBSERVER_INSTALLED: OnceLock<()> = OnceLock::new();
+
+  thread_local! {
+    static IN_REPOSITION: Cell<bool> = const { Cell::new(false) };
+  }
+
+  type CFRunLoopRef = *mut std::ffi::c_void;
+  type CFRunLoopObserverRef = *mut std::ffi::c_void;
+  type CFRunLoopActivity = usize;
+  type CFIndex = isize;
+  type CFRunLoopMode = *const std::ffi::c_void;
+
+  const K_CF_RUN_LOOP_BEFORE_WAITING: CFRunLoopActivity = 1 << 5;
+
+  #[repr(C)]
+  struct CFRunLoopObserverContext {
+    version: CFIndex,
+    info: *mut std::ffi::c_void,
+    retain: Option<extern "C" fn(*const std::ffi::c_void) -> *const std::ffi::c_void>,
+    release: Option<extern "C" fn(*const std::ffi::c_void)>,
+    copy_description: Option<extern "C" fn(*const std::ffi::c_void) -> *const std::ffi::c_void>,
+  }
+
+  #[link(name = "CoreFoundation", kind = "framework")]
+  extern "C" {
+    static kCFRunLoopCommonModes: CFRunLoopMode;
+    fn CFRunLoopGetMain() -> CFRunLoopRef;
+    fn CFRunLoopObserverCreate(
+      allocator: *const std::ffi::c_void,
+      activities: CFRunLoopActivity,
+      repeats: u8,
+      order: CFIndex,
+      callout: extern "C" fn(CFRunLoopObserverRef, CFRunLoopActivity, *mut std::ffi::c_void),
+      context: *mut CFRunLoopObserverContext,
+    ) -> CFRunLoopObserverRef;
+    fn CFRunLoopAddObserver(rl: CFRunLoopRef, observer: CFRunLoopObserverRef, mode: CFRunLoopMode);
+  }
+
+  extern "C" fn before_waiting_callout(
+    _observer: CFRunLoopObserverRef,
+    _activity: CFRunLoopActivity,
+    _info: *mut std::ffi::c_void,
+  ) {
+    let entries: Vec<(usize, f64, f64)> = match states().try_lock() {
+      Ok(map) => {
+        if map.is_empty() {
+          return;
+        }
+        map.iter().map(|(&k, s)| (k, s.x, s.center_y)).collect()
+      }
+      Err(_) => return,
+    };
+    for (win_key, x, center_y) in entries {
+      unsafe {
+        apply_layout(win_key as *mut AnyObject, x, center_y);
+      }
+    }
+  }
+
+  unsafe fn ensure_runloop_observer() {
+    RUNLOOP_OBSERVER_INSTALLED.get_or_init(|| {
+      let mut ctx = CFRunLoopObserverContext {
+        version: 0,
+        info: std::ptr::null_mut(),
+        retain: None,
+        release: None,
+        copy_description: None,
+      };
+      let obs = CFRunLoopObserverCreate(
+        std::ptr::null(),
+        K_CF_RUN_LOOP_BEFORE_WAITING,
+        1,
+        0,
+        before_waiting_callout,
+        &mut ctx,
+      );
+      if !obs.is_null() {
+        CFRunLoopAddObserver(CFRunLoopGetMain(), obs, kCFRunLoopCommonModes);
+      }
+    });
+  }
+
+  fn states() -> &'static Mutex<HashMap<usize, WindowTrafficLightState>> {
+    STATES.get_or_init(|| Mutex::new(HashMap::new()))
+  }
+
+  fn rect_differs(a: NSRect, b: NSRect) -> bool {
+    (a.origin.x - b.origin.x).abs() > 0.25
+      || (a.origin.y - b.origin.y).abs() > 0.25
+      || (a.size.width - b.size.width).abs() > 0.25
+      || (a.size.height - b.size.height).abs() > 0.25
+  }
+
+  unsafe fn apply_layout(ns_window: *mut AnyObject, x: f64, center_y: f64) {
+    if ns_window.is_null() {
+      return;
+    }
+    let already_running = IN_REPOSITION.with(|flag| {
+      if flag.get() {
+        true
+      } else {
+        flag.set(true);
+        false
+      }
+    });
+    if already_running {
+      return;
+    }
+
+    struct ResetGuard;
+    impl Drop for ResetGuard {
+      fn drop(&mut self) {
+        IN_REPOSITION.with(|flag| flag.set(false));
+      }
+    }
+    let _guard = ResetGuard;
+
+    const NS_WINDOW_STYLE_MASK_FULL_SCREEN: usize = 1 << 14;
+    let style_mask: usize = msg_send![ns_window, styleMask];
+    if (style_mask & NS_WINDOW_STYLE_MASK_FULL_SCREEN) != 0 {
+      return;
+    }
+
+    let close: *mut AnyObject = msg_send![ns_window, standardWindowButton: 0usize];
+    let mini: *mut AnyObject = msg_send![ns_window, standardWindowButton: 1usize];
+    let zoom: *mut AnyObject = msg_send![ns_window, standardWindowButton: 2usize];
+    if close.is_null() || mini.is_null() || zoom.is_null() {
+      return;
+    }
+    let titlebar_view: *mut AnyObject = msg_send![close, superview];
+    if titlebar_view.is_null() {
+      return;
+    }
+    let titlebar_container: *mut AnyObject = msg_send![titlebar_view, superview];
+    let win_frame: NSRect = msg_send![ns_window, frame];
+    let container_h = (center_y + 25.0).max(52.0);
+
+    if !titlebar_container.is_null() {
+      let theme_frame: *mut AnyObject = msg_send![titlebar_container, superview];
+      let container_y = if !theme_frame.is_null() {
+        let theme_flipped: Bool = msg_send![theme_frame, isFlipped];
+        if theme_flipped.as_bool() {
+          0.0
+        } else {
+          (win_frame.size.height - container_h).max(0.0)
+        }
+      } else {
+        (win_frame.size.height - container_h).max(0.0)
+      };
+      let new_container = NSRect::new(
+        NSPoint::new(0.0, container_y),
+        NSSize::new(win_frame.size.width, container_h),
+      );
+      let cur_container: NSRect = msg_send![titlebar_container, frame];
+      if rect_differs(cur_container, new_container) {
+        let _: () = msg_send![titlebar_container, setFrame: new_container];
+      }
+    }
+
+    let new_tb_frame = NSRect::new(
+      NSPoint::new(0.0, 0.0),
+      NSSize::new(win_frame.size.width, container_h),
+    );
+    let cur_tb_frame: NSRect = msg_send![titlebar_view, frame];
+    if rect_differs(cur_tb_frame, new_tb_frame) {
+      let _: () = msg_send![titlebar_view, setFrame: new_tb_frame];
+    }
+
+    let tb_frame: NSRect = msg_send![titlebar_view, frame];
+    let tb_h = if tb_frame.size.height > 0.0 {
+      tb_frame.size.height
+    } else {
+      container_h
+    };
+    let flipped: Bool = msg_send![titlebar_view, isFlipped];
+    let space = 20.0_f64;
+
+    for (idx, btn) in [close, mini, zoom].into_iter().enumerate() {
+      let btn_frame: NSRect = msg_send![btn, frame];
+      let btn_h = if btn_frame.size.height > 0.0 {
+        btn_frame.size.height
+      } else {
+        12.0
+      };
+      let target_x = x + (idx as f64) * space;
+      let target_y = if flipped.as_bool() {
+        (center_y - btn_h * 0.5).max(0.0)
+      } else {
+        (tb_h - center_y - btn_h * 0.5).max(0.0)
+      };
+      if (btn_frame.origin.x - target_x).abs() > 0.25 || (btn_frame.origin.y - target_y).abs() > 0.25
+      {
+        let _: () = msg_send![btn, setFrameOrigin: NSPoint::new(target_x, target_y)];
+      }
+    }
+  }
+
+  unsafe fn register_observer(
+    center: *mut AnyObject,
+    name: &str,
+    target: *mut AnyObject,
+    win_key: usize,
+  ) -> Option<usize> {
+    if target.is_null() {
+      return None;
+    }
+    let ns_name = NSString::from_str(name);
+    let block = block2::RcBlock::new(move |_note: *mut AnyObject| {
+      let coords = states()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&win_key).map(|s| (s.x, s.center_y)));
+      if let Some((tx, ty)) = coords {
+        apply_layout(win_key as *mut AnyObject, tx, ty);
+      }
+    });
+    let token: *mut AnyObject = msg_send![
+      center,
+      addObserverForName: &*ns_name,
+      object: target,
+      queue: std::ptr::null_mut::<AnyObject>(),
+      usingBlock: &*block
+    ];
+    if token.is_null() {
+      None
+    } else {
+      let _: *mut AnyObject = msg_send![token, retain];
+      Some(token as usize)
+    }
+  }
+
+  pub unsafe fn position_and_observe(ns_window: *mut AnyObject, x: f64, center_y: f64) {
+    if ns_window.is_null() {
+      return;
+    }
+    let win_key = ns_window as usize;
+    let should_install = if let Ok(mut map) = states().lock() {
+      let entry = map.entry(win_key).or_insert_with(|| WindowTrafficLightState {
+        x,
+        center_y,
+        installed: false,
+        observers: Vec::new(),
+      });
+      entry.x = x;
+      entry.center_y = center_y;
+      if !entry.installed {
+        entry.installed = true;
+        true
+      } else {
+        false
+      }
+    } else {
+      false
+    };
+
+    if should_install {
+      ensure_runloop_observer();
+      let center: *mut AnyObject = msg_send![class!(NSNotificationCenter), defaultCenter];
+      if !center.is_null() {
+        let mut tokens = Vec::new();
+        let close: *mut AnyObject = msg_send![ns_window, standardWindowButton: 0usize];
+        let mini: *mut AnyObject = msg_send![ns_window, standardWindowButton: 1usize];
+        let zoom: *mut AnyObject = msg_send![ns_window, standardWindowButton: 2usize];
+        let titlebar_view: *mut AnyObject = if !close.is_null() {
+          msg_send![close, superview]
+        } else {
+          std::ptr::null_mut()
+        };
+        let titlebar_container: *mut AnyObject = if !titlebar_view.is_null() {
+          msg_send![titlebar_view, superview]
+        } else {
+          std::ptr::null_mut()
+        };
+
+        for view in [close, mini, zoom, titlebar_view, titlebar_container] {
+          if !view.is_null() {
+            let _: () = msg_send![view, setPostsFrameChangedNotifications: Bool::YES];
+            if let Some(tok) =
+              register_observer(center, "NSViewFrameDidChangeNotification", view, win_key)
+            {
+              tokens.push(tok);
+            }
+          }
+        }
+
+        for notif in [
+          "NSWindowDidResizeNotification",
+          "NSWindowDidEndLiveResizeNotification",
+          "NSWindowDidBecomeKeyNotification",
+          "NSWindowDidResignKeyNotification",
+          "NSWindowDidExitFullScreenNotification",
+          "NSWindowDidDeminiaturizeNotification",
+          "NSWindowDidChangeScreenNotification",
+        ] {
+          if let Some(tok) = register_observer(center, notif, ns_window, win_key) {
+            tokens.push(tok);
+          }
+        }
+
+        let close_name = NSString::from_str("NSWindowWillCloseNotification");
+        let close_block = block2::RcBlock::new(move |_note: *mut AnyObject| {
+          let removed = states().lock().ok().and_then(|mut map| map.remove(&win_key));
+          if let Some(state) = removed {
+            let nc: *mut AnyObject = msg_send![class!(NSNotificationCenter), defaultCenter];
+            for tok in state.observers {
+              let obj = tok as *mut AnyObject;
+              if !nc.is_null() {
+                let _: () = msg_send![nc, removeObserver: obj];
+              }
+              let _: () = msg_send![obj, release];
+            }
+          }
+        });
+        let close_tok: *mut AnyObject = msg_send![
+          center,
+          addObserverForName: &*close_name,
+          object: ns_window,
+          queue: std::ptr::null_mut::<AnyObject>(),
+          usingBlock: &*close_block
+        ];
+        if !close_tok.is_null() {
+          let _: *mut AnyObject = msg_send![close_tok, retain];
+          tokens.push(close_tok as usize);
+        }
+
+        if let Ok(mut map) = states().lock() {
+          if let Some(entry) = map.get_mut(&win_key) {
+            entry.observers = tokens;
+          }
+        }
+      }
+    }
+
+    apply_layout(ns_window, x, center_y);
+  }
+}
+
+#[cfg(target_os = "macos")]
+pub fn position_macos_traffic_lights(window: &tauri::Window, x: f64, center_y: f64) {
+  let win_clone = window.clone();
+  let _ = window.run_on_main_thread(move || unsafe {
+    let Ok(raw_win) = win_clone.ns_window() else {
+      return;
+    };
+    macos_traffic_lights::position_and_observe(raw_win.cast(), x, center_y);
   });
 }
 
@@ -2875,6 +3368,7 @@ fn cue_callback_pid_file(app_data_dir: &Path) -> std::path::PathBuf {
 }
 
 #[cfg(desktop)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn cue_callback_app_file(app_data_dir: &Path) -> std::path::PathBuf {
   app_data_dir.join("cue-callback-app")
 }
@@ -3846,8 +4340,8 @@ where
   })
 }
 
-const PROXY_LATENCY_PROBE_PRIMARY: &str = "http://www.gstatic.com/generate_204";
-const PROXY_LATENCY_PROBE_FALLBACK: &str = "http://cp.cloudflare.com/generate_204";
+const PROXY_LATENCY_PROBE_PRIMARY: &str = "https://www.gstatic.com/generate_204";
+const PROXY_LATENCY_PROBE_FALLBACK: &str = "https://cp.cloudflare.com/generate_204";
 
 async fn probe_generate_204(
   client: &reqwest::Client,
@@ -4046,6 +4540,92 @@ pub async fn probe_proxy_exit_ip(raw_proxy: &str) -> Option<(String, Option<Stri
     }
   }
   None
+}
+
+#[cfg(windows)]
+pub fn assign_child_to_kill_on_close_job(child: &std::process::Child) {
+  use std::ffi::c_void;
+  use std::os::windows::io::AsRawHandle;
+  use std::sync::OnceLock;
+
+  #[repr(C)]
+  #[derive(Default)]
+  struct JobObjectBasicLimitInformation {
+    per_process_user_time_limit: i64,
+    per_job_user_time_limit: i64,
+    limit_flags: u32,
+    minimum_working_set_size: usize,
+    maximum_working_set_size: usize,
+    active_process_limit: u32,
+    affinity: usize,
+    priority_class: u32,
+    scheduling_class: u32,
+  }
+
+  #[repr(C)]
+  #[derive(Default)]
+  struct IoCounters {
+    read_operation_count: u64,
+    write_operation_count: u64,
+    other_operation_count: u64,
+    read_transfer_count: u64,
+    write_transfer_count: u64,
+    other_transfer_count: u64,
+  }
+
+  #[repr(C)]
+  #[derive(Default)]
+  struct JobObjectExtendedLimitInformation {
+    basic_limit_information: JobObjectBasicLimitInformation,
+    io_info: IoCounters,
+    process_memory_limit: usize,
+    job_memory_limit: usize,
+    peak_process_memory_used: usize,
+    peak_job_memory_used: usize,
+  }
+
+  #[link(name = "kernel32")]
+  extern "system" {
+    fn CreateJobObjectW(job_attributes: *mut c_void, name: *const u16) -> *mut c_void;
+    fn SetInformationJobObject(
+      job: *mut c_void,
+      info_class: u32,
+      info: *mut c_void,
+      info_len: u32,
+    ) -> i32;
+    fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
+  }
+
+  const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
+  const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+
+  static KILL_JOB: OnceLock<usize> = OnceLock::new();
+  let job_addr = *KILL_JOB.get_or_init(|| unsafe {
+    let job = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
+    if job.is_null() {
+      return 0;
+    }
+    let mut info = JobObjectExtendedLimitInformation::default();
+    info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    let ok = SetInformationJobObject(
+      job,
+      JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+      (&mut info as *mut JobObjectExtendedLimitInformation).cast::<c_void>(),
+      std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+    );
+    if ok == 0 {
+      return 0;
+    }
+    job as usize
+  });
+  if job_addr != 0 {
+    unsafe {
+      let _ = AssignProcessToJobObject(
+        job_addr as *mut c_void,
+        child.as_raw_handle() as *mut c_void,
+      );
+    }
+  }
 }
 
 #[cfg(mobile)]

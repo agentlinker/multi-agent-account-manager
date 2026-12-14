@@ -439,6 +439,25 @@ pub const NET_HOOK_INIT_JS: &str = r#"(() => {
     window.__maamNet = state;
 
     const TELEMETRY_RE = /google-analytics|googletagmanager|\/_mp\/|\/cdn-cgi\/rum|\/otlp\/|\/pixel\/|\/billing\/summary|\/unread-count|\/consent\/status|\/client-ip|\.(?:js|css|png|jpg|jpeg|svg|woff2?|ico)(?:\?|$)/i;
+    const UPLOAD_URL_RE = /\/(?:fs\/|upload|files\/|attachments?\/|media\/|presign|blob)/i;
+    const isBinaryBody = (body) => {
+      if (!body) return false;
+      try {
+        if (typeof FormData !== 'undefined' && body instanceof FormData) return true;
+        if (typeof Blob !== 'undefined' && body instanceof Blob) return true;
+        if (body instanceof ArrayBuffer || ArrayBuffer.isView(body)) return true;
+        if (typeof ReadableStream !== 'undefined' && body instanceof ReadableStream) return true;
+      } catch (_) {}
+      return false;
+    };
+    const isSameOrApiOrigin = (rawUrl) => {
+      try {
+        const u = new URL(rawUrl, location.origin);
+        return u.origin === location.origin || u.hostname === 'api.manus.im';
+      } catch (_) {
+        return false;
+      }
+    };
     const pushEntry = (entry) => {
       state.entries.push(entry);
       if (state.entries.length > 40) {
@@ -553,13 +572,17 @@ pub const NET_HOOK_INIT_JS: &str = r#"(() => {
       window.fetch = function(input, init) {
         let url = '';
         let method = 'GET';
+        let skipInspect = false;
         try {
           url = typeof input === 'string' ? input : (input && input.url ? String(input.url) : '');
           method = ((init && init.method) || (input && input.method) || 'GET').toUpperCase();
-        } catch (_) {}
+          skipInspect = !url || TELEMETRY_RE.test(url) || method === 'PUT' || isBinaryBody(init && init.body) || UPLOAD_URL_RE.test(url) || !isSameOrApiOrigin(url);
+        } catch (_) {
+          skipInspect = true;
+        }
         const p = origFetch(input, init);
         try {
-          if (!url || TELEMETRY_RE.test(url)) return p;
+          if (skipInspect) return p;
           const startedAt = Date.now();
           const entry = {
             id: ++state.seq,
@@ -578,7 +601,7 @@ pub const NET_HOOK_INIT_JS: &str = r#"(() => {
           pushEntry(entry);
           p.then((resp) => {
             try {
-              if (!resp) { entry.done = true; return; }
+              if (!resp || resp.bodyUsed) { entry.done = true; return; }
               const nowTs = Date.now();
               entry.status = resp.status || 0;
               entry.updatedAt = nowTs;
@@ -588,6 +611,48 @@ pub const NET_HOOK_INIT_JS: &str = r#"(() => {
               if (entry.status >= 400 && resp.clone) {
                 resp.clone().text().then((t) => {
                   entry.errorSnippet = (t || '').replace(/\s+/g, ' ').trim().slice(0, 240);
+                  entry.done = true;
+                  entry.updatedAt = Date.now();
+                }).catch(() => { entry.done = true; });
+                return;
+              }
+              const looksStream = ct.includes('event-stream') || ct.includes('ndjson') || ct.includes('stream');
+              const looksChatPost = method === 'POST' && (ct.includes('json') || ct.includes('text') || looksStream);
+              if (resp.ok && resp.clone && method === 'POST' && looksStream) {
+                entry.isStream = true;
+                void consumeStream(resp.clone(), entry);
+                return;
+              }
+              if (resp.ok && resp.clone && method === 'POST' && looksChatPost) {
+                const isApiJson = url.includes('/api/') && ct.includes('json');
+                resp.clone().text().then((raw) => {
+                  try {
+                    const sliced = (raw || '').slice(0, 262144).trim();
+                    if (sliced) {
+                      const d = JSON.parse(sliced);
+                      if (d && typeof d === 'object') {
+                        const piece = pickTextFromJson(d);
+                        if (piece.startsWith('\x00REPLACE:')) entry.text = piece.slice(9);
+                        else if (piece) entry.text += piece;
+                        if (isApiJson) {
+                          const hasErr = Boolean(d.error || d.errors || d.code || d.ok === false || d.authenticated === false);
+                          if (hasErr || url.includes('/api/session') || url.includes('/api/auth/')) {
+                            entry.errorSnippet = JSON.stringify({
+                              keys: Object.keys(d).slice(0, 12),
+                              error: d.error,
+                              errors: d.errors,
+                              code: d.code,
+                              message: d.message,
+                              status: d.status,
+                              vm_resolution_issue: d.vm_resolution_issue,
+                              ok: d.ok,
+                              authenticated: d.authenticated
+                            }).slice(0, 240);
+                          }
+                        }
+                      }
+                    }
+                  } catch (_) {}
                   entry.done = true;
                   entry.updatedAt = Date.now();
                 }).catch(() => { entry.done = true; });
@@ -613,14 +678,7 @@ pub const NET_HOOK_INIT_JS: &str = r#"(() => {
                   }
                 }).catch(() => {});
               }
-              const looksStream = ct.includes('event-stream') || ct.includes('ndjson') || ct.includes('stream');
-              const looksChatPost = method === 'POST' && (ct.includes('json') || ct.includes('text') || looksStream);
-              if (resp.ok && resp.clone && method === 'POST' && (looksStream || looksChatPost)) {
-                entry.isStream = looksStream;
-                void consumeStream(resp.clone(), entry);
-              } else {
-                entry.done = true;
-              }
+              entry.done = true;
             } catch (_) {
               entry.done = true;
             }
@@ -662,7 +720,9 @@ pub const NET_HOOK_INIT_JS: &str = r#"(() => {
       });
     }
 
-    if (typeof window.WebSocket === 'function') {
+    const netHost = (location.hostname || '').toLowerCase();
+    const skipWsHook = netHost === 'muse.ai' || netHost.endsWith('.muse.ai');
+    if (!skipWsHook && typeof window.WebSocket === 'function') {
       const OrigWS = window.WebSocket;
       window.WebSocket = new Proxy(OrigWS, {
         construct(target, args, newTarget) {

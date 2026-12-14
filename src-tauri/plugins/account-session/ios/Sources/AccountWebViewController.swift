@@ -18,6 +18,17 @@ struct MobileAccountSessionSpec {
   let switchSeq: UInt64
   let viewInstanceId: UInt64
   let isColdStart: Bool
+  let desktopBridgeScript: String?
+}
+
+private final class WeakScriptMessageProxy: NSObject, WKScriptMessageHandler {
+  weak var target: WKScriptMessageHandler?
+  init(_ target: WKScriptMessageHandler) {
+    self.target = target
+  }
+  func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+    target?.userContentController(userContentController, didReceive: message)
+  }
 }
 
 final class LegacyCookieVault {
@@ -237,6 +248,14 @@ final class AccountSessionCoordinator {
     return vc?.currentMainWebView
   }
 
+  func activeWebViewForSwitchSeq(_ switchSeq: UInt64) -> WKWebView? {
+    lock.lock()
+    let matched = latestSwitchSeq == switchSeq && activeSpec?.switchSeq == switchSeq
+    let vc = matched ? controllerRef : nil
+    lock.unlock()
+    return vc?.currentMainWebView
+  }
+
   func markCommittedAndReveal(_ switchSeq: UInt64, title: String) {
     lock.lock()
     let cur = activeSpec
@@ -390,9 +409,25 @@ final class AccountSessionCoordinator {
       "viewInstanceId": spec.viewInstanceId,
     ]))
   }
+
+  func emitDesktopActionRequested(
+    spec: MobileAccountSessionSpec,
+    requestId: String,
+    rawJson: String,
+    approvedByUser: Bool
+  ) {
+    sendEvent(switchSeq: spec.switchSeq, viewInstanceId: spec.viewInstanceId, [
+      "kind": "desktopActionRequested",
+      "switchSeq": spec.switchSeq,
+      "viewInstanceId": spec.viewInstanceId,
+      "requestId": requestId,
+      "rawJson": rawJson,
+      "approvedByUser": approvedByUser,
+    ])
+  }
 }
 
-final class AccountWebViewController: UIViewController, WKNavigationDelegate, WKUIDelegate {
+final class AccountWebViewController: UIViewController, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
   private var currentSpec: MobileAccountSessionSpec
   private var committedSent = false
   private var consecutiveLoggedOutCount = 0
@@ -453,6 +488,7 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
 
   deinit {
     probeTimer?.invalidate()
+    mainWebView?.configuration.userContentController.removeScriptMessageHandler(forName: "diehaoDesktop")
     cancelAllDownloads()
     AccountSessionCoordinator.shared.detachController(self)
   }
@@ -611,6 +647,7 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     cancelAllDownloads()
     pendingDismiss = false
     probeTimer?.invalidate()
+    mainWebView?.configuration.userContentController.removeScriptMessageHandler(forName: "diehaoDesktop")
     mainWebView?.removeFromSuperview()
     mainWebView = nil
 
@@ -661,12 +698,18 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     } else {
       config.preferences.javaScriptEnabled = true
     }
+    config.userContentController.add(WeakScriptMessageProxy(self), name: "diehaoDesktop")
     config.userContentController.addUserScript(
       WKUserScript(source: Self.hookInitScript, injectionTime: .atDocumentStart, forMainFrameOnly: true)
     )
     if let tzScript = spec.timezoneInitScript, !tzScript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
       config.userContentController.addUserScript(
         WKUserScript(source: tzScript, injectionTime: .atDocumentStart, forMainFrameOnly: false)
+      )
+    }
+    if let bridgeScript = spec.desktopBridgeScript, !bridgeScript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+      config.userContentController.addUserScript(
+        WKUserScript(source: bridgeScript, injectionTime: .atDocumentEnd, forMainFrameOnly: true)
       )
     }
 
@@ -744,6 +787,135 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     mainWebView?.stopLoading()
     if presentingViewController != nil {
       dismiss(animated: true)
+    }
+  }
+
+  private func isDesktopActionReadOnly(tool: String, args: [String: Any]?) -> Bool {
+    switch tool.lowercased() {
+    case "desktop_ui_tree", "desktop_screenshot", "desktop_browser":
+      return true
+    case "desktop_file":
+      let action = (args?["action"] as? String ?? "read").lowercased()
+      return action != "write"
+    case "desktop_clipboard":
+      let action = (args?["action"] as? String ?? "read").lowercased()
+      return action == "read"
+    default:
+      return false
+    }
+  }
+
+  private func parseDesktopActionBatch(_ rawJson: String) -> (allReadOnly: Bool, summary: String)? {
+    guard let data = rawJson.trimmingCharacters(in: .whitespacesAndNewlines).data(using: .utf8),
+          let parsed = try? JSONSerialization.jsonObject(with: data) else {
+      return nil
+    }
+    let items: [[String: Any]]
+    if let arr = parsed as? [[String: Any]] {
+      items = arr
+    } else if let obj = parsed as? [String: Any] {
+      items = [obj]
+    } else {
+      return nil
+    }
+    guard !items.isEmpty, items.count <= 6 else { return nil }
+
+    var allReadOnly = true
+    var lines: [String] = []
+    for item in items {
+      let rawTool = (item["tool"] as? String) ?? (item["name"] as? String) ?? ""
+      let tool = rawTool.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !tool.isEmpty else { return nil }
+      let args = (item["args"] as? [String: Any]) ?? (item["arguments"] as? [String: Any])
+      if !isDesktopActionReadOnly(tool: tool, args: args) {
+        allReadOnly = false
+      }
+      let target = ((item["target"] as? String) ?? (item["device"] as? String) ?? (item["host"] as? String) ?? "")
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+      let detail: String
+      switch tool.lowercased() {
+      case "desktop_shell":
+        detail = String(((args?["command"] as? String) ?? "").prefix(120))
+      case "desktop_file", "desktop_send_file":
+        detail = String(((args?["path"] as? String) ?? "").prefix(120))
+      case "desktop_open":
+        detail = String(((args?["target"] as? String) ?? "").prefix(120))
+      default:
+        detail = ""
+      }
+      let head = target.isEmpty ? tool : "\(tool) @ \(target)"
+      lines.append(detail.isEmpty ? "• \(head)" : "• \(head): \(detail)")
+    }
+    return (allReadOnly, lines.joined(separator: "\n"))
+  }
+
+  private func notifyDesktopActionRejected(requestId: String) {
+    let reqData = (try? JSONSerialization.data(withJSONObject: [requestId])) ?? Data("[\"\"]".utf8)
+    let reqArrStr = String(data: reqData, encoding: .utf8) ?? "[\"\"]"
+    let payload: [String: Any] = [
+      "ok": false,
+      "hostName": AccountSessionLanguage.text("本机", "Local"),
+      "summaryText": AccountSessionLanguage.text("用户已拒绝在远程电脑执行该操作", "User declined remote desktop action"),
+    ]
+    let payloadData = (try? JSONSerialization.data(withJSONObject: payload)) ?? Data("{}".utf8)
+    let payloadStr = String(data: payloadData, encoding: .utf8) ?? "{}"
+    let js = "window.__diehaoOnDesktopResult && window.__diehaoOnDesktopResult((\(reqArrStr))[0], \(payloadStr));"
+    mainWebView?.evaluateJavaScript(js, completionHandler: nil)
+  }
+
+  func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+    guard message.name == "diehaoDesktop" else { return }
+    guard let bodyStr = message.body as? String,
+          let data = bodyStr.data(using: .utf8),
+          let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+          let requestId = dict["requestId"] as? String,
+          let rawJson = dict["rawJson"] as? String else {
+      return
+    }
+    guard let parsed = parseDesktopActionBatch(rawJson) else {
+      DispatchQueue.main.async { [weak self] in
+        self?.notifyDesktopActionRejected(requestId: requestId)
+      }
+      return
+    }
+    let spec = currentSpec
+    if parsed.allReadOnly {
+      AccountSessionCoordinator.shared.emitDesktopActionRequested(
+        spec: spec,
+        requestId: requestId,
+        rawJson: rawJson,
+        approvedByUser: false
+      )
+      return
+    }
+    DispatchQueue.main.async { [weak self] in
+      guard let self = self, self.viewIfLoaded?.window != nil else {
+        self?.notifyDesktopActionRejected(requestId: requestId)
+        return
+      }
+      let alert = UIAlertController(
+        title: AccountSessionLanguage.text("确认远程执行电脑操作", "Confirm Remote Desktop Action"),
+        message: parsed.summary,
+        preferredStyle: .alert
+      )
+      alert.addAction(UIAlertAction(
+        title: AccountSessionLanguage.text("拒绝", "Deny"),
+        style: .cancel
+      ) { [weak self] _ in
+        self?.notifyDesktopActionRejected(requestId: requestId)
+      })
+      alert.addAction(UIAlertAction(
+        title: AccountSessionLanguage.text("允许执行", "Allow"),
+        style: .destructive
+      ) { _ in
+        AccountSessionCoordinator.shared.emitDesktopActionRequested(
+          spec: spec,
+          requestId: requestId,
+          rawJson: rawJson,
+          approvedByUser: true
+        )
+      })
+      self.present(alert, animated: true)
     }
   }
 
@@ -1181,7 +1353,9 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
       return nil
     }
     let endpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(host), port: nwPort)
-    return ProxyConfiguration(httpCONNECTProxy: endpoint)
+    var cfg = ProxyConfiguration(httpCONNECTProxy: endpoint)
+    cfg.allowFailover = false
+    return cfg
   }
 
   private static let hookInitScript = #"""
@@ -1354,8 +1528,22 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     };
     const origFetch = window.fetch;
     if (isPrimaryHost && typeof origFetch === 'function') {
+      const UPLOAD_PATH_RE = /\/(?:fs\/|upload|files\/|attachments?\/|media\/|presign|blob)/i;
+      const isBinaryReqBody = (body) => {
+        if (!body) return false;
+        try {
+          if (typeof FormData !== 'undefined' && body instanceof FormData) return true;
+          if (typeof Blob !== 'undefined' && body instanceof Blob) return true;
+          if (body instanceof ArrayBuffer || ArrayBuffer.isView(body)) return true;
+          if (typeof ReadableStream !== 'undefined' && body instanceof ReadableStream) return true;
+        } catch (_) {}
+        return false;
+      };
       window.fetch = function(...args) {
         const reqUrl = typeof args[0] === 'string' ? args[0] : (args[0] && args[0].url) || '';
+        const reqInit = args[1];
+        const reqMethod = String((reqInit && reqInit.method) || (args[0] && args[0].method) || 'GET').toUpperCase();
+        const isUploadReq = reqMethod === 'PUT' || isBinaryReqBody(reqInit && reqInit.body);
         const p = origFetch.apply(this, args);
         p.then((res) => {
           try {
@@ -1369,7 +1557,9 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
               }
             } else if (res.ok && (path === '/api/client-version' || path === '/api/auth/check' || path === '/api/profile' || path === '/api/billing/summary' || path === '/user.v1.UserService/UserInfo' || path.startsWith('/agents.v1.AgentsService/') || path.startsWith('/api/chat'))) markAuthOk();
             const ct = (res.headers && res.headers.get('content-type')) || '';
-            if (!ct.includes('event-stream') && (ct.includes('json') || ct.includes('text'))) {
+            const contentLen = parseInt((res.headers && res.headers.get('content-length')) || '0', 10) || 0;
+            const skipBodyClone = !path || isUploadReq || res.bodyUsed || contentLen > 1048576 || UPLOAD_PATH_RE.test(path);
+            if (!skipBodyClone && !ct.includes('event-stream') && !ct.includes('ndjson') && !ct.includes('stream') && (ct.includes('json') || ct.includes('text'))) {
               res.clone().text().then(inspectText).catch(() => {});
             }
           } catch (_) {}

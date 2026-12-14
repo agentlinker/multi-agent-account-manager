@@ -46,7 +46,7 @@ func DiehaoSingBoxStart(config *C.char, errorBuffer *C.char, errorCapacity C.siz
 		writeError(errorBuffer, errorCapacity, "sing-box 配置为空")
 		return 0
 	}
-	ctx := box.Context(context.Background(), include.InboundRegistry(), include.OutboundRegistry(), include.EndpointRegistry())
+	ctx := include.Context(context.Background())
 	options, err := json.UnmarshalExtendedContext[option.Options](ctx, []byte(C.GoString(config)))
 	if err != nil {
 		writeError(errorBuffer, errorCapacity, err.Error())

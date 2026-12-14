@@ -36,6 +36,7 @@ pub enum DesktopToolRisk {
 pub struct DesktopToolOutput {
   pub text: String,
   pub screenshot_jpeg_b64: Option<String>,
+  pub outbound_file: Option<(String, Option<String>)>,
 }
 
 static DESKTOP_STOP_FLAG: AtomicBool = AtomicBool::new(false);
@@ -181,30 +182,50 @@ pub fn take_group_followup_attachments(
 pub struct ParsedDesktopAction {
   pub tool: String,
   pub args: Value,
+  pub target: Option<String>,
 }
 
 #[cfg_attr(not(desktop), allow(dead_code))]
-pub fn build_desktop_control_prompt() -> String {
-  let os_label = if cfg!(target_os = "macos") {
-    "macOS"
-  } else if cfg!(target_os = "windows") {
-    "Windows"
+pub fn build_desktop_control_prompt_with_hosts(
+  local_os: Option<&str>,
+  remote_hosts: &[(String, String, String)],
+) -> String {
+  let host_os_label = local_os.or_else(|| {
+    remote_hosts
+      .first()
+      .map(|(_, _, p)| p.as_str())
+  }).unwrap_or("macOS / Windows");
+  let mut host_lines: Vec<String> = Vec::new();
+  if let Some(os) = local_os {
+    host_lines.push(format!("- 本机（{os}）：默认不传 target 即控制本机"));
+  }
+  for (dev_id, dev_name, plat) in remote_hosts {
+    host_lines.push(format!("- {dev_name}（{plat}，target=\"{dev_id}\"）"));
+  }
+  let host_section = if host_lines.is_empty() {
+    format!("当前可用电脑：{host_os_label}。")
   } else {
-    "Linux"
+    format!(
+      "当前可操控的在线电脑设备：\n{}\n\
+      说明：跨设备操作时在 JSON 中传入 \"target\"（可填设备 ID、设备名或 macOS/Windows）；仅有一台可用电脑时可省略 \"target\"。",
+      host_lines.join("\n")
+    )
   };
   format!(
-    "[本地电脑控制协议]\n\
-当前操作系统：{os_label}。查看目录或读写文件优先使用 desktop_file，仅在必要时使用与 {os_label} 匹配的 desktop_shell。\n\
-你已连接用户授权的「叠号桌面控制器」，仅当用户明确要求查看或操作当前电脑时使用。如需调用工具，请在回复中输出一个或多个 ```diehao-desktop 代码块（每块内为 JSON，支持对象或对象数组），系统会自动执行并把结果/截图回传给你继续完成任务；普通问答请勿输出该代码块。\n\
+    "[电脑控制协议]\n\
+{host_section}\n\
+查看目录或读写文件优先使用 desktop_file，仅在必要时使用与目标系统匹配的 desktop_shell。\n\
+你已连接用户授权的「叠号桌面控制器」，仅当用户明确要求查看或操作电脑时使用。如需调用工具，请在回复中输出一个或多个 ```diehao-desktop 代码块（每块内为 JSON，支持对象或对象数组），系统会自动执行并把结果/截图回传给你继续完成任务；普通问答请勿输出该代码块。\n\
 非侵入优先原则：\n\
-- 能用后台工具（desktop_file、desktop_shell / CLI / AppleScript、desktop_clipboard）完成时，优先后台完成，尽量不抢占用户当前窗口焦点、鼠标和键盘。\n\
+- 能用后台工具（desktop_file、desktop_shell / CLI / AppleScript、desktop_clipboard、desktop_send_file）完成时，优先后台完成，尽量不抢占用户当前窗口焦点、鼠标和键盘。\n\
+- 严禁通过截屏、鼠标或键盘去操作「叠号」自身聊天窗口！需要将电脑文件/图片发回当前对话（或手机端）时，直接调用 desktop_send_file(path=\"...\")。\n\
 - 仅在目标应用无后台/CLI 接口时才调用 desktop_open / desktop_mouse / desktop_keyboard，尽量用最少的快捷键步骤完成操作。\n\
 发送附件/图片说明：\n\
 - 用户的当前消息即明确指令（无需因截图中出现叠号聊天窗口而二次索要确认）。若消息附带 [本地附件文件路径]，表示用户发送的图片/文件已保存在这些绝对路径。\n\
 - 向微信/聊天软件发送图片时：先调用 desktop_clipboard(action=\"write_image\", path=\"本地图片路径\") 将图片写入系统剪贴板，再用 desktop_open 打开应用并用快捷键（如 cmd+f 搜索联系人并回车）进入目标会话，最后粘贴（cmd+v / ctrl+v）并回车发送。\n\
 格式：\n\
 ```diehao-desktop\n\
-{{\"tool\":\"工具名\",\"args\":{{参数}}}}\n\
+{{\"tool\":\"工具名\",\"target\":\"可选目标设备名或ID\",\"args\":{{参数}}}}\n\
 ```\n\
 可用工具（屏幕坐标统一使用 0..1000 归一化坐标）：\n\
 - desktop_ui_tree: {{\"max_nodes\":60}} — 读取前台窗口控件树与精确坐标（定位按钮前优先用它）\n\
@@ -214,14 +235,514 @@ pub fn build_desktop_control_prompt() -> String {
 - desktop_clipboard: {{\"action\":\"read|write|write_image\",\"text\":\"...\",\"path\":\"/abs/image.png\"}}\n\
 - desktop_open: {{\"target\":\"应用名、文件路径或 https:// 链接\"}}\n\
 - desktop_file: {{\"action\":\"list|read|write\",\"path\":\"~/Desktop\",\"content\":\"...\"}}\n\
+- desktop_send_file: {{\"path\":\"/abs/file.zip\",\"name\":\"可选显示名\"}} — 将目标电脑上的本地文件/图片直接回传到当前聊天（远程时自动加密同步至手机）\n\
 - desktop_shell: {{\"command\":\"...\",\"workdir\":\"...\",\"timeout_secs\":30}}\n\
 - desktop_browser: {{\"action\":\"fetch|search\",\"url\":\"https://...\",\"query\":\"...\",\"render_js\":false}} — 后台检索网页或抓取页面正文，不抢占用户前台浏览器焦点（查网页优先使用此工具）"
   )
 }
 
+#[allow(dead_code)]
+pub fn build_desktop_control_prompt() -> String {
+  let os_label = if cfg!(target_os = "macos") {
+    "macOS"
+  } else if cfg!(target_os = "windows") {
+    "Windows"
+  } else {
+    "Linux"
+  };
+  build_desktop_control_prompt_with_hosts(Some(os_label), &[])
+}
+
+#[cfg_attr(desktop, allow(dead_code))]
+pub fn build_mobile_webview_desktop_bridge_js(remote_hosts: &[(String, String, String)]) -> String {
+  let hosts_json = serde_json::to_string(
+    &remote_hosts
+      .iter()
+      .map(|(id, name, plat)| json!({ "id": id, "name": name, "platform": plat }))
+      .collect::<Vec<_>>(),
+  )
+  .unwrap_or_else(|_| "[]".to_string());
+  let protocol_hint = build_desktop_control_prompt_with_hosts(None, remote_hosts);
+  let protocol_json = serde_json::to_string(&protocol_hint).unwrap_or_else(|_| "\"\"".to_string());
+  format!(
+    r#"(function() {{
+  try {{
+    var hosts = {hosts_json};
+    var protocolHint = {protocol_json};
+    window.__diehaoDesktopHosts = hosts;
+    window.__diehaoDesktopProtocolHint = protocolHint;
+    if (window.__diehaoUpdateHosts) {{
+      window.__diehaoUpdateHosts(hosts, protocolHint);
+      return;
+    }}
+
+    var TOOL_RE = /^desktop_(ui_tree|screenshot|mouse|keyboard|clipboard|open|file|send_file|shell|browser)$/i;
+    var READ_ONLY_TOOLS = new Set(['desktop_ui_tree', 'desktop_screenshot', 'desktop_browser']);
+    var pendingRequests = new Map();
+    var processedEls = new WeakSet();
+    var baselineEls = new WeakSet();
+    var blockTimers = new WeakMap();
+    var reqSeq = 0;
+
+    function isEditable(el) {{
+      return !!(el && el.closest && el.closest('textarea, input, [contenteditable="true"]'));
+    }}
+
+    function extractPayload(el) {{
+      if (!el || isEditable(el)) return null;
+      var txt = (el.innerText || el.textContent || '').trim();
+      if (!txt || txt.length > 20000) return null;
+      var startIdx = -1;
+      for (var i = 0; i < txt.length; i++) {{
+        var ch = txt[i];
+        if (ch === '{{' || ch === '[') {{
+          startIdx = i;
+          break;
+        }}
+      }}
+      if (startIdx < 0) return null;
+      var candidate = txt.slice(startIdx).trim();
+      try {{
+        var parsed = JSON.parse(candidate);
+        var arr = Array.isArray(parsed) ? parsed : [parsed];
+        if (!arr.length || arr.length > 6) return null;
+        for (var j = 0; j < arr.length; j++) {{
+          var item = arr[j];
+          if (!item || typeof item !== 'object') return null;
+          var tool = String(item.tool || item.name || '').trim();
+          if (!TOOL_RE.test(tool)) return null;
+        }}
+        return {{ rawJson: candidate, items: arr }};
+      }} catch (_) {{
+        return null;
+      }}
+    }}
+
+    function isReadOnlyBatch(items) {{
+      for (var i = 0; i < items.length; i++) {{
+        var tool = String(items[i].tool || items[i].name || '').trim().toLowerCase();
+        var args = items[i].args || items[i].arguments || {{}};
+        if (READ_ONLY_TOOLS.has(tool)) continue;
+        if (tool === 'desktop_file' && String(args.action || 'read').toLowerCase() !== 'write') continue;
+        if (tool === 'desktop_clipboard' && String(args.action || 'read').toLowerCase() === 'read') continue;
+        return false;
+      }}
+      return true;
+    }}
+
+    function formatBatchSummary(items) {{
+      return items.map(function(it) {{
+        var t = String(it.tool || it.name || '').trim();
+        var a = it.args || it.arguments || {{}};
+        var tgt = it.target || it.device || it.host ? (' @ ' + (it.target || it.device || it.host)) : '';
+        if (t === 'desktop_shell') return t + tgt + ': ' + String(a.command || '').slice(0, 60);
+        if (t === 'desktop_file' || t === 'desktop_send_file') return t + tgt + ': ' + String(a.path || '');
+        return t + tgt;
+      }}).join('；');
+    }}
+
+    function postToNative(requestId, rawJson) {{
+      var payloadStr = JSON.stringify({{
+        requestId: requestId,
+        rawJson: rawJson
+      }});
+      if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.diehaoDesktop) {{
+        window.webkit.messageHandlers.diehaoDesktop.postMessage(payloadStr);
+        return true;
+      }}
+      if (window.__diehaoDesktop && typeof window.__diehaoDesktop.postAction === 'function') {{
+        window.__diehaoDesktop.postAction(requestId, rawJson, false);
+        return true;
+      }}
+      return false;
+    }}
+
+    function ensureCardHost(anchorEl) {{
+      var wrap = anchorEl.closest('pre') || anchorEl;
+      if (wrap._dhCard && wrap._dhCard.isConnected) return wrap._dhCard;
+      var card = document.createElement('div');
+      card.setAttribute('data-dh-desktop-card', '1');
+      card.style.cssText = 'margin:6px 0 8px 0;padding:8px 10px;border-radius:10px;border:1px solid rgba(59,130,246,0.35);background:rgba(239,246,255,0.92);color:#1e293b;font-size:12px;line-height:1.45;font-family:-apple-system,BlinkMacSystemFont,sans-serif;';
+      if (wrap.parentNode) {{
+        wrap.parentNode.insertBefore(card, wrap.nextSibling);
+      }}
+      wrap._dhCard = card;
+      return card;
+    }}
+
+    function triggerExecute(el, info) {{
+      var reqId = 'dh_' + Date.now() + '_' + (++reqSeq);
+      var card = ensureCardHost(el);
+      card.innerHTML = '';
+      var span = document.createElement('span');
+      span.textContent = '💻 正在远程电脑执行：' + formatBatchSummary(info.items) + ' …';
+      card.appendChild(span);
+      pendingRequests.set(reqId, {{ card: card, info: info }});
+      if (!postToNative(reqId, info.rawJson)) {{
+        pendingRequests.delete(reqId);
+        card.textContent = '❌ 无法连接叠号原生控制桥';
+      }}
+    }}
+
+    function renderManualOrApproval(el, info, isBaseline) {{
+      var card = ensureCardHost(el);
+      card.innerHTML = '';
+      var label = document.createElement('div');
+      label.style.cssText = 'font-weight:600;margin-bottom:6px;word-break:break-word;';
+      label.textContent = (isBaseline ? '💻 电脑操作指令：' : '⚠️ 需原生弹窗确认在电脑执行：') + formatBatchSummary(info.items);
+      card.appendChild(label);
+      var row = document.createElement('div');
+      row.style.cssText = 'display:flex;gap:8px;flex-wrap:wrap;';
+      var btnOk = document.createElement('button');
+      btnOk.type = 'button';
+      btnOk.textContent = isBaseline ? '在电脑上执行' : '请求执行';
+      btnOk.style.cssText = 'padding:5px 10px;border:none;border-radius:7px;background:#2563eb;color:#fff;font-size:12px;font-weight:600;cursor:pointer;';
+      btnOk.onclick = function() {{
+        triggerExecute(el, info);
+      }};
+      var btnCancel = document.createElement('button');
+      btnCancel.type = 'button';
+      btnCancel.textContent = '忽略';
+      btnCancel.style.cssText = 'padding:5px 10px;border:1px solid #cbd5e1;border-radius:7px;background:#fff;color:#475569;font-size:12px;cursor:pointer;';
+      btnCancel.onclick = function() {{
+        card.textContent = '已忽略该电脑指令';
+      }};
+      row.appendChild(btnOk);
+      row.appendChild(btnCancel);
+      card.appendChild(row);
+    }}
+
+    function handleBlock(el, isInitialScan) {{
+      if (processedEls.has(el)) return;
+      var info = extractPayload(el);
+      if (!info) return;
+      if (isInitialScan) {{
+        baselineEls.add(el);
+        processedEls.add(el);
+        renderManualOrApproval(el, info, true);
+        return;
+      }}
+      if (baselineEls.has(el)) return;
+      if (blockTimers.has(el)) {{
+        clearTimeout(blockTimers.get(el));
+      }}
+      var timer = setTimeout(function() {{
+        blockTimers.delete(el);
+        if (processedEls.has(el) || !el.isConnected) return;
+        var latest = extractPayload(el);
+        if (!latest) return;
+        processedEls.add(el);
+        if (isReadOnlyBatch(latest.items)) {{
+          triggerExecute(el, latest);
+        }} else {{
+          renderManualOrApproval(el, latest, false);
+        }}
+      }}, 1200);
+      blockTimers.set(el, timer);
+    }}
+
+    function scanAll(isInitial) {{
+      var nodes = document.querySelectorAll('pre, code');
+      for (var i = 0; i < nodes.length; i++) {{
+        var n = nodes[i];
+        if (n.tagName === 'CODE' && n.closest('pre')) continue;
+        handleBlock(n, isInitial);
+      }}
+    }}
+
+    function findChatInput() {{
+      var cands = Array.from(document.querySelectorAll('textarea, [contenteditable="true"], input[type="text"], input:not([type])'));
+      var best = null;
+      var bestTop = -1;
+      for (var i = 0; i < cands.length; i++) {{
+        var el = cands[i];
+        if (el.disabled || el.readOnly) continue;
+        var rect = el.getBoundingClientRect();
+        if (rect.width < 80 || rect.height < 18 || rect.bottom <= 0) continue;
+        if (rect.top >= bestTop) {{
+          bestTop = rect.top;
+          best = el;
+        }}
+      }}
+      return best;
+    }}
+
+    function fillInputElement(el, text) {{
+      if (!el) return false;
+      try {{
+        el.focus();
+        if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') {{
+          var proto = el.tagName === 'TEXTAREA' ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
+          var setter = Object.getOwnPropertyDescriptor(proto, 'value');
+          if (setter && setter.set) {{
+            setter.set.call(el, text);
+          }} else {{
+            el.value = text;
+          }}
+          el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+          el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+          return true;
+        }}
+        if (el.isContentEditable) {{
+          el.textContent = '';
+          try {{
+            document.execCommand('insertText', false, text);
+          }} catch (_) {{
+            el.textContent = text;
+          }}
+          el.dispatchEvent(new InputEvent('input', {{ bubbles: true, data: text, inputType: 'insertText' }}));
+          return true;
+        }}
+      }} catch (_) {{}}
+      return false;
+    }}
+
+    function findSendButton(inputEl) {{
+      var root = (inputEl && inputEl.closest('form')) || (inputEl && inputEl.parentElement && inputEl.parentElement.parentElement) || document.body;
+      var btns = Array.from(root.querySelectorAll('button, [role="button"]'));
+      for (var i = btns.length - 1; i >= 0; i--) {{
+        var b = btns[i];
+        if (b.disabled || b.getAttribute('aria-disabled') === 'true') continue;
+        if (b.closest('[data-dh-desktop-card]') || b.closest('[data-dh-pill]')) continue;
+        var rect = b.getBoundingClientRect();
+        if (rect.width < 16 || rect.height < 16) continue;
+        var hint = ((b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '') + ' ' + (b.textContent || '')).toLowerCase();
+        if (b.type === 'submit' || /send|submit|发送|确认/.test(hint)) return b;
+      }}
+      var inRect = inputEl ? inputEl.getBoundingClientRect() : null;
+      if (inRect) {{
+        for (var j = btns.length - 1; j >= 0; j--) {{
+          var c = btns[j];
+          if (c.disabled || c.closest('[data-dh-desktop-card]') || c.closest('[data-dh-pill]')) continue;
+          var r = c.getBoundingClientRect();
+          if (r.width >= 20 && r.height >= 20 && r.left >= inRect.left && Math.abs(r.top - inRect.top) < 100 && c.querySelector('svg')) {{
+            return c;
+          }}
+        }}
+      }}
+      return null;
+    }}
+
+    function fillAndSubmitReply(text) {{
+      var inp = findChatInput();
+      if (!inp || !fillInputElement(inp, text)) return false;
+      setTimeout(function() {{
+        var btn = findSendButton(inp);
+        if (btn && !btn.disabled) {{
+          btn.click();
+        }} else {{
+          inp.dispatchEvent(new KeyboardEvent('keydown', {{ key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }}));
+        }}
+      }}, 180);
+      return true;
+    }}
+
+    window.__diehaoOnDesktopResult = function(requestId, res) {{
+      var entry = pendingRequests.get(requestId);
+      pendingRequests.delete(requestId);
+      var summary = (res && res.summaryText) ? String(res.summaryText) : '已执行完成';
+      var ok = !!(res && res.ok);
+      var hostName = (res && res.hostName) ? String(res.hostName) : '远程电脑';
+      if (entry && entry.card) {{
+        var card = entry.card;
+        card.innerHTML = '';
+        card.style.borderColor = ok ? 'rgba(22,163,74,0.45)' : 'rgba(220,38,38,0.45)';
+        card.style.background = ok ? 'rgba(240,253,244,0.95)' : 'rgba(254,242,242,0.95)';
+        var head = document.createElement('div');
+        head.style.cssText = 'font-weight:600;margin-bottom:4px;';
+        head.textContent = ok ? ('✓ 已在 ' + hostName + ' 执行') : ('✗ ' + hostName + ' 执行失败');
+        card.appendChild(head);
+        var pre = document.createElement('pre');
+        pre.style.cssText = 'margin:4px 0;padding:6px;border-radius:6px;background:rgba(15,23,42,0.06);white-space:pre-wrap;word-break:break-word;max-height:140px;overflow:auto;font-size:11px;';
+        pre.textContent = summary;
+        card.appendChild(pre);
+        var autoFilled = fillAndSubmitReply(summary);
+        var tip = document.createElement('div');
+        tip.style.cssText = 'display:flex;gap:8px;align-items:center;margin-top:4px;';
+        var statusTxt = document.createElement('span');
+        statusTxt.style.cssText = 'font-size:11px;color:#475569;flex:1;';
+        statusTxt.textContent = autoFilled ? '已回传给当前对话继续分析' : '未识别到发送按钮，请点右侧按钮填入';
+        var fillBtn = document.createElement('button');
+        fillBtn.type = 'button';
+        fillBtn.textContent = '填入输入框';
+        fillBtn.style.cssText = 'padding:3px 8px;border:1px solid #cbd5e1;border-radius:6px;background:#fff;font-size:11px;cursor:pointer;';
+        fillBtn.onclick = function() {{ fillInputElement(findChatInput(), summary); }};
+        tip.appendChild(statusTxt);
+        tip.appendChild(fillBtn);
+        card.appendChild(tip);
+      }}
+    }};
+
+    function ensureBadge() {{
+      if (!document.body) return;
+      var old = document.querySelector('[data-dh-pill]');
+      if (old) old.remove();
+      var pill = document.createElement('div');
+      pill.setAttribute('data-dh-pill', '1');
+      pill.style.cssText = 'position:fixed;top:10px;right:10px;z-index:99999;font-family:-apple-system,BlinkMacSystemFont,sans-serif;';
+      var btn = document.createElement('button');
+      btn.type = 'button';
+      btn.textContent = '💻 ' + window.__diehaoDesktopHosts.length + '台电脑在线';
+      btn.style.cssText = 'padding:4px 9px;border-radius:999px;border:1px solid rgba(37,99,235,0.35);background:rgba(255,255,255,0.9);backdrop-filter:blur(8px);color:#1d4ed8;font-size:11px;font-weight:600;box-shadow:0 2px 8px rgba(0,0,0,0.08);cursor:pointer;';
+      var pop = document.createElement('div');
+      pop.style.cssText = 'display:none;margin-top:6px;width:230px;padding:10px;border-radius:12px;border:1px solid #e2e8f0;background:#fff;box-shadow:0 8px 24px rgba(15,23,42,0.16);color:#0f172a;font-size:12px;';
+      btn.onclick = function() {{
+        pop.style.display = pop.style.display === 'none' ? 'block' : 'none';
+      }};
+      var popTitle = document.createElement('div');
+      popTitle.style.cssText = 'font-weight:600;margin-bottom:4px;';
+      popTitle.textContent = '可远程操控的在线电脑';
+      pop.appendChild(popTitle);
+      window.__diehaoDesktopHosts.forEach(function(h) {{
+        var row = document.createElement('div');
+        row.style.cssText = 'padding:3px 0;border-bottom:1px solid #f1f5f9;';
+        row.textContent = '• ' + String(h.name || '') + ' (' + String(h.platform || '') + ')';
+        pop.appendChild(row);
+      }});
+      var injectBtn = document.createElement('button');
+      injectBtn.type = 'button';
+      injectBtn.textContent = '插入控电脑指令到输入框';
+      injectBtn.style.cssText = 'margin-top:8px;width:100%;padding:6px;border:none;border-radius:8px;background:#2563eb;color:#fff;font-size:12px;font-weight:600;cursor:pointer;';
+      injectBtn.onclick = function() {{
+        var inp = findChatInput();
+        var curVal = inp ? (inp.value || inp.textContent || '').trim() : '';
+        var combined = window.__diehaoDesktopProtocolHint + (curVal ? ('\n\n我的指令：' + curVal) : '\n\n请先等待我描述具体要电脑做的事。');
+        fillInputElement(inp, combined);
+        pop.style.display = 'none';
+      }};
+      pop.appendChild(injectBtn);
+      pill.appendChild(btn);
+      pill.appendChild(pop);
+      document.body.appendChild(pill);
+    }}
+
+    window.__diehaoUpdateHosts = function(newHosts, newHint) {{
+      window.__diehaoDesktopHosts = newHosts || [];
+      if (newHint) window.__diehaoDesktopProtocolHint = newHint;
+      ensureBadge();
+      scanAll(false);
+    }};
+
+    function start() {{
+      ensureBadge();
+      scanAll(true);
+      var observer = new MutationObserver(function(mutations) {{
+        for (var i = 0; i < mutations.length; i++) {{
+          var m = mutations[i];
+          if (m.type === 'characterData') {{
+            var p = m.target && m.target.parentElement;
+            var block = p && p.closest ? p.closest('pre, code') : null;
+            if (block) handleBlock(block.closest('pre') || block, false);
+          }} else if (m.addedNodes && m.addedNodes.length) {{
+            for (var j = 0; j < m.addedNodes.length; j++) {{
+              var node = m.addedNodes[j];
+              if (node.nodeType !== 1) continue;
+              if (node.matches && node.matches('pre, code')) {{
+                handleBlock(node.closest('pre') || node, false);
+              }}
+              var inner = node.querySelectorAll ? node.querySelectorAll('pre, code') : [];
+              for (var k = 0; k < inner.length; k++) {{
+                if (inner[k].tagName === 'CODE' && inner[k].closest('pre')) continue;
+                handleBlock(inner[k], false);
+              }}
+            }}
+          }}
+        }}
+      }});
+      if (document.body) {{
+        observer.observe(document.body, {{ childList: true, subtree: true, characterData: true }});
+      }}
+    }}
+
+    window.__diehaoDesktopInstalled = true;
+    if (document.readyState === 'loading') {{
+      document.addEventListener('DOMContentLoaded', start, {{ once: true }});
+    }} else {{
+      start();
+    }}
+  }} catch (_) {{}}
+}})();"#,
+  )
+}
+
+fn is_known_desktop_tool(name: &str) -> bool {
+  matches!(
+    name,
+    "desktop_ui_tree"
+      | "desktop_screenshot"
+      | "desktop_mouse"
+      | "desktop_keyboard"
+      | "desktop_clipboard"
+      | "desktop_open"
+      | "desktop_file"
+      | "desktop_send_file"
+      | "desktop_shell"
+      | "desktop_browser"
+  )
+}
+
+fn push_parsed_desktop_value(val: Value, out: &mut Vec<ParsedDesktopAction>) {
+  let items: Vec<Value> = match val {
+    Value::Array(arr) => arr,
+    other => vec![other],
+  };
+  for item in items {
+    let tool = item
+      .get("tool")
+      .or_else(|| item.get("name"))
+      .and_then(|v| v.as_str())
+      .map(str::trim)
+      .unwrap_or("")
+      .to_string();
+    if tool.is_empty() {
+      continue;
+    }
+    let args = item
+      .get("args")
+      .or_else(|| item.get("arguments"))
+      .cloned()
+      .unwrap_or_else(|| json!({}));
+    let target = item
+      .get("target")
+      .or_else(|| item.get("device"))
+      .or_else(|| item.get("host"))
+      .and_then(|v| v.as_str())
+      .map(str::trim)
+      .filter(|s| !s.is_empty())
+      .map(str::to_string);
+    out.push(ParsedDesktopAction { tool, args, target });
+    if out.len() >= 6 {
+      break;
+    }
+  }
+}
+
+pub fn parse_desktop_action_json(raw_json: &str) -> Vec<ParsedDesktopAction> {
+  let trimmed = raw_json.trim();
+  if trimmed.is_empty() {
+    return Vec::new();
+  }
+  let mut out = Vec::new();
+  if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+    push_parsed_desktop_value(val, &mut out);
+    return out;
+  }
+  for val in serde_json::Deserializer::from_str(trimmed)
+    .into_iter::<Value>()
+    .flatten()
+  {
+    push_parsed_desktop_value(val, &mut out);
+    if out.len() >= 6 {
+      break;
+    }
+  }
+  out
+}
+
 #[cfg_attr(not(desktop), allow(dead_code))]
 pub fn parse_desktop_action_blocks(reply: &str) -> Vec<ParsedDesktopAction> {
   let mut out = Vec::new();
+  let mut fallback = Vec::new();
   let mut rest = reply;
   while let Some(start_rel) = rest.find("```") {
     let after_ticks = &rest[start_rel + 3..];
@@ -229,48 +750,51 @@ pub fn parse_desktop_action_blocks(reply: &str) -> Vec<ParsedDesktopAction> {
       break;
     };
     let tag = after_ticks[..line_end_rel].trim().to_ascii_lowercase();
+    let is_explicit = tag == "diehao-desktop"
+      || tag == "diehao_desktop"
+      || tag.starts_with("diehao-desktop ")
+      || tag.starts_with("diehao_desktop ");
+    let is_generic_json = tag.is_empty() || tag == "json" || tag == "jsonc";
     let body = &after_ticks[line_end_rel + 1..];
     let (block_end, next_offset) =
       if let Some((line_start, line_end)) = crate::note_agent::find_closing_fence_line(body) {
         (line_start, line_end)
       } else if let Some(fallback_end) = body.find("```") {
         (fallback_end, fallback_end + 3)
+      } else if is_explicit {
+        (body.len(), body.len())
       } else {
         break;
       };
     let block_text = body[..block_end].trim();
     rest = &body[next_offset..];
-    if tag == "diehao-desktop" && !block_text.is_empty() {
-      if let Ok(val) = serde_json::from_str::<Value>(block_text) {
-        let items: Vec<Value> = match val {
-          Value::Array(arr) => arr,
-          other => vec![other],
-        };
-        for item in items {
-          let tool = item
-            .get("tool")
-            .or_else(|| item.get("name"))
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .unwrap_or("")
-            .to_string();
-          if tool.is_empty() {
-            continue;
-          }
-          let args = item
-            .get("args")
-            .or_else(|| item.get("arguments"))
-            .cloned()
-            .unwrap_or_else(|| json!({}));
-          out.push(ParsedDesktopAction { tool, args });
-          if out.len() >= 6 {
-            return out;
+    if block_text.is_empty() {
+      continue;
+    }
+    if is_explicit {
+      for act in parse_desktop_action_json(block_text) {
+        out.push(act);
+        if out.len() >= 6 {
+          return out;
+        }
+      }
+    } else if out.is_empty() && is_generic_json {
+      let parsed = parse_desktop_action_json(block_text);
+      if !parsed.is_empty() && parsed.iter().all(|a| is_known_desktop_tool(&a.tool)) {
+        for act in parsed {
+          fallback.push(act);
+          if fallback.len() >= 6 {
+            break;
           }
         }
       }
     }
   }
-  out
+  if !out.is_empty() {
+    out
+  } else {
+    fallback
+  }
 }
 
 pub fn cancel_all_pending_desktop_approvals() {
@@ -429,13 +953,93 @@ pub fn desktop_tool_schemas() -> Vec<Value> {
         }
       }
     }),
+    json!({
+      "type": "function",
+      "function": {
+        "name": "desktop_send_file",
+        "description": "Send a local file or image from this computer directly back into the current Diehao chat (automatically synced encrypted to mobile during remote control). NEVER use screenshot/mouse/keyboard to operate Diehao's own window.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "path": { "type": "string", "description": "Local file path to send back (<= 50MB; <= 14MB for remote mobile sync)." },
+            "name": { "type": "string", "description": "Optional display filename override." }
+          },
+          "required": ["path"]
+        }
+      }
+    }),
   ]
+}
+
+pub fn detect_sensitive_file_path(path: &std::path::Path) -> Option<&'static str> {
+  let components: Vec<String> = path
+    .components()
+    .filter_map(|c| c.as_os_str().to_str())
+    .map(|s| s.to_ascii_lowercase())
+    .collect();
+
+  for seg in &components {
+    match seg.as_str() {
+      ".ssh" => return Some("SSH 密钥目录"),
+      ".gnupg" => return Some("GPG 密钥目录"),
+      ".aws" => return Some("AWS 凭据目录"),
+      ".kube" => return Some("Kubernetes 配置目录"),
+      ".azure" => return Some("Azure 凭据目录"),
+      ".docker" => return Some("Docker 凭据目录"),
+      "keychains" => return Some("系统钥匙串目录"),
+      _ => {}
+    }
+  }
+
+  let normalized = components.join("/");
+  if normalized.ends_with("etc/shadow")
+    || normalized.ends_with("etc/gshadow")
+    || normalized.ends_with("etc/sudoers")
+  {
+    return Some("系统敏感权限文件");
+  }
+
+  if let Some(fname) = path
+    .file_name()
+    .and_then(|s| s.to_str())
+    .map(|s| s.to_ascii_lowercase())
+  {
+    if matches!(
+      fname.as_str(),
+      "id_rsa"
+        | "id_ed25519"
+        | "id_ecdsa"
+        | "id_dsa"
+        | ".netrc"
+        | ".npmrc"
+        | ".pypirc"
+        | ".git-credentials"
+        | "credentials.json"
+        | "login data"
+        | "cookies"
+    ) {
+      return Some("敏感凭据或密钥文件");
+    }
+    if fname == ".env"
+      || (fname.starts_with(".env.")
+        && !matches!(
+          fname.as_str(),
+          ".env.example" | ".env.sample" | ".env.template"
+        ))
+    {
+      return Some("环境变量密钥文件 (.env)");
+    }
+  }
+  None
 }
 
 #[cfg_attr(not(desktop), allow(dead_code))]
 pub fn classify_tool_risk(name: &str, args: &Value) -> DesktopToolRisk {
   match name {
-    "desktop_ui_tree" | "desktop_screenshot" | "desktop_browser" => DesktopToolRisk::ReadOnly,
+    "desktop_ui_tree"
+    | "desktop_screenshot"
+    | "desktop_browser" => DesktopToolRisk::ReadOnly,
+    "desktop_send_file" => DesktopToolRisk::HighRisk,
     "desktop_clipboard" => {
       let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("read");
       if matches!(action, "write" | "write_image") {
@@ -534,6 +1138,10 @@ pub fn summarize_tool_call(name: &str, args: &Value) -> String {
     }
     "desktop_ui_tree" => "读取前台控件树".to_string(),
     "desktop_screenshot" => "截取屏幕".to_string(),
+    "desktop_send_file" => {
+      let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+      format!("发送文件到当前聊天：{path}")
+    }
     _ => format!("桌面工具 {name}"),
   }
 }
@@ -1018,6 +1626,7 @@ $title = if ($win) {{ [string]$win.Current.Name }} else {{ '' }}
         Ok(DesktopToolOutput {
           text: tree_json,
           screenshot_jpeg_b64: None,
+          outbound_file: None,
         })
       }
       "desktop_screenshot" => {
@@ -1061,6 +1670,7 @@ $title = if ($win) {{ [string]$win.Current.Name }} else {{ '' }}
           })
           .to_string(),
           screenshot_jpeg_b64: Some(b64),
+          outbound_file: None,
         })
       }
       "desktop_mouse" => {
@@ -1143,6 +1753,7 @@ $title = if ($win) {{ [string]$win.Current.Name }} else {{ '' }}
           Ok(DesktopToolOutput {
             text: format!("ok: mouse {action} at ({abs_x}, {abs_y})"),
             screenshot_jpeg_b64: None,
+            outbound_file: None,
           })
         })?
       }
@@ -1169,6 +1780,7 @@ $title = if ($win) {{ [string]$win.Current.Name }} else {{ '' }}
               Ok(DesktopToolOutput {
                 text: format!("ok: typed {char_count} chars"),
                 screenshot_jpeg_b64: None,
+                outbound_file: None,
               })
             })?
           }
@@ -1221,6 +1833,7 @@ $title = if ($win) {{ [string]$win.Current.Name }} else {{ '' }}
               Ok(DesktopToolOutput {
                 text: format!("ok: hotkey {}", raw_keys.join("+")),
                 screenshot_jpeg_b64: None,
+                outbound_file: None,
               })
             })?
           }
@@ -1241,6 +1854,7 @@ $title = if ($win) {{ [string]$win.Current.Name }} else {{ '' }}
             Ok(DesktopToolOutput {
               text: clipped,
               screenshot_jpeg_b64: None,
+              outbound_file: None,
             })
           }
           "write" => {
@@ -1250,6 +1864,7 @@ $title = if ($win) {{ [string]$win.Current.Name }} else {{ '' }}
             Ok(DesktopToolOutput {
               text: format!("ok: copied {} chars", text.chars().count()),
               screenshot_jpeg_b64: None,
+              outbound_file: None,
             })
           }
           "write_image" => {
@@ -1273,6 +1888,7 @@ $title = if ($win) {{ [string]$win.Current.Name }} else {{ '' }}
             Ok(DesktopToolOutput {
               text: format!("ok: copied image {}x{} ({}) to clipboard", width, height, path.display()),
               screenshot_jpeg_b64: None,
+              outbound_file: None,
             })
           }
           other => Err(format!("未知剪贴板动作: {other}")),
@@ -1312,6 +1928,7 @@ $title = if ($win) {{ [string]$win.Current.Name }} else {{ '' }}
                   return Ok(DesktopToolOutput {
                     text: format!("ok: opened app {candidate}"),
                     screenshot_jpeg_b64: None,
+                    outbound_file: None,
                   });
                 }
               }
@@ -1327,6 +1944,7 @@ $title = if ($win) {{ [string]$win.Current.Name }} else {{ '' }}
         Ok(DesktopToolOutput {
           text: format!("ok: opened {expanded}"),
           screenshot_jpeg_b64: None,
+          outbound_file: None,
         })
       }
       "desktop_file" => {
@@ -1355,6 +1973,7 @@ $title = if ($win) {{ [string]$win.Current.Name }} else {{ '' }}
             Ok(DesktopToolOutput {
               text: entries.join("\n"),
               screenshot_jpeg_b64: None,
+              outbound_file: None,
             })
           }
           "read" => {
@@ -1368,6 +1987,7 @@ $title = if ($win) {{ [string]$win.Current.Name }} else {{ '' }}
             Ok(DesktopToolOutput {
               text: content,
               screenshot_jpeg_b64: None,
+              outbound_file: None,
             })
           }
           "write" => {
@@ -1380,10 +2000,75 @@ $title = if ($win) {{ [string]$win.Current.Name }} else {{ '' }}
             Ok(DesktopToolOutput {
               text: format!("ok: wrote {} bytes to {}", content.len(), path.display()),
               screenshot_jpeg_b64: None,
+              outbound_file: None,
             })
           }
           other => Err(format!("未知文件动作: {other}")),
         }
+      }
+      "desktop_send_file" => {
+        const MAX_SEND_FILE_BYTES: u64 = 50 * 1024 * 1024;
+        let raw_path = args
+          .get("path")
+          .and_then(|v| v.as_str())
+          .map(str::trim)
+          .filter(|s| !s.is_empty())
+          .ok_or_else(|| "desktop_send_file 需要提供文件路径 path".to_string())?;
+        let path = expand_user_path(raw_path);
+        let meta = std::fs::metadata(&path)
+          .map_err(|e| format!("无法访问文件 {}: {e}", path.display()))?;
+        if !meta.is_file() {
+          return Err(format!("目标不是普通文件：{}", path.display()));
+        }
+        let size = meta.len();
+        if size > MAX_SEND_FILE_BYTES {
+          return Err(format!(
+            "文件体积 ({} MB) 超过单次发送 50MB 上限",
+            (size / (1024 * 1024)).max(1)
+          ));
+        }
+        let canonical = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        if let Some(reason) = detect_sensitive_file_path(&canonical) {
+          return Err(format!(
+            "安全策略拒绝发送敏感凭据文件（{reason}）：{}",
+            canonical.display()
+          ));
+        }
+        let raw_abs = canonical.to_string_lossy().to_string();
+        #[cfg(windows)]
+        let abs_str = raw_abs
+          .strip_prefix(r"\\?\")
+          .filter(|s| !s.starts_with("UNC\\"))
+          .map(str::to_string)
+          .unwrap_or(raw_abs);
+        #[cfg(not(windows))]
+        let abs_str = raw_abs;
+        let custom_name = args
+          .get("name")
+          .and_then(|v| v.as_str())
+          .map(str::trim)
+          .filter(|s| !s.is_empty())
+          .map(str::to_string);
+        let display_name = custom_name.clone().unwrap_or_else(|| {
+          canonical
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "file.bin".to_string())
+        });
+        let mut payload = json!({
+          "sent": true,
+          "path": abs_str,
+          "name": display_name,
+          "size_bytes": size,
+        });
+        if size > 14 * 1024 * 1024 {
+          payload["remote_sync_warning"] = json!("文件超过 14MB 手机远程加密同步上限，仅桌面端本地对话可直接查看");
+        }
+        Ok(DesktopToolOutput {
+          text: payload.to_string(),
+          screenshot_jpeg_b64: None,
+          outbound_file: Some((abs_str, custom_name)),
+        })
       }
       _ => Err(format!("未知桌面工具: {name}")),
     }
@@ -1490,6 +2175,7 @@ $title = if ($win) {{ [string]$win.Current.Name }} else {{ '' }}
     Ok(DesktopToolOutput {
       text: combined,
       screenshot_jpeg_b64: None,
+      outbound_file: None,
     })
   }
 
@@ -1836,6 +2522,7 @@ $title = if ($win) {{ [string]$win.Current.Name }} else {{ '' }}
             return Ok(DesktopToolOutput {
               text: summary.to_string(),
               screenshot_jpeg_b64: None,
+              outbound_file: None,
             });
           }
         }
@@ -1903,6 +2590,7 @@ $title = if ($win) {{ [string]$win.Current.Name }} else {{ '' }}
         Ok(DesktopToolOutput {
           text: out_json.to_string(),
           screenshot_jpeg_b64: None,
+          outbound_file: None,
         })
       }
       "search" => {
@@ -1932,6 +2620,7 @@ $title = if ($win) {{ [string]$win.Current.Name }} else {{ '' }}
         Ok(DesktopToolOutput {
           text: json!({ "query": query, "results": results }).to_string(),
           screenshot_jpeg_b64: None,
+          outbound_file: None,
         })
       }
       other => Err(format!("未知 desktop_browser 动作: {other}")),
@@ -1999,6 +2688,7 @@ mod tests {
         "desktop_file",
         "desktop_shell",
         "desktop_browser",
+        "desktop_send_file",
       ]
     );
   }
@@ -2071,7 +2761,7 @@ mod tests {
   fn parse_desktop_action_blocks_supports_single_array_and_aliases() {
     let text = r#"先看下控件树：
 ```diehao-desktop
-{"tool":"desktop_ui_tree","args":{"max_nodes":40}}
+{"tool":"desktop_ui_tree","target":"Diehao macOS","args":{"max_nodes":40}}
 ```
 忽略普通代码块：
 ```json
@@ -2087,8 +2777,10 @@ mod tests {
     let parsed = parse_desktop_action_blocks(text);
     assert_eq!(parsed.len(), 3);
     assert_eq!(parsed[0].tool, "desktop_ui_tree");
+    assert_eq!(parsed[0].target.as_deref(), Some("Diehao macOS"));
     assert_eq!(parsed[0].args["max_nodes"], 40);
     assert_eq!(parsed[1].tool, "desktop_open");
+    assert_eq!(parsed[1].target, None);
     assert_eq!(parsed[1].args["target"], "Calculator");
     assert_eq!(parsed[2].tool, "desktop_shell");
     assert_eq!(parsed[2].args["command"], "ls ~/Desktop");

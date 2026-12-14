@@ -599,8 +599,9 @@ where
     2. 非侵入优先：凡是能通过后台工具（desktop_browser、desktop_file、desktop_shell / CLI / AppleScript、desktop_clipboard 或已挂载的 MCP 扩展工具）完成的任务，优先后台完成，避免抢占用户当前鼠标、键盘与窗口焦点；仅在目标应用没有后台/CLI 接口时再使用 desktop_open / desktop_mouse / desktop_keyboard，并尽量用快捷键以最少步骤完成。\n\
     3. 定位窗口按钮/输入框前，优先调用 desktop_ui_tree 获取原生控件树与精确坐标；需要视觉确认或控件树不足时再调用 desktop_screenshot。\n\
     4. 查找网页文档、下载链接或搜索信息优先调用 desktop_browser（完全后台不弹窗）；目录浏览与文件读写优先使用 desktop_file，仅在必要时使用与 {os_label} 匹配的 desktop_shell 命令。\n\
-    5. 用户在当前聊天消息中发出的指令和附带的 [本地附件文件路径] 均已获得明确授权；不要仅因截图中看到叠号自身聊天窗口而向用户重复确认。需要往微信等软件发送用户附带的图片时，先用 desktop_clipboard(action=\"write_image\", path=\"本地图片路径\") 复制图片到剪贴板，再用 desktop_open 打开/切换目标应用（若尚未切到前台可再次激活），用快捷键（如 cmd+f 搜索联系人并回车）聚焦目标会话后粘贴（cmd+v / ctrl+v）并回车发送。\n\
-    6. 每次仅执行必要动作，完成后直接给出最终结果，不要复述工具调用轨迹。"
+    5. 严禁通过截屏、鼠标或键盘去操作「叠号」自身聊天窗口！当用户（包含手机端远程对话）要求把电脑上的本地文件、压缩包或图片发回给用户时，直接调用 desktop_send_file(path=\"...\") 原生工具即可，系统会自动把该文件/图片作为消息附件回传到当前对话（并自动加密同步至手机端）。\n\
+    6. 用户在当前聊天消息中发出的指令和附带的 [本地附件文件路径] 均已获得明确授权；不要仅因截图中看到叠号自身窗口而向用户重复确认。仅当要把文件发送到**微信等第三方软件**时，才使用 desktop_clipboard / desktop_open / 快捷键粘贴发送。\n\
+    7. 每次仅执行必要动作，完成后直接给出最终结果，不要复述工具调用轨迹。"
   );
 
   let mut messages: Vec<Value> = vec![
@@ -631,6 +632,37 @@ where
   let mut session_allow_gui = false;
   let mut session_allow_high_risk = false;
   let mut trace_log: Vec<String> = Vec::new();
+  let mut sent_files: Vec<(String, Option<String>)> = Vec::new();
+  let append_sent_files_markdown = |base: String, files: &[(String, Option<String>)]| -> String {
+    if files.is_empty() {
+      return base;
+    }
+    let mut links = Vec::new();
+    for (abs_path, custom_name) in files {
+      if base.contains(abs_path.as_str()) {
+        continue;
+      }
+      let name = custom_name.clone().unwrap_or_else(|| {
+        std::path::Path::new(abs_path)
+          .file_name()
+          .map(|s| s.to_string_lossy().to_string())
+          .unwrap_or_else(|| "file".to_string())
+      });
+      let kind = crate::protocol_client::classify_media_kind("", None, Some(&name));
+      if kind == "image" {
+        links.push(format!("![{name}](<{abs_path}>)"));
+      } else {
+        links.push(format!("[{name}](<{abs_path}>)"));
+      }
+    }
+    if links.is_empty() {
+      base
+    } else if base.trim().is_empty() {
+      links.join("\n")
+    } else {
+      format!("{}\n\n{}", base.trim_end(), links.join("\n"))
+    }
+  };
   let mut consecutive_failures: u32 = 0;
   let mut last_call_sig: Option<String> = None;
   let mut repeat_count: u32 = 0;
@@ -710,14 +742,16 @@ where
       .unwrap_or_default();
 
     if tool_calls.is_empty() {
-      if text_content.is_empty() {
-        return Ok(if trace_log.is_empty() {
+      let base = if text_content.is_empty() {
+        if trace_log.is_empty() {
           "操作已完成。".to_string()
         } else {
           trace_log.join("\n")
-        });
-      }
-      return Ok(text_content);
+        }
+      } else {
+        text_content
+      };
+      return Ok(append_sent_files_markdown(base, &sent_files));
     }
 
     messages.push(msg_obj);
@@ -888,6 +922,7 @@ where
           .map(|text| crate::desktop_tools::DesktopToolOutput {
             text,
             screenshot_jpeg_b64: None,
+            outbound_file: None,
           })
       } else {
         execute_desktop_tool(&tool_name, &args_val, settings).await
@@ -896,6 +931,11 @@ where
         Ok(out) => {
           consecutive_failures = 0;
           trace_log.push(format!("• [步骤 {step}] {compact_summary}"));
+          if let Some(file_entry) = out.outbound_file {
+            if !sent_files.iter().any(|(p, _)| p == &file_entry.0) {
+              sent_files.push(file_entry);
+            }
+          }
           messages.push(serde_json::json!({
             "role": "tool",
             "tool_call_id": call_id,
@@ -997,13 +1037,14 @@ where
           current_limit = 0;
         }
         _ => {
-          return Ok(format!(
+          let stopped = format!(
             "{}\n\n已在第 {} 步暂停任务。",
             trace_log.join("\n"),
             step
           )
           .trim()
-          .to_string());
+          .to_string();
+          return Ok(append_sent_files_markdown(stopped, &sent_files));
         }
       }
     }

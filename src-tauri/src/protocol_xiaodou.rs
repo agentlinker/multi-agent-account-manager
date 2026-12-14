@@ -1143,6 +1143,7 @@ pub async fn send_and_stream_reply(
   prompt: &str,
   clear_context: bool,
   progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+  checkpoint: Option<crate::protocol_client::SubmissionCheckpoint<'_, bool>>,
 ) -> ProtocolOutcome<ProtocolReply> {
   if extract_xiaodou_session(cookie_header).is_none() {
     return ProtocolOutcome::NeedsAuth("缺少小豆（豆包）登录 Cookie".to_string());
@@ -1224,6 +1225,11 @@ pub async fn send_and_stream_reply(
   let chat_url = format!(
     "{XIAODOU_API_ORIGIN}/chat/completion?aid={XIAODOU_AID}&device_platform=android&version_code={XIAODOU_VERSION_CODE}"
   );
+  if let Some(checkpoint) = checkpoint {
+    if let Err(error) = checkpoint(true).await {
+      return ProtocolOutcome::FallbackWebView(error);
+    }
+  }
   let mut resp = match client
     .post(chat_url)
     .headers(json_headers(cookie_header, "text/event-stream"))
@@ -1236,6 +1242,13 @@ pub async fn send_and_stream_reply(
   };
 
   let status = resp.status().as_u16();
+  if matches!(status, 400 | 401 | 403 | 404 | 422 | 429) {
+    if let Some(checkpoint) = checkpoint {
+      if let Err(error) = checkpoint(false).await {
+        return ProtocolOutcome::FallbackWebView(error);
+      }
+    }
+  }
   if status == 401 || status == 403 {
     return ProtocolOutcome::NeedsAuth(format!("小豆登录已过期 (HTTP {status})"));
   }

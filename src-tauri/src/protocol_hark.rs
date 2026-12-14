@@ -1,6 +1,6 @@
 use crate::protocol_client::{
   build_protocol_http_client, fetch_media_as_data_url, DirectUploadAttachment, ProtocolOutcome,
-  ProtocolReply,
+  ProtocolReply, SubmissionCheckpoint,
 };
 use crate::storage::{DirectApprovalOption, DirectApprovalRequest, GroupMediaAttachment, QuotaDetail};
 use base64::Engine as _;
@@ -1334,6 +1334,7 @@ pub async fn send_and_poll_reply(
   attachments: &[DirectUploadAttachment],
   bound_thread_url: Option<&str>,
   progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+  checkpoint: Option<SubmissionCheckpoint<'_, bool>>,
 ) -> ProtocolOutcome<ProtocolReply> {
   if cookie_header.trim().is_empty() {
     return ProtocolOutcome::NeedsAuth("缺少 Hark 登录 Cookie".to_string());
@@ -1439,6 +1440,11 @@ pub async fn send_and_poll_reply(
       send_body["attachments"] = Value::Array(uploaded_atts);
     }
 
+    if let Some(checkpoint) = checkpoint {
+      if let Err(error) = checkpoint(true).await {
+        return ProtocolOutcome::FallbackWebView(error);
+      }
+    }
     let send_resp = match client
       .post(format!("{HARK_API_BASE}/messages/send"))
       .query(&[("cid", cid.as_str())])
@@ -1451,6 +1457,13 @@ pub async fn send_and_poll_reply(
       Err(e) => return ProtocolOutcome::FallbackWebView(format!("Hark 发送请求失败: {e}")),
     };
     let status = send_resp.status().as_u16();
+    if matches!(status, 400 | 401 | 403 | 404 | 422 | 429) {
+      if let Some(checkpoint) = checkpoint {
+        if let Err(error) = checkpoint(false).await {
+          return ProtocolOutcome::FallbackWebView(error);
+        }
+      }
+    }
     if status == 401 || status == 403 {
       return ProtocolOutcome::NeedsAuth("Hark 登录已过期".to_string());
     }

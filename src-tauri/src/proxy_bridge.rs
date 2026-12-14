@@ -18,6 +18,18 @@ struct BridgeEntry {
   local_url: url::Url,
   shutdown: Option<tokio::sync::oneshot::Sender<()>>,
   last_used_ms: Arc<AtomicU64>,
+  alive: Arc<AtomicBool>,
+}
+
+fn is_transient_accept_error(err: &std::io::Error) -> bool {
+  matches!(
+    err.kind(),
+    std::io::ErrorKind::WouldBlock
+      | std::io::ErrorKind::Interrupted
+      | std::io::ErrorKind::ConnectionAborted
+      | std::io::ErrorKind::ConnectionReset
+      | std::io::ErrorKind::TimedOut
+  ) || matches!(err.raw_os_error(), Some(24 | 23 | 55 | 105 | 12))
 }
 
 const MAX_WEBVIEW_BRIDGE_ENTRIES: usize = 48;
@@ -140,12 +152,19 @@ impl PoolRouteState {
       }
     }
     let len = self.proxies.len();
-    let start = if self.dynamic_rotating && !self.manual_pinned && len > 1 {
+    if len == 0 {
+      return Vec::new();
+    }
+    if self.manual_pinned {
+      let idx = self.pinned_index.min(len - 1);
+      return vec![idx];
+    }
+    let start = if self.dynamic_rotating && len > 1 {
       let cur = self.rr_cursor % len;
       self.rr_cursor = self.rr_cursor.wrapping_add(1);
       cur
     } else {
-      self.pinned_index
+      self.pinned_index.min(len - 1)
     };
     let mut out = Vec::with_capacity(len);
     for offset in 0..len {
@@ -161,7 +180,7 @@ impl PoolRouteState {
     if idx < self.proxies.len() {
       self.fail_counts[idx] = 0;
       self.cooldown_until[idx] = None;
-      if !self.dynamic_rotating {
+      if !self.dynamic_rotating && !self.manual_pinned {
         self.pinned_index = idx;
       }
     }
@@ -177,7 +196,7 @@ impl PoolRouteState {
   }
 }
 
-type PoolListenerEntry = (url::Url, Arc<RwLock<PoolRouteState>>, Arc<AtomicBool>);
+type PoolListenerEntry = (url::Url, Arc<RwLock<PoolRouteState>>, Arc<AtomicBool>, Arc<AtomicBool>);
 static POOL_ACCOUNT_MAP: OnceLock<Mutex<HashMap<String, PoolListenerEntry>>> = OnceLock::new();
 
 pub fn is_dynamic_rotating_proxy(proxy_url: &url::Url) -> bool {
@@ -190,8 +209,10 @@ pub fn is_dynamic_rotating_proxy(proxy_url: &url::Url) -> bool {
   let Ok(guard) = map.lock() else {
     return false;
   };
-  guard.values().any(|(local_url, _, dyn_flag)| {
-    local_url.as_str() == proxy_url.as_str() && dyn_flag.load(Ordering::Relaxed)
+  guard.values().any(|(local_url, _, dyn_flag, alive)| {
+    alive.load(Ordering::Acquire)
+      && local_url.as_str() == proxy_url.as_str()
+      && dyn_flag.load(Ordering::Relaxed)
   })
 }
 
@@ -207,34 +228,37 @@ pub fn resolve_pool_http_proxy(
   }
   let map = POOL_ACCOUNT_MAP.get_or_init(|| Mutex::new(HashMap::new()));
   let mut guard = map.lock().map_err(|_| "代理池路由锁异常".to_string())?;
-  if let Some((local_url, state_arc, dyn_flag)) = guard.get(account_uuid) {
-    dyn_flag.store(dynamic_rotating, Ordering::Relaxed);
-    let url_clone = local_url.clone();
-    let pid = pool_id.to_string();
-    let uuid_owned = account_uuid.to_string();
-    match state_arc.try_write() {
-      Ok(mut w) => w.update_proxies(
-        Some(&uuid_owned),
-        &pid,
-        proxies,
-        Some(preferred_index),
-        dynamic_rotating,
-      ),
-      Err(_) => {
-        let state_clone = Arc::clone(state_arc);
-        tauri::async_runtime::spawn(async move {
-          let mut w = state_clone.write().await;
-          w.update_proxies(
-            Some(&uuid_owned),
-            &pid,
-            proxies,
-            Some(preferred_index),
-            dynamic_rotating,
-          );
-        });
+  if let Some((local_url, state_arc, dyn_flag, alive)) = guard.get(account_uuid) {
+    if alive.load(Ordering::Acquire) {
+      dyn_flag.store(dynamic_rotating, Ordering::Relaxed);
+      let url_clone = local_url.clone();
+      let pid = pool_id.to_string();
+      let uuid_owned = account_uuid.to_string();
+      match state_arc.try_write() {
+        Ok(mut w) => w.update_proxies(
+          Some(&uuid_owned),
+          &pid,
+          proxies,
+          Some(preferred_index),
+          dynamic_rotating,
+        ),
+        Err(_) => {
+          let state_clone = Arc::clone(state_arc);
+          tauri::async_runtime::spawn(async move {
+            let mut w = state_clone.write().await;
+            w.update_proxies(
+              Some(&uuid_owned),
+              &pid,
+              proxies,
+              Some(preferred_index),
+              dynamic_rotating,
+            );
+          });
+        }
       }
+      return Ok(url_clone);
     }
-    return Ok(url_clone);
+    guard.remove(account_uuid);
   }
 
   let std_listener = std::net::TcpListener::bind("127.0.0.1:0")
@@ -249,6 +273,8 @@ pub fn resolve_pool_http_proxy(
     .map_err(|e| format!("生成代理池地址失败: {e}"))?;
 
   let dyn_flag = Arc::new(AtomicBool::new(dynamic_rotating));
+  let alive = Arc::new(AtomicBool::new(true));
+  let alive_for_task = Arc::clone(&alive);
   let state_arc = Arc::new(RwLock::new(PoolRouteState::new(
     account_uuid,
     pool_id,
@@ -259,22 +285,32 @@ pub fn resolve_pool_http_proxy(
   let state_for_task = Arc::clone(&state_arc);
   tauri::async_runtime::spawn(async move {
     let Ok(listener) = TcpListener::from_std(std_listener) else {
+      alive_for_task.store(false, Ordering::Release);
       return;
     };
+    let mut consecutive_errs: u32 = 0;
     loop {
-      let Ok((stream, _)) = listener.accept().await else {
-        break;
-      };
-      let st = Arc::clone(&state_for_task);
-      tauri::async_runtime::spawn(async move {
-        let _ = handle_pool_client(stream, st).await;
-      });
+      match listener.accept().await {
+        Ok((stream, _)) => {
+          consecutive_errs = 0;
+          let st = Arc::clone(&state_for_task);
+          tauri::async_runtime::spawn(async move {
+            let _ = handle_pool_client(stream, st).await;
+          });
+        }
+        Err(err) if is_transient_accept_error(&err) && consecutive_errs < 32 => {
+          consecutive_errs += 1;
+          tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        Err(_) => break,
+      }
     }
+    alive_for_task.store(false, Ordering::Release);
   });
 
   guard.insert(
     account_uuid.to_string(),
-    (local_url.clone(), state_arc, dyn_flag),
+    (local_url.clone(), state_arc, dyn_flag, alive),
   );
   Ok(local_url)
 }
@@ -293,7 +329,7 @@ pub fn update_account_pool_route_if_present(
     let Ok(guard) = map.lock() else {
       return;
     };
-    let Some((_, state_arc, dyn_flag)) = guard.get(account_uuid) else {
+    let Some((_, state_arc, dyn_flag, _)) = guard.get(account_uuid) else {
       return;
     };
     (Arc::clone(state_arc), Arc::clone(dyn_flag))
@@ -374,7 +410,7 @@ pub fn sync_pool_routes(pool_id: &str, proxies: &[url::Url], dynamic_rotating: b
   let Ok(guard) = map.lock() else {
     return;
   };
-  for (_, (_, state_arc, dyn_flag)) in guard.iter() {
+  for (_, (_, state_arc, dyn_flag, _)) in guard.iter() {
     let pid = pool_id.to_string();
     let list = proxies.to_vec();
     match state_arc.try_write() {
@@ -427,8 +463,11 @@ fn resolve_http_proxy_bridge(upstream: &url::Url, public_only: bool) -> Result<u
   let map = BRIDGE_MAP.get_or_init(|| Mutex::new(HashMap::new()));
   let mut guard = map.lock().map_err(|_| "代理桥接缓存锁异常".to_string())?;
   if let Some(existing) = guard.get_mut(&key) {
-    existing.last_used_ms.store(now, Ordering::Relaxed);
-    return Ok(existing.local_url.clone());
+    if existing.alive.load(Ordering::Acquire) {
+      existing.last_used_ms.store(now, Ordering::Relaxed);
+      return Ok(existing.local_url.clone());
+    }
+    guard.remove(&key);
   }
 
   let std_listener = std::net::TcpListener::bind("127.0.0.1:0")
@@ -467,25 +506,37 @@ fn resolve_http_proxy_bridge(upstream: &url::Url, public_only: bool) -> Result<u
   let upstream_owned = upstream.clone();
   let last_used_ms = Arc::new(AtomicU64::new(now));
   let last_used_for_task = Arc::clone(&last_used_ms);
+  let alive = Arc::new(AtomicBool::new(true));
+  let alive_for_task = Arc::clone(&alive);
   tauri::async_runtime::spawn(async move {
     let Ok(listener) = TcpListener::from_std(std_listener) else {
+      alive_for_task.store(false, Ordering::Release);
       return;
     };
+    let mut consecutive_errs: u32 = 0;
     loop {
       tokio::select! {
         _ = &mut shutdown_rx => break,
         res = listener.accept() => {
-          let Ok((stream, _)) = res else {
-            break;
-          };
-          last_used_for_task.store(crate::storage::now_ms(), Ordering::Relaxed);
-          let upstream_clone = upstream_owned.clone();
-          tauri::async_runtime::spawn(async move {
-            let _ = handle_client(stream, upstream_clone, public_only).await;
-          });
+          match res {
+            Ok((stream, _)) => {
+              consecutive_errs = 0;
+              last_used_for_task.store(crate::storage::now_ms(), Ordering::Relaxed);
+              let upstream_clone = upstream_owned.clone();
+              tauri::async_runtime::spawn(async move {
+                let _ = handle_client(stream, upstream_clone, public_only).await;
+              });
+            }
+            Err(err) if is_transient_accept_error(&err) && consecutive_errs < 32 => {
+              consecutive_errs += 1;
+              tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(_) => break,
+          }
         }
       }
     }
+    alive_for_task.store(false, Ordering::Release);
   });
 
   guard.insert(
@@ -494,6 +545,7 @@ fn resolve_http_proxy_bridge(upstream: &url::Url, public_only: bool) -> Result<u
       local_url: local_url.clone(),
       shutdown: Some(shutdown_tx),
       last_used_ms,
+      alive,
     },
   );
   Ok(local_url)
@@ -1042,7 +1094,9 @@ async fn handle_public_media_request(
 
 async fn handle_pool_client(mut client: TcpStream, state: Arc<RwLock<PoolRouteState>>) -> Result<(), String> {
   let _ = client.set_nodelay(true);
-  let (buf, head_end) = read_http_head(&mut client).await?;
+  let (buf, head_end) = tokio::time::timeout(CONNECT_TIMEOUT, read_http_head(&mut client))
+    .await
+    .map_err(|_| "读取代理请求头超时".to_string())??;
   let head_str = std::str::from_utf8(&buf[..head_end]).map_err(|_| "HTTP 请求头非 UTF-8".to_string())?;
   let request_line = head_str.split("\r\n").next().ok_or_else(|| "缺少 HTTP 请求行".to_string())?;
   let mut parts = request_line.split_whitespace();

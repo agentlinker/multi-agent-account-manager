@@ -53,6 +53,12 @@ private struct OpenSessionArgs: Decodable {
   let switchSeq: UInt64
   let viewInstanceId: UInt64
   let isColdStart: Bool
+  let desktopBridgeScript: String?
+}
+
+private struct EvalJsArgs: Decodable {
+  let switchSeq: UInt64
+  let script: String
 }
 
 private struct UpdateTitleArgs: Decodable {
@@ -373,7 +379,8 @@ public class AccountSessionPlugin: Plugin {
         timezoneInitScript: args.timezoneInitScript,
         switchSeq: args.switchSeq,
         viewInstanceId: args.viewInstanceId,
-        isColdStart: args.isColdStart
+        isColdStart: args.isColdStart,
+        desktopBridgeScript: args.desktopBridgeScript
       )
       guard let parsedUuid = UUID(uuidString: spec.uuid) else {
         invoke.reject(AccountSessionLanguage.text("账号资料 UUID 无效", "Invalid account profile UUID"))
@@ -442,6 +449,20 @@ public class AccountSessionPlugin: Plugin {
       }
     } catch {
       invoke.reject(AccountSessionLanguage.text("更新标题参数无效", "Invalid title update arguments"))
+    }
+  }
+
+  @objc public func evalActiveWebviewJs(_ invoke: Invoke) {
+    do {
+      let args = try invoke.parseArgs(EvalJsArgs.self)
+      DispatchQueue.main.async {
+        if let wv = AccountSessionCoordinator.shared.activeWebViewForSwitchSeq(args.switchSeq) {
+          wv.evaluateJavaScript(args.script, completionHandler: nil)
+        }
+        invoke.resolve()
+      }
+    } catch {
+      invoke.reject("Invalid evalActiveWebviewJs arguments")
     }
   }
 

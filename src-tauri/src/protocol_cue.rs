@@ -1,6 +1,6 @@
 use crate::protocol_client::{
   build_protocol_http_client, extract_markdown_media, fetch_media_as_data_url, ProtocolOutcome,
-  ProtocolReply,
+  ProtocolReply, SubmissionCheckpoint,
 };
 use crate::storage::{GroupMediaAttachment, QuotaDetail};
 use futures_util::{SinkExt, StreamExt};
@@ -1423,6 +1423,7 @@ pub async fn send_and_stream_reply(
     bound_thread_url,
     None,
     progress_tx,
+    None,
   )
   .await
   {
@@ -1449,6 +1450,7 @@ pub async fn send_and_stream_reply_with_meta(
   bound_thread_url: Option<&str>,
   last_remote_event_id: Option<&str>,
   progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+  checkpoint: Option<SubmissionCheckpoint<'_, bool>>,
 ) -> ProtocolOutcome<CueSendResult> {
   if cookie_header.trim().is_empty() {
     return ProtocolOutcome::NeedsAuth("缺少 Cue 登录 Cookie".to_string());
@@ -1506,6 +1508,11 @@ pub async fn send_and_stream_reply_with_meta(
       "content": prompt
     }
   ]);
+  if let Some(checkpoint) = checkpoint {
+    if let Err(error) = checkpoint(true).await {
+      return ProtocolOutcome::FallbackWebView(error);
+    }
+  }
   if ws
     .send(Message::Text(format!("42{user_msg_pkt}").into()))
     .await

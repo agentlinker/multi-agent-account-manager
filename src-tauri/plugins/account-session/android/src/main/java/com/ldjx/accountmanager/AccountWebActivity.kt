@@ -44,7 +44,11 @@ import android.widget.TextView
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import org.json.JSONArray
+import org.json.JSONObject
+import org.json.JSONTokener
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
@@ -54,7 +58,6 @@ import androidx.webkit.ProxyConfig
 import androidx.webkit.ProxyController
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
-import org.json.JSONObject
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -109,6 +112,7 @@ class AccountWebActivity : AppCompatActivity() {
     private val pendingBlobTokens = HashMap<String, BlobInitMeta>()
     private val activeBlobSessions = HashMap<String, BlobTransferSession>()
     private val blobBridge = AndroidBlobDownloadBridge()
+    private val desktopBridge = AndroidDesktopBridge()
     private var downloadBannerHideRunnable: Runnable? = null
     private var lastDownloadedUri: Uri? = null
     private var lastDownloadedMime: String = "*/*"
@@ -472,13 +476,36 @@ class AccountWebActivity : AppCompatActivity() {
                   const origFetch = window.fetch;
                   if (typeof origFetch === 'function') {
                     window.__maamOrigFetch = origFetch;
+                    const UPLOAD_PATH_RE = /\/(?:fs\/|upload|files\/|attachments?\/|media\/|presign|blob)/i;
+                    const isBinaryReqBody = (body) => {
+                      if (!body) return false;
+                      try {
+                        if (typeof FormData !== 'undefined' && body instanceof FormData) return true;
+                        if (typeof Blob !== 'undefined' && body instanceof Blob) return true;
+                        if (body instanceof ArrayBuffer || ArrayBuffer.isView(body)) return true;
+                        if (typeof ReadableStream !== 'undefined' && body instanceof ReadableStream) return true;
+                      } catch (_) {}
+                      return false;
+                    };
                     window.fetch = function(...args) {
                       const reqUrl = typeof args[0] === 'string' ? args[0] : (args[0] && args[0].url) || '';
+                      const reqInit = args[1];
+                      const reqMethod = String((reqInit && reqInit.method) || (args[0] && args[0].method) || 'GET').toUpperCase();
+                      const isUploadReq = reqMethod === 'PUT' || isBinaryReqBody(reqInit && reqInit.body);
                       const p = origFetch.apply(this, args);
                       p.then((res) => {
                         try {
+                          let reqPath = '';
+                          try {
+                            const parsedUrl = new URL(reqUrl || '', location.origin);
+                            if (parsedUrl.origin === location.origin || parsedUrl.hostname === 'api.manus.im') {
+                              reqPath = parsedUrl.pathname;
+                            }
+                          } catch (_) {}
                           const ct = (res.headers && res.headers.get('content-type')) || '';
-                          if (!ct.includes('event-stream') && !ct.includes('ndjson') && !ct.includes('stream') && (ct.includes('json') || ct.includes('text'))) {
+                          const contentLen = parseInt((res.headers && res.headers.get('content-length')) || '0', 10) || 0;
+                          const skipBodyClone = !reqPath || isUploadReq || res.bodyUsed || contentLen > 1048576 || UPLOAD_PATH_RE.test(reqPath);
+                          if (!skipBodyClone && !ct.includes('event-stream') && !ct.includes('ndjson') && !ct.includes('stream') && (ct.includes('json') || ct.includes('text'))) {
                             res.clone().text().then(inspectText).catch(() => {});
                           }
                           if (reqUrl.includes('/api/messages') && initHost.endsWith('hark.com')) {
@@ -1140,9 +1167,13 @@ class AccountWebActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        val spec = currentSpec
+        if (spec != null && !spec.proxyUrl.isNullOrBlank() && proxyOwner?.get() !== this) {
+            applyAndroidProxyIfNeeded(spec) {}
+        }
         mainWebView?.onResume()
         popupWebView?.onResume()
-        if (mainInputEnabled) currentSpec?.let(::startIdentityProbeLoop)
+        if (mainInputEnabled) spec?.let(::startIdentityProbeLoop)
     }
 
     override fun onPause() {
@@ -1580,6 +1611,9 @@ class AccountWebActivity : AppCompatActivity() {
 
                 override fun onPageFinished(view: WebView, url: String?) {
                     if (!ownsMainView(view, spec)) return
+                    spec.desktopBridgeScript?.takeIf { it.isNotBlank() }?.let { bridgeJs ->
+                        view.evaluateJavascript(bridgeJs, null)
+                    }
                     val runnable = identityProbeRunnable
                     if (runnable != null && mainInputEnabled &&
                         lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
@@ -1707,6 +1741,9 @@ class AccountWebActivity : AppCompatActivity() {
                     created.onResume()
                     spec.timezoneInitScript?.takeIf { it.isNotBlank() }?.let { tzScript ->
                         created.evaluateJavascript(tzScript, null)
+                    }
+                    spec.desktopBridgeScript?.takeIf { it.isNotBlank() }?.let { bridgeJs ->
+                        created.evaluateJavascript(bridgeJs, null)
                     }
                     committedAuthority = Uri.parse(restoredUrl).encodedAuthority
                     AccountSessionCoordinator.emitPageCommitVisible(spec, restoredUrl)
@@ -2129,6 +2166,7 @@ class AccountWebActivity : AppCompatActivity() {
         if (view == null) return
         view.setDownloadListener(null)
         view.removeJavascriptInterface(ANDROID_DOWNLOAD_BRIDGE_NAME)
+        view.removeJavascriptInterface("__diehaoDesktop")
         if (retain && spec != null) {
             view.visibility = View.INVISIBLE
             view.clearFocus()
@@ -2207,6 +2245,9 @@ class AccountWebActivity : AppCompatActivity() {
             }
         }
         wv.addJavascriptInterface(blobBridge, ANDROID_DOWNLOAD_BRIDGE_NAME)
+        if (!isPopup) {
+            wv.addJavascriptInterface(desktopBridge, "__diehaoDesktop")
+        }
         wv.setDownloadListener(DownloadListener { url, userAgent, contentDisposition, mimeType, _ ->
             handleDownloadRequest(wv, spec, url, userAgent, contentDisposition, mimeType, isPopup)
         })
@@ -2392,7 +2433,7 @@ class AccountWebActivity : AppCompatActivity() {
             val port = if (u.port > 0) u.port else return@runCatching null
             when (scheme) {
                 "http", "https" -> Proxy(Proxy.Type.HTTP, InetSocketAddress(host, port))
-                "socks", "socks4", "socks5" -> Proxy(Proxy.Type.SOCKS, InetSocketAddress(host, port))
+                "socks", "socks4", "socks5", "socks5h" -> Proxy(Proxy.Type.SOCKS, InetSocketAddress(host, port))
                 else -> null
             }
         }.getOrNull()
@@ -2774,6 +2815,109 @@ class AccountWebActivity : AppCompatActivity() {
             }
             if (gen != null) {
                 onDownloadFailed(gen, reason.ifBlank { AccountSessionLanguage.text("下载失败", "Download failed") })
+            }
+        }
+    }
+
+    fun evaluateMainWebViewJs(script: String) {
+        val wv = mainWebView ?: return
+        wv.evaluateJavascript(script, null)
+    }
+
+    private fun isDesktopActionReadOnly(tool: String, args: JSONObject?): Boolean {
+        return when (tool.lowercase()) {
+            "desktop_ui_tree", "desktop_screenshot", "desktop_browser" -> true
+            "desktop_file" -> args?.optString("action", "read")?.lowercase() != "write"
+            "desktop_clipboard" -> args?.optString("action", "read")?.lowercase() == "read"
+            else -> false
+        }
+    }
+
+    private fun parseDesktopActionBatch(rawJson: String): Pair<Boolean, String>? {
+        val parsed = runCatching { JSONTokener(rawJson.trim()).nextValue() }.getOrNull() ?: return null
+        val arr = when (parsed) {
+            is JSONArray -> parsed
+            is JSONObject -> JSONArray().put(parsed)
+            else -> return null
+        }
+        if (arr.length() == 0 || arr.length() > 6) return null
+        var allReadOnly = true
+        val lines = ArrayList<String>(arr.length())
+        for (i in 0 until arr.length()) {
+            val item = arr.optJSONObject(i) ?: return null
+            val tool = (item.optString("tool").ifBlank { item.optString("name") }).trim()
+            if (tool.isBlank()) return null
+            val args = item.optJSONObject("args") ?: item.optJSONObject("arguments")
+            if (!isDesktopActionReadOnly(tool, args)) {
+                allReadOnly = false
+            }
+            val target = (item.optString("target").ifBlank {
+                item.optString("device").ifBlank { item.optString("host") }
+            }).trim()
+            val detail = when (tool.lowercase()) {
+                "desktop_shell" -> args?.optString("command")?.take(120) ?: ""
+                "desktop_file", "desktop_send_file" -> args?.optString("path")?.take(120) ?: ""
+                "desktop_open" -> args?.optString("target")?.take(120) ?: ""
+                else -> ""
+            }
+            val head = if (target.isNotEmpty()) "$tool @ $target" else tool
+            lines.add(if (detail.isNotEmpty()) "• $head: $detail" else "• $head")
+        }
+        return Pair(allReadOnly, lines.joinToString("\n"))
+    }
+
+    private fun notifyDesktopActionRejected(requestId: String) {
+        val reqJson = JSONObject.quote(requestId)
+        val payload = JSONObject().apply {
+            put("ok", false)
+            put("hostName", AccountSessionLanguage.text("本机", "Local"))
+            put("summaryText", AccountSessionLanguage.text("用户已拒绝在远程电脑执行该操作", "User declined remote desktop action"))
+        }.toString()
+        evaluateMainWebViewJs("window.__diehaoOnDesktopResult && window.__diehaoOnDesktopResult($reqJson, $payload);")
+    }
+
+    private inner class AndroidDesktopBridge {
+        @JavascriptInterface
+        fun postAction(requestId: String, rawJson: String, @Suppress("UNUSED_PARAMETER") ignoredApproved: Boolean) {
+            val spec = currentSpec ?: return
+            val parsed = parseDesktopActionBatch(rawJson)
+            if (parsed == null) {
+                runOnUiThread { notifyDesktopActionRejected(requestId) }
+                return
+            }
+            val (allReadOnly, summary) = parsed
+            if (allReadOnly) {
+                AccountSessionCoordinator.emitDesktopActionRequested(
+                    spec = spec,
+                    requestId = requestId,
+                    rawJson = rawJson,
+                    approvedByUser = false,
+                )
+                return
+            }
+            runOnUiThread {
+                if (isFinishing || isDestroyed) {
+                    notifyDesktopActionRejected(requestId)
+                    return@runOnUiThread
+                }
+                AlertDialog.Builder(this@AccountWebActivity)
+                    .setTitle(AccountSessionLanguage.text("确认远程执行电脑操作", "Confirm Remote Desktop Action"))
+                    .setMessage(summary)
+                    .setPositiveButton(AccountSessionLanguage.text("允许执行", "Allow")) { _, _ ->
+                        AccountSessionCoordinator.emitDesktopActionRequested(
+                            spec = spec,
+                            requestId = requestId,
+                            rawJson = rawJson,
+                            approvedByUser = true,
+                        )
+                    }
+                    .setNegativeButton(AccountSessionLanguage.text("拒绝", "Deny")) { _, _ ->
+                        notifyDesktopActionRejected(requestId)
+                    }
+                    .setOnCancelListener {
+                        notifyDesktopActionRejected(requestId)
+                    }
+                    .show()
             }
         }
     }

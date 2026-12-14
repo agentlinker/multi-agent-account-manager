@@ -100,6 +100,13 @@ class OpenSessionArgs {
     var switchSeq: Long = 0L
     var viewInstanceId: Long = 0L
     var isColdStart: Boolean = false
+    var desktopBridgeScript: String? = null
+}
+
+@InvokeArg
+class EvalJsArgs {
+    var switchSeq: Long = 0L
+    var script: String = ""
 }
 
 @InvokeArg
@@ -305,6 +312,7 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
                         switchSeq = args.switchSeq,
                         viewInstanceId = args.viewInstanceId,
                         isColdStart = args.isColdStart,
+                        desktopBridgeScript = args.desktopBridgeScript,
                     )
 
                     val existing = AccountSessionCoordinator.beginSession(spec)
@@ -337,6 +345,16 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
         val args = invoke.parseArgs(UpdateTitleArgs::class.java)
         activity.runOnUiThread {
             AccountSessionCoordinator.markCommittedAndReveal(args.switchSeq, args.title)
+            invoke.resolve(JSObject())
+        }
+    }
+
+    @Command
+    fun evalActiveWebviewJs(invoke: Invoke) {
+        val args = invoke.parseArgs(EvalJsArgs::class.java)
+        activity.runOnUiThread {
+            AccountSessionCoordinator.currentActivityIfMatching(args.switchSeq)
+                ?.evaluateMainWebViewJs(args.script)
             invoke.resolve(JSObject())
         }
     }

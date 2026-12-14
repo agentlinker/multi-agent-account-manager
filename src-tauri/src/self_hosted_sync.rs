@@ -144,6 +144,40 @@ pub enum SyncEventPayload {
     #[serde(rename = "msgId")]
     msg_id: String,
   },
+  RemoteToolCall {
+    #[serde(rename = "callId")]
+    call_id: String,
+    #[serde(rename = "targetDeviceId")]
+    target_device_id: String,
+    #[serde(rename = "sourceDeviceId")]
+    source_device_id: String,
+    tool: String,
+    args: serde_json::Value,
+    #[serde(rename = "callerName")]
+    caller_name: String,
+    #[serde(rename = "approvedByUser")]
+    approved_by_user: bool,
+  },
+  RemoteToolResult {
+    #[serde(rename = "callId")]
+    call_id: String,
+    #[serde(rename = "targetDeviceId")]
+    target_device_id: String,
+    #[serde(rename = "sourceDeviceId")]
+    source_device_id: String,
+    ok: bool,
+    text: String,
+    #[serde(rename = "screenshotJpegB64")]
+    screenshot_jpeg_b64: Option<String>,
+    #[serde(rename = "outboundFileName")]
+    outbound_file_name: Option<String>,
+    #[serde(rename = "outboundFileBlobSha256")]
+    outbound_file_blob_sha256: Option<String>,
+    #[serde(rename = "outboundFileMime")]
+    outbound_file_mime: Option<String>,
+    #[serde(rename = "outboundFileSizeBytes")]
+    outbound_file_size_bytes: Option<u64>,
+  },
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -1014,6 +1048,27 @@ mod tests {
         provider_id: ProviderId::api(),
         account_uuid: "00000000-0000-4000-8000-000000000b01".to_string(),
         msg_id: "a-1".to_string(),
+      },
+      SyncEventPayload::RemoteToolCall {
+        call_id: "call-1".to_string(),
+        target_device_id: "dev-mac-1".to_string(),
+        source_device_id: "dev-phone-1".to_string(),
+        tool: "desktop_shell".to_string(),
+        args: serde_json::json!({ "command": "uptime" }),
+        caller_name: "Muse".to_string(),
+        approved_by_user: true,
+      },
+      SyncEventPayload::RemoteToolResult {
+        call_id: "call-1".to_string(),
+        target_device_id: "dev-phone-1".to_string(),
+        source_device_id: "dev-mac-1".to_string(),
+        ok: true,
+        text: "up 2 days".to_string(),
+        screenshot_jpeg_b64: None,
+        outbound_file_name: Some("report.txt".to_string()),
+        outbound_file_blob_sha256: Some("abc123".to_string()),
+        outbound_file_mime: Some("text/plain".to_string()),
+        outbound_file_size_bytes: Some(128),
       },
     ];
     for p in variants {

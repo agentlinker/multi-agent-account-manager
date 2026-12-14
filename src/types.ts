@@ -293,8 +293,18 @@ export interface AppSettings {
   providerOrder?: string[];
 }
 
+export type AppearanceDensity = "comfortable" | "compact";
+
+export interface AppearanceConfig {
+  accent: string;
+  density: AppearanceDensity;
+  glassBlurPx: number;
+  reduceMotion: boolean;
+  performanceMode: boolean;
+}
+
 export interface AiReplyNotificationPayload {
-  kind: "direct" | "group" | "test";
+  kind: "direct" | "group" | "alert" | "test";
   title: string;
   body: string;
   providerId: string | null;
@@ -565,6 +575,14 @@ export interface GroupChatMessage {
   pendingApproval?: DirectApprovalRequest | null;
   noteActions?: AiNoteActionRecord[];
   replyToId?: string | null;
+  task?: {
+    userMsgId: string;
+    kind: "reply" | "a2a_relay" | "commander_plan" | "commander_worker" | "commander_summary";
+    submissionUnconfirmed?: boolean;
+    dotReceipt?: object;
+    awaitDispatch?: boolean;
+    hasDispatch?: boolean;
+  };
 }
 
 export interface GroupChatRecord {
@@ -627,6 +645,7 @@ export interface ManagerSnapshot {
   globalShortcutActive: boolean;
   globalShortcutError: string | null;
   groupChats: GroupChatRecord[];
+  historyStarts?: Record<string, number>;
   activeGroupId: string | null;
   externalAgents: ExternalAgentRecord[];
   cueDirectChats?: CueDirectChatRecord[];

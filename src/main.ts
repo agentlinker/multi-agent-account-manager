@@ -18,10 +18,28 @@ function localizeAccountAlias(alias: string | null | undefined): string {
   return clean === "已登录账号" ? t("已登录账号") : (alias ?? "");
 }
 import "./styles.css";
+import {
+  attachLiquidLens,
+  animateModalMorphClose,
+  animateModalMorphOpen,
+  ensureGooFilter,
+  isLiquidPerfMode,
+} from "./liquid_glass";
+import {
+  closeActiveExtensionModal,
+  collectExtensionPreservedInputIds,
+  findDesktopExtensionTab,
+  getDesktopExtensions,
+  getDesktopExtensionTabs,
+  hasActiveExtensionModal,
+  type DesktopExtensionContext,
+} from "./extensions";
 import type {
   AccountKey,
   AccountRecord,
   AiReplyNotificationPayload,
+  AppearanceConfig,
+  AppearanceDensity,
   BrowserBridgeStatus,
   BrowserBridgeUpdateResponse,
   CachedMediaPayload,
@@ -202,7 +220,7 @@ async function refreshProxyHealth(providerId: ProviderId): Promise<void> {
 
 const ICON_PROXY_STATUS = `<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="6"/><path d="M2.3 8h11.4"/><path d="M8 2a8.6 8.6 0 0 1 2.4 6A8.6 8.6 0 0 1 8 14a8.6 8.6 0 0 1-2.4-6A8.6 8.6 0 0 1 8 2z"/></svg>`;
 
-type SettingsTab = "general" | "automation" | "notifications" | "integrations" | "network";
+type SettingsTab = "general" | "appearance" | "automation" | "notifications" | "integrations" | "network";
 
 type ModalMode =
   | { kind: "none" }
@@ -212,6 +230,7 @@ type ModalMode =
   | {
       kind: "proxy-pool";
       poolId: string | null;
+      createOnly?: boolean;
       nameDraft: string;
       proxiesDraft: string;
       timezoneDraft: string;
@@ -498,6 +517,10 @@ type ModalMode =
       pdfPages?: string[] | null;
       pdfPageCount?: number | null;
       error?: string | null;
+    }
+  | {
+      kind: "command-palette";
+      query: string;
     };
 
 const groupApprovalInputDrafts: Record<string, string> = {};
@@ -906,6 +929,16 @@ function readFileAsBase64(file: File): Promise<{ dataUrl: string; base64: string
   });
 }
 
+function utf8ToBase64(text: string): string {
+  const bytes = new TextEncoder().encode(text);
+  let binary = "";
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
+
 function autoResizeComposerTextarea(el: HTMLTextAreaElement | null): void {
   if (!el) return;
   el.style.height = "auto";
@@ -1089,11 +1122,12 @@ let dashboardProviderFilter = "all";
 let dashboardStatusFilter: "all" | "alerts" | "available" = "all";
 let dashboardRefreshingAll = false;
 
-const UNREAD_STORAGE_KEY = "maam_unread_counts_v1";
+const UNREAD_STORAGE_KEY = "maam_unread_counts_v2";
 let unreadCountsMap: Record<string, number> = loadUnreadCountsMap();
 
 function loadUnreadCountsMap(): Record<string, number> {
   try {
+    localStorage.removeItem("maam_unread_counts_v1");
     const raw = localStorage.getItem(UNREAD_STORAGE_KEY);
     if (raw) {
       const parsed = JSON.parse(raw) as unknown;
@@ -1133,11 +1167,15 @@ function getUnreadCount(key: string): number {
 
 function reconcileUnreadCounts(state: ManagerSnapshot | null): void {
   if (!state) return;
+  const enabledProviders = new Set(
+    state.providers.filter((p) => p.enabled).map((p) => p.id)
+  );
   const validKeys = new Set<string>();
   for (const g of state.groupChats) {
     validKeys.add(unreadKeyForGroup(g.id));
   }
   for (const a of state.accounts) {
+    if (!enabledProviders.has(a.providerId)) continue;
     validKeys.add(unreadKeyForAccount(a.providerId, a.uuid));
   }
   for (const ext of state.externalAgents ?? []) {
@@ -1372,6 +1410,23 @@ const PROVIDER_LOGOS: Record<string, ProviderLogoSpec> = {
   dot: { src: "/logos/dot.png", fullBleed: false },
 };
 
+const UNSUPPORTED_BUILTIN_PROVIDER_IDS = new Set(["grok", "instinct"]);
+
+function isUnsupportedProvider(provider?: ProviderInfo | null): boolean {
+  if (!provider) return false;
+  return !provider.enabled || (!provider.isCustom && UNSUPPORTED_BUILTIN_PROVIDER_IDS.has(provider.id));
+}
+
+function isUnsupportedProviderId(
+  providerId?: string | null,
+  state?: ManagerSnapshot | null
+): boolean {
+  if (!providerId) return false;
+  const prov = state?.providers.find((p) => p.id === providerId);
+  if (prov) return isUnsupportedProvider(prov);
+  return UNSUPPORTED_BUILTIN_PROVIDER_IDS.has(providerId);
+}
+
 const GROUP_SKILL_PRESETS: Array<Omit<GroupSharedSkill, "id" | "enabled">> = [
   {
     name: "极致简洁中文",
@@ -1552,7 +1607,7 @@ const ICON_THEME_LIGHT = `<svg width="15" height="15" viewBox="0 0 24 24" fill="
 const ICON_THEME_SYSTEM = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>`;
 const ICON_BOLT = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>`;
 const ICON_SORT = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M6 12h12"/><path d="M10 18h4"/></svg>`;
-const ICON_GROUP = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/><path d="M8 10h.01"/><path d="M12 10h.01"/><path d="M16 10h.01"/></svg>`;
+const ICON_GROUP = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="7.5" r="3"/><path d="M6.8 20v-1.6A4.6 4.6 0 0 1 11.4 13.8h1.2a4.6 4.6 0 0 1 4.6 4.6V20"/><circle cx="5.2" cy="10" r="2.2"/><path d="M2 19.5v-.9a3.2 3.2 0 0 1 2.7-3.15"/><circle cx="18.8" cy="10" r="2.2"/><path d="M22 19.5v-.9a3.2 3.2 0 0 0-2.7-3.15"/></svg>`;
 const ICON_PIN = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"/><line x1="12" x2="12" y1="7" y2="13"/><line x1="15" x2="9" y1="10" y2="10"/></svg>`;
 const ICON_SYNC = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 2l4 4-4 4"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><path d="M7 22l-4-4 4-4"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></svg>`;
 const ICON_QR_SCAN = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7V5a2 2 0 0 1 2-2h2"/><path d="M17 3h2a2 2 0 0 1 2 2v2"/><path d="M21 17v2a2 2 0 0 1-2 2h-2"/><path d="M7 21H5a2 2 0 0 1-2-2v-2"/><line x1="7" x2="17" y1="12" y2="12"/></svg>`;
@@ -1565,8 +1620,6 @@ const ICON_ME = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" str
 const ICON_PLUS = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>`;
 const ICON_GRIP_SIX = `<svg width="15" height="15" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><circle cx="5.5" cy="3.5" r="1.3"/><circle cx="10.5" cy="3.5" r="1.3"/><circle cx="5.5" cy="8" r="1.3"/><circle cx="10.5" cy="8" r="1.3"/><circle cx="5.5" cy="12.5" r="1.3"/><circle cx="10.5" cy="12.5" r="1.3"/></svg>`;
 const ICON_CHAT_BUBBLE = `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/></svg>`;
-const ICON_CONTACTS_RAIL = `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>`;
-const ICON_POOL_RAIL = `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8"/><path d="M3.6 15h16.8"/><path d="M11.5 3a15 15 0 0 0 0 18"/><path d="M12.5 3a15 15 0 0 1 0 18"/></svg>`;
 const ICON_MORE_DOTS = `<svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></svg>`;
 const ICON_CHEVRON_DOWN = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>`;
 const ICON_CHEVRON_RIGHT = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>`;
@@ -1578,7 +1631,6 @@ const ICON_WIN_CLOSE = `<svg width="10" height="10" viewBox="0 0 12 12" stroke="
 const ICON_DASHBOARD = `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="9" rx="1"/><rect x="14" y="3" width="7" height="5" rx="1"/><rect x="14" y="12" width="7" height="9" rx="1"/><rect x="3" y="16" width="7" height="5" rx="1"/></svg>`;
 const ICON_TEMPLATE = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"/></svg>`;
 const ICON_HISTORY = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 14"/></svg>`;
-const ICON_NOTEBOOK = `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/><line x1="8" y1="7" x2="16" y2="7"/><line x1="8" y1="11" x2="16" y2="11"/></svg>`;
 const ICON_BRAIN = `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5a3 3 0 1 0-5.997.125 4 4 0 0 0-2.526 5.77 4 4 0 0 0 .556 6.588A4 4 0 1 0 12 18Z"/><path d="M12 5a3 3 0 1 1 5.997.125 4 4 0 0 1 2.526 5.77 4 4 0 0 1-.556 6.588A4 4 0 1 1 12 18Z"/><path d="M15 13a4.5 4.5 0 0 1-3-4 4.5 4.5 0 0 1-3 4"/><path d="M17.599 6.5a3 3 0 0 0 .399-1.375"/><path d="M6.003 5.125A3 3 0 0 0 6.401 6.5"/><path d="M3.477 10.896a4 4 0 0 1 .585-.396"/><path d="M19.938 10.5a4 4 0 0 1 .585.396"/><path d="M6 18a4 4 0 0 1-1.967-.516"/><path d="M19.967 17.484A4 4 0 0 1 18 18"/></svg>`;
 const ICON_NOTEBOOK_SM = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/><line x1="8" y1="7" x2="15" y2="7"/></svg>`;
 
@@ -1844,6 +1896,105 @@ function cycleThemeMode(): void {
 }
 
 applyTheme();
+
+const APPEARANCE_STORAGE_KEY = "maam_appearance_v1";
+const ACCENT_PRESETS: Array<{ label: string; color: string }> = [
+  { label: "紫罗兰", color: "#6d28d9" },
+  { label: "科技蓝", color: "#2563eb" },
+  { label: "青碧", color: "#0891b2" },
+  { label: "翠绿", color: "#10b981" },
+  { label: "暖橙", color: "#f97316" },
+  { label: "霓虹粉", color: "#ec4899" },
+  { label: "极简灰", color: "#64748b" },
+];
+
+const DEFAULT_APPEARANCE: AppearanceConfig = {
+  accent: "#2563eb",
+  density: "comfortable",
+  glassBlurPx: 28,
+  reduceMotion: false,
+  performanceMode: false,
+};
+
+function loadAppearanceConfig(): AppearanceConfig {
+  try {
+    const raw = localStorage.getItem(APPEARANCE_STORAGE_KEY);
+    if (!raw) return { ...DEFAULT_APPEARANCE };
+    const parsed = JSON.parse(raw) as Partial<AppearanceConfig>;
+    const accent =
+      typeof parsed.accent === "string" && /^#[0-9a-fA-F]{6}$/.test(parsed.accent.trim())
+        ? parsed.accent.trim()
+        : DEFAULT_APPEARANCE.accent;
+    const density: AppearanceDensity = parsed.density === "compact" ? "compact" : "comfortable";
+    const glassBlurPx = Number.isFinite(Number(parsed.glassBlurPx))
+      ? Math.max(0, Math.min(60, Math.round(Number(parsed.glassBlurPx))))
+      : DEFAULT_APPEARANCE.glassBlurPx;
+    return {
+      accent,
+      density,
+      glassBlurPx,
+      reduceMotion: Boolean(parsed.reduceMotion),
+      performanceMode: Boolean(parsed.performanceMode),
+    };
+  } catch {
+    return { ...DEFAULT_APPEARANCE };
+  }
+}
+
+let appearanceConfig: AppearanceConfig = loadAppearanceConfig();
+
+function darkenHex(hex: string, ratio = 0.14): string {
+  const clean = hex.replace("#", "");
+  if (clean.length !== 6) return hex;
+  const r = Math.max(0, Math.round(parseInt(clean.slice(0, 2), 16) * (1 - ratio)));
+  const g = Math.max(0, Math.round(parseInt(clean.slice(2, 4), 16) * (1 - ratio)));
+  const b = Math.max(0, Math.round(parseInt(clean.slice(4, 6), 16) * (1 - ratio)));
+  return `#${[r, g, b].map((n) => n.toString(16).padStart(2, "0")).join("")}`;
+}
+
+function hexToRgba(hex: string, alpha: number): string {
+  const clean = hex.replace("#", "");
+  if (clean.length !== 6) return `rgba(37, 99, 235, ${alpha})`;
+  const r = parseInt(clean.slice(0, 2), 16);
+  const g = parseInt(clean.slice(2, 4), 16);
+  const b = parseInt(clean.slice(4, 6), 16);
+  return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+}
+
+function applyAppearance(): void {
+  const rootEl = document.documentElement;
+  rootEl.style.setProperty("--primary", appearanceConfig.accent);
+  rootEl.style.setProperty("--primary-hover", darkenHex(appearanceConfig.accent, 0.14));
+  rootEl.style.setProperty("--primary-soft", hexToRgba(appearanceConfig.accent, 0.14));
+  rootEl.style.setProperty("--accent", appearanceConfig.accent);
+  rootEl.style.setProperty("--glass-blur", `${appearanceConfig.glassBlurPx}px`);
+  rootEl.dataset.density = appearanceConfig.density;
+  rootEl.dataset.reduceMotion = appearanceConfig.reduceMotion ? "true" : "false";
+  rootEl.dataset.perfMode = appearanceConfig.performanceMode ? "true" : "false";
+}
+
+function updateAppearanceConfig(patch: Partial<AppearanceConfig>, rerender = true): void {
+  appearanceConfig = {
+    ...appearanceConfig,
+    ...patch,
+    glassBlurPx: Math.max(
+      0,
+      Math.min(60, Math.round(Number(patch.glassBlurPx ?? appearanceConfig.glassBlurPx)))
+    ),
+  };
+  try {
+    localStorage.setItem(APPEARANCE_STORAGE_KEY, JSON.stringify(appearanceConfig));
+  } catch {
+    // ignore storage errors
+  }
+  applyAppearance();
+  if (rerender && snapshot) {
+    rerenderPreservingScroll();
+  }
+}
+
+applyAppearance();
+
 systemDarkQuery.addEventListener("change", () => {
   if (themeMode === "system") {
     applyTheme();
@@ -1878,9 +2029,11 @@ let mobileGroupToolsOpen = false;
 const MOBILE_COLLAPSED_GROUPS_KEY = "maam.mobile.collapsedGroups";
 const DESKTOP_COLLAPSED_GROUPS_KEY = "maam.desktop.collapsedGroups";
 const DESKTOP_PINNED_IDS_KEY = "maam.desktop.pinnedIds";
+const DESKTOP_CHAT_SORT_MODE_KEY = "maam.desktop.chatSortMode";
+const DESKTOP_CHAT_ORDER_KEY = "maam.desktop.chatOrder";
 const DESKTOP_SIDEBAR_LAYOUT_KEY = "maam_desktop_sidebar_layout_v1";
 const SYNC_INCLUDE_PROXY_KEY = "maam_sync_include_proxy";
-const DESKTOP_RAIL_DEFAULT_W = 72;
+const DESKTOP_RAIL_DEFAULT_W = 60;
 const DESKTOP_RAIL_MIN_W = 52;
 const DESKTOP_RAIL_MAX_W = 124;
 const DESKTOP_RAIL_COLLAPSE_THRESHOLD = 36;
@@ -2098,7 +2251,7 @@ function saveDesktopSidebarLayout(): void {
 }
 
 function getEffectiveRailWidth(): number {
-  return desktopSidebarLayout.railVisible ? desktopSidebarLayout.railWidth : 0;
+  return desktopSidebarLayout.railVisible ? 62 : 0;
 }
 
 function getEffectiveListWidth(): number {
@@ -2172,22 +2325,33 @@ function syncDesktopLeftPaneWidthToBackend(immediate = false): void {
   const push = () => {
     desktopBackendWidthRaf = null;
     if (!snapshot || isMobilePlatform(snapshot.platform)) return;
-    const stageEl = document.querySelector<HTMLElement>(".wx-stage");
-    const headerEl = document.querySelector<HTMLElement>(".wx-stage-header");
-    const rawWidth = stageEl
-      ? stageEl.getBoundingClientRect().left
-      : getDesktopLeftPaneWidth();
-    const rawTop = headerEl ? headerEl.getBoundingClientRect().bottom : 52;
-    const width = Number.isFinite(rawWidth) ? Math.max(0, rawWidth) : getDesktopLeftPaneWidth();
-    const topOffset = Number.isFinite(rawTop) && rawTop > 0 ? rawTop : 52;
+    const stageEl =
+      document.querySelector<HTMLElement>(".wx-workspace-body > .wx-stage") ??
+      document.querySelector<HTMLElement>(".glass-split-stage > .wx-stage") ??
+      document.querySelector<HTMLElement>(".wx-stage");
+    const headerEl =
+      stageEl?.querySelector<HTMLElement>(".wx-stage-header") ??
+      document.querySelector<HTMLElement>(".wx-stage-header") ??
+      document.querySelector<HTMLElement>(".glass-topbar");
+    const stageRect = stageEl ? stageEl.getBoundingClientRect() : null;
     const vw = Number.isFinite(window.innerWidth) ? window.innerWidth : 0;
     const vh = Number.isFinite(window.innerHeight) ? window.innerHeight : 0;
-    const key = `${width.toFixed(1)}|${topOffset.toFixed(1)}|${vw.toFixed(1)}|${vh.toFixed(1)}`;
+    const rawWidth = stageRect ? stageRect.left + 1 : getDesktopLeftPaneWidth();
+    const rawTop = headerEl ? headerEl.getBoundingClientRect().bottom : 52;
+    const rawRightInset = stageRect && vw > 0 ? vw - stageRect.right + 1 : 15;
+    const rawBottomInset = stageRect && vh > 0 ? vh - stageRect.bottom + 1 : 15;
+    const width = Number.isFinite(rawWidth) ? Math.max(0, rawWidth) : getDesktopLeftPaneWidth();
+    const topOffset = Number.isFinite(rawTop) && rawTop > 0 ? rawTop : 52;
+    const rightInset = Number.isFinite(rawRightInset) ? Math.max(0, rawRightInset) : 15;
+    const bottomInset = Number.isFinite(rawBottomInset) ? Math.max(0, rawBottomInset) : 15;
+    const key = `${width.toFixed(1)}|${topOffset.toFixed(1)}|${rightInset.toFixed(1)}|${bottomInset.toFixed(1)}|${vw.toFixed(1)}|${vh.toFixed(1)}`;
     if (lastSyncedDesktopLayoutKey === key) return;
     lastSyncedDesktopLayoutKey = key;
     void invoke<void>("set_desktop_left_pane_width", {
       width,
       topOffset,
+      rightInset,
+      bottomInset,
       viewportWidth: vw > 0 ? vw : undefined,
       viewportHeight: vh > 0 ? vh : undefined,
     }).catch(() => {});
@@ -2225,14 +2389,13 @@ function applyDesktopSidebarDom(animate = false): void {
   const rw = getEffectiveRailWidth();
   const lw = getEffectiveListWidth();
   const isMac = snapshot?.platform === "macos";
-  const safePx = isMac ? 78 : 0;
-  const listSearchPl = desktopSidebarLayout.listVisible ? Math.max(10, safePx - rw) : 10;
-  const stageHeaderPl = desktopSidebarLayout.listVisible
-    ? 16
-    : Math.max(16, safePx - rw);
+  const topbarPl = isMac ? 92 : 14;
+  const listSearchPl = 10;
+  const stageHeaderPl = 14;
 
   shell.style.setProperty("--wx-rail-w", `${rw}px`);
   shell.style.setProperty("--wx-list-w", `${lw}px`);
+  shell.style.setProperty("--wx-topbar-pl", `${topbarPl}px`);
   shell.style.setProperty("--wx-list-search-pl", `${listSearchPl}px`);
   shell.style.setProperty("--wx-stage-header-pl", `${stageHeaderPl}px`);
 
@@ -2338,14 +2501,147 @@ function setChatPlatformFilter(next: string): void {
 }
 
 const mobileCollapsedGroups = new Set<string>(loadStringSetStorage(MOBILE_COLLAPSED_GROUPS_KEY));
-type DesktopTab = "chats" | "contacts" | "pools" | "notes";
+type DesktopTab = "chats" | "contacts" | "pools" | "notes" | (string & {});
 let desktopTab: DesktopTab = "chats";
 let desktopSearchQuery = "";
 let desktopQuickMenuOpen = false;
 let desktopDrawerOpen = false;
 let groupTargetPopoverOpen = false;
+type DesktopChatSortMode = "manual" | "recent";
+function loadDesktopChatSortMode(): DesktopChatSortMode {
+  try {
+    return localStorage.getItem(DESKTOP_CHAT_SORT_MODE_KEY) === "recent" ? "recent" : "manual";
+  } catch {
+    return "manual";
+  }
+}
+function saveDesktopChatSortMode(mode: DesktopChatSortMode): void {
+  try {
+    localStorage.setItem(DESKTOP_CHAT_SORT_MODE_KEY, mode);
+  } catch {}
+}
+function loadDesktopChatOrder(): string[] {
+  try {
+    const raw = localStorage.getItem(DESKTOP_CHAT_ORDER_KEY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string") : [];
+  } catch {
+    return [];
+  }
+}
+function saveDesktopChatOrder(order: string[]): void {
+  try {
+    localStorage.setItem(DESKTOP_CHAT_ORDER_KEY, JSON.stringify(order));
+  } catch {}
+}
+
+function sortChatEntries<
+  T extends { id: string; pinned: boolean; orderRank: number; timeMs: number; activityMs: number }
+>(entries: T[]): void {
+  const orderIndexMap = new Map<string, number>();
+  desktopChatOrder.forEach((entryId, idx) => orderIndexMap.set(entryId, idx));
+  const compareManual = (a: T, b: T): number => {
+    const ai = orderIndexMap.get(a.id);
+    const bi = orderIndexMap.get(b.id);
+    if (ai !== undefined && bi !== undefined) return ai - bi;
+    if (ai !== undefined) return -1;
+    if (bi !== undefined) return 1;
+    if (a.orderRank !== b.orderRank) return a.orderRank - b.orderRank;
+    if (a.orderRank === 0) return b.timeMs - a.timeMs;
+    return 0;
+  };
+  entries.sort((a, b) => {
+    if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+    if (a.pinned) return compareManual(a, b);
+    if (desktopChatSortMode === "recent") {
+      if (a.activityMs !== b.activityMs) return b.activityMs - a.activityMs;
+      return compareManual(a, b);
+    }
+    return compareManual(a, b);
+  });
+}
+
+function applyChatOrderReorder(visibleIds: string[], reorderedVisible: string[]): void {
+  if (visibleIds.length === 0 || visibleIds.length !== reorderedVisible.length) return;
+  const visibleSet = new Set(reorderedVisible);
+  const baseOrder = [...desktopChatOrder];
+  for (const id of visibleIds) {
+    if (!baseOrder.includes(id)) baseOrder.push(id);
+  }
+  let visCursor = 0;
+  const merged = baseOrder.map((id) => (visibleSet.has(id) ? reorderedVisible[visCursor++] : id));
+  desktopChatOrder = merged;
+  saveDesktopChatOrder(merged);
+}
+
 const desktopCollapsedGroups = new Set<string>(loadStringSetStorage(DESKTOP_COLLAPSED_GROUPS_KEY));
 const desktopPinnedIds = new Set<string>(loadStringSetStorage(DESKTOP_PINNED_IDS_KEY));
+let desktopChatSortMode: DesktopChatSortMode = loadDesktopChatSortMode();
+let desktopChatOrder: string[] = loadDesktopChatOrder();
+let draggingChatEntryId: string | null = null;
+let draggingChatEntryPinned = false;
+let desktopRailAiPage = 0;
+let lastDockNavAvailHeight = 0;
+let lastDockWheelAt = 0;
+
+function computeDockNavAvailableHeight(): number {
+  const rail = document.querySelector<HTMLElement>(".lg-dock-rail");
+  if (rail && rail.clientHeight > 120) {
+    const footer = rail.querySelector<HTMLElement>(".wx-rail-footer");
+    const domain = rail.querySelector<HTMLElement>(".lg-dock-domain-switch");
+    const used = (footer?.offsetHeight ?? 236) + (domain ? domain.offsetHeight + 8 : 0) + 28;
+    const avail = Math.max(96, rail.clientHeight - used);
+    lastDockNavAvailHeight = avail;
+    return avail;
+  }
+  if (lastDockNavAvailHeight > 96) return lastDockNavAvailHeight;
+  return Math.max(120, window.innerHeight - 300);
+}
+
+let lastSyncedDesktopOverlayActive = false;
+
+function buildDesktopExtensionContext(state: ManagerSnapshot): DesktopExtensionContext {
+  return {
+    snapshot: state,
+    activeTab: desktopTab,
+    searchQuery: desktopSearchQuery,
+    setActiveTab(tab: string) {
+      desktopTab = tab;
+      desktopQuickMenuOpen = false;
+      syncDesktopOverlayActive();
+      rerenderPreservingScroll();
+    },
+    rerender: rerenderPreservingScroll,
+    syncOverlay: syncDesktopOverlayActive,
+    async closeHostModal() {
+      await setModal({ kind: "none" });
+    },
+    t,
+    tHtml,
+    escapeHtml,
+    modalOverlayClass,
+    showToast(message: string) {
+      if (!snapshot) return;
+      snapshot = { ...snapshot, notice: message };
+      rerenderPreservingScroll();
+    },
+  };
+}
+
+function syncDesktopOverlayActive(): void {
+  if (!snapshot || isMobilePlatform(snapshot.platform)) return;
+  const shouldHide =
+    modal.kind !== "none" ||
+    hasActiveExtensionModal() ||
+    Boolean(findDesktopExtensionTab(desktopTab)?.hidesNativeWebview);
+  if (lastSyncedDesktopOverlayActive === shouldHide) return;
+  lastSyncedDesktopOverlayActive = shouldHide;
+  void invoke<ManagerSnapshot>("set_modal_active", { active: shouldHide })
+    .then((nextSnap) => {
+      snapshot = nextSnap;
+    })
+    .catch(() => {});
+}
 
 function canShowDesktopDrawer(): boolean {
   return desktopDrawerOpen && window.innerWidth - getDesktopLeftPaneWidth() >= 620;
@@ -3031,100 +3327,202 @@ function getCloudSyncIndicator(state: ManagerSnapshot): {
 }
 
 function renderDesktopLeftRail(state: ManagerSnapshot): string {
-  const enabledProviders = new Set(state.providers.filter((p) => p.enabled).map((p) => p.id));
-  const anyGroupNeedsAuth = state.groupChats.some(groupHasNeedsAuth);
-  const needsAuthCount = state.accounts.filter(
-    (a) =>
-      enabledProviders.has(a.providerId) &&
-      (a.authState === "logged_out" || Boolean(findAccountPageError(state, a)))
-  ).length;
   const unreadTotal = totalUnreadCount();
-  const badgeCount = unreadTotal > 0 ? unreadTotal : (anyGroupNeedsAuth ? 1 : 0) + needsAuthCount;
-  const syncInd = getCloudSyncIndicator(state);
+
+  const allAiPills = buildAllChatPlatformFilterPills(state);
+  const aiPills = buildChatPlatformFilterPills(state);
+  const effectiveAiFilter = resolveEffectiveChatFilter(aiPills);
+
+  const extCtx = buildDesktopExtensionContext(state);
+  const railExtTab = getDesktopExtensionTabs().find(
+    (tab) => typeof tab.renderRailItems === "function"
+  );
+  const showingExtRail = Boolean(railExtTab && desktopTab === railExtTab.id);
+
+  const navAriaLabel = showingExtRail
+    ? railExtTab!.railAriaLabel?.(extCtx) || railExtTab!.label(extCtx)
+    : t("AI 助手子分类");
+  type DockNavEntry = { html: string; hasAlert: boolean };
+  const dockEntries: DockNavEntry[] = showingExtRail
+    ? (railExtTab!.renderRailItems?.(extCtx) ?? []).map((item) => ({
+        html: item.html,
+        hasAlert: Boolean(item.hasAlert),
+      }))
+    : aiPills.map((p) => {
+    const active = desktopTab === "chats" && effectiveAiFilter === p.id;
+    const prov =
+      p.id !== "all" && p.id !== "group" && p.id !== "external"
+        ? state.providers.find((x) => x.id === p.id)
+        : undefined;
+    const unsupported = Boolean(prov && isUnsupportedProvider(prov));
+    const baseTip = p.count > 0 ? `${p.label} (${p.count})` : p.label;
+    const tip = unsupported ? `${baseTip} · ${t("暂未支持")}` : baseTip;
+    let iconInner = "";
+    if (p.id === "all") {
+      iconInner = `
+        ${ICON_CHAT_BUBBLE}
+        ${unreadTotal > 0 ? `<span class="wx-badge-dot">${unreadTotal > 99 ? "99+" : unreadTotal}</span>` : ""}
+      `;
+    } else if (p.id === "group") {
+      iconInner = `
+        ${ICON_GROUP}
+        ${p.hasUnread ? `<span class="lg-dock-dot unread" aria-hidden="true"></span>` : p.hasAlert ? `<span class="lg-dock-dot alert" aria-hidden="true"></span>` : ""}
+      `;
+    } else if (p.id === "external") {
+      iconInner = `
+        <span class="lg-dock-app-tile ext-api">API</span>
+        ${p.hasUnread ? `<span class="lg-dock-dot unread" aria-hidden="true"></span>` : p.hasAlert ? `<span class="lg-dock-dot alert" aria-hidden="true"></span>` : ""}
+      `;
+    } else {
+      const logoHtml = prov
+        ? renderProviderLogo(prov, "lg-dock-provider-logo")
+        : `<span class="lg-dock-provider-fallback">${escapeHtml(Array.from(p.label.trim())[0] ?? "A")}</span>`;
+      iconInner = `
+        <span class="lg-dock-app-tile ai-prov ${unsupported ? "is-unsupported" : ""}">${logoHtml}</span>
+        ${p.hasUnread ? `<span class="lg-dock-dot unread" aria-hidden="true"></span>` : p.hasAlert ? `<span class="lg-dock-dot alert" aria-hidden="true"></span>` : ""}
+      `;
+    }
+    return {
+      hasAlert: Boolean(p.hasUnread || p.hasAlert || (p.id === "all" && unreadTotal > 0)),
+      html: `
+        <button class="wx-rail-btn ${active ? "active" : ""} ${unsupported ? "is-unsupported" : ""}" data-chat-filter="${escapeHtml(p.id)}" title="${escapeHtml(tip)}" type="button" ${unsupported ? `disabled aria-disabled="true"` : ""}>
+          <span class="wx-rail-icon">${iconInner}</span>
+        </button>
+      `,
+    };
+  });
+
+  const aiDomainIconSvg = `<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z"/><path d="M19 3v3M20.5 4.5h-3"/></svg>`;
+  const extDomainIconSvg =
+    railExtTab?.railIconSvg ||
+    `<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8"/><path d="M12 3a13.5 13.5 0 0 1 0 18M12 3a13.5 13.5 0 0 0 0 18"/></svg>`;
+  const domainSwitchHtml = railExtTab
+    ? `
+      <div class="lg-dock-domain-switch" role="tablist" aria-label="${tHtml("工作区切换")}">
+        <button class="lg-dock-domain-btn ${!showingExtRail ? "active" : ""}" data-dock-domain="ai" title="${tHtml("AI 助手")}" aria-label="${tHtml("AI 助手")}" type="button">${aiDomainIconSvg}</button>
+        <button class="lg-dock-domain-btn ${showingExtRail ? "active" : ""}" data-dock-domain="${escapeHtml(railExtTab.id)}" title="${escapeHtml(railExtTab.label(extCtx))}" aria-label="${escapeHtml(railExtTab.label(extCtx))}" type="button">${extDomainIconSvg}</button>
+      </div>
+    `
+    : "";
+
+  const availNavH = computeDockNavAvailableHeight();
+  const maxFitDirect = Math.max(2, Math.floor((availNavH + 6) / 48));
+  let visibleEntries = dockEntries;
+  let pagerHtml = "";
+  if (dockEntries.length > maxFitDirect) {
+    const pageSize = Math.max(2, Math.floor((availNavH - 36 + 6) / 48));
+    const totalPages = Math.max(1, Math.ceil(dockEntries.length / pageSize));
+    const curPage = Math.max(0, Math.min(totalPages - 1, desktopRailAiPage));
+    desktopRailAiPage = curPage;
+    const start = curPage * pageSize;
+    const end = start + pageSize;
+    visibleEntries = dockEntries.slice(start, end);
+    const otherPageHasAlert = dockEntries.some(
+      (entry, idx) => (idx < start || idx >= end) && entry.hasAlert
+    );
+    const isLastPage = curPage >= totalPages - 1;
+    const chevronSvg = isLastPage
+      ? `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="18 15 12 9 6 15"/></svg>`
+      : `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>`;
+    pagerHtml = `
+      <button id="dock-rail-pager-btn" class="lg-dock-pager-btn" data-dock-pager-total="${totalPages}" title="${tHtml("切换平台页（第 {0}/{1} 页，点击翻页）", curPage + 1, totalPages)}" type="button">
+        ${chevronSvg}
+        <span class="lg-dock-pager-text">${curPage + 1}/${totalPages}</span>
+        ${otherPageHasAlert ? `<span class="lg-dock-dot unread" aria-hidden="true"></span>` : ""}
+      </button>
+    `;
+  } else {
+    desktopRailAiPage = 0;
+  }
+  const navItemsHtml = visibleEntries.map((e) => e.html).join("");
 
   return `
-    <aside class="wx-rail" data-wx-drag="1">
-      <div class="wx-rail-drag-spacer" data-wx-drag="1"></div>
-      <div class="wx-rail-brand" data-wx-drag="1" title="${tHtml("叠号 · AI 助手多账号工作台")}">
-        ${renderAppLogoSvg("wx-rail-brand-img")}
-      </div>
-      <nav class="wx-rail-nav" aria-label="${tHtml("主导航")}">
-        <button class="wx-rail-btn ${desktopTab === "chats" ? "active" : ""}" data-desktop-tab="chats" title="${tHtml("消息与对话")}" type="button">
-          <span class="wx-rail-icon">
-            ${ICON_CHAT_BUBBLE}
-            ${badgeCount > 0 ? `<span class="wx-badge-dot">${badgeCount > 99 ? "99+" : badgeCount}</span>` : ""}
-          </span>
-          <span class="wx-rail-label">${tHtml("消息")}</span>
-        </button>
-        <button class="wx-rail-btn ${desktopTab === "contacts" ? "active" : ""}" data-desktop-tab="contacts" title="${tHtml("通讯录（AI 平台与账号）")}" type="button">
-          <span class="wx-rail-icon">${ICON_CONTACTS_RAIL}</span>
-          <span class="wx-rail-label">${tHtml("通讯录")}</span>
-        </button>
-        <button class="wx-rail-btn ${desktopTab === "pools" ? "active" : ""}" data-desktop-tab="pools" title="${tHtml("代理池路由")}" type="button">
-          <span class="wx-rail-icon">${ICON_POOL_RAIL}</span>
-          <span class="wx-rail-label">${tHtml("代理池")}</span>
-        </button>
-        <button class="wx-rail-btn ${desktopTab === "notes" ? "active" : ""}" data-desktop-tab="notes" title="${tHtml("全局笔记本（跨端同步 Markdown 备忘与 AI 摘录）")}" type="button">
-          <span class="wx-rail-icon">
-            ${ICON_NOTEBOOK}
-          </span>
-          <span class="wx-rail-label">${tHtml("笔记本")}</span>
-        </button>
-        <button id="rail-brain-btn" class="wx-rail-btn ${modal.kind === "brain" ? "active" : ""}" title="${tHtml("内置大脑 · 接入第三方模型与控制电脑")}" type="button">
+    <aside class="wx-rail lg-dock-rail" data-wx-drag="1">
+      ${domainSwitchHtml}
+      <nav class="wx-rail-nav" aria-label="${escapeHtml(navAriaLabel)}">
+        ${navItemsHtml}
+      </nav>
+      ${pagerHtml}
+      <div class="wx-rail-footer">
+        <button id="rail-brain-btn" class="wx-rail-util-btn ${modal.kind === "brain" ? "active" : ""}" title="${tHtml("内置大脑 · 接入第三方模型与控制电脑")}" type="button">
           <span class="wx-rail-icon">
             ${ICON_BRAIN}
             ${state.settings.computerUse?.enabled ? `<span class="brain-rail-dot" aria-hidden="true"></span>` : ""}
           </span>
-          <span class="wx-rail-label">${tHtml("大脑")}</span>
         </button>
-      </nav>
-      <div class="wx-rail-footer">
-        <button id="sync-btn" class="wx-rail-util-btn" title="${escapeHtml(syncInd ? syncInd.tooltip : t("跨设备多端加密同步"))}" type="button">
-          ${ICON_SYNC}
-          <span>${tHtml("同步")}</span>
-          ${syncInd ? `<i class="sync-rail-dot ${syncInd.dotClass}" aria-hidden="true"></i>` : ""}
-        </button>
-        <button id="theme-toggle-btn" class="wx-rail-util-btn" title="${tHtml("外观主题：{0}（点击切换）", themeLabel(themeMode))}" type="button">
-          ${themeIcon(themeMode)}
-          <span>${themeLabel(themeMode)}</span>
-        </button>
-        <button id="check-update-btn" class="wx-rail-util-btn ${updateState.result?.hasUpdate ? "has-update" : ""}" title="${updateState.result?.hasUpdate ? t("发现新版本 v{0}（点击更新）", escapeHtml(updateState.result.latestVersion)) : t("检查更新")}" type="button">
-          ${ICON_UPDATE}
-          <span>${updateState.result?.hasUpdate ? t("新版") : t("更新")}</span>
-          ${updateState.result?.hasUpdate ? `<span class="update-dot" aria-hidden="true"></span>` : ""}
-        </button>
+        ${
+          allAiPills.length > 2
+            ? `<button id="chat-filter-config-btn" class="wx-rail-util-btn" title="${tHtml("自定义分类显示与排序")}" type="button">
+                 <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>
+               </button>`
+            : ""
+        }
         <button id="community-btn" class="wx-rail-util-btn" title="${tHtml("加入 AI 交流群 · QQ 1134249277")}" type="button">
           ${ICON_COMMUNITY}
-          <span>${tHtml("交流群")}</span>
         </button>
         <button id="sponsor-btn" class="wx-rail-util-btn" title="${tHtml("Token 赞助 · 支持项目持续维护")}" type="button">
           ${ICON_SPONSOR}
-          <span>${tHtml("赞助")}</span>
         </button>
-        <button id="settings-btn" class="wx-rail-util-btn ${state.globalShortcutError ? "has-warn" : ""}" title="${state.globalShortcutError ? escapeHtml(state.globalShortcutError) : t("托盘常驻与全局快捷键设置")}" type="button">
+        <button id="settings-btn" class="wx-rail-util-btn ${state.globalShortcutError || updateState.result?.hasUpdate ? "has-warn" : ""}" title="${state.globalShortcutError ? escapeHtml(state.globalShortcutError) : t("设置与外观")}" type="button">
           ${ICON_SETTINGS}
-          <span>${tHtml("设置")}</span>
-          ${state.globalShortcutError ? `<span class="warn-dot" aria-hidden="true"></span>` : ""}
+          ${state.globalShortcutError || updateState.result?.hasUpdate ? `<span class="warn-dot" aria-hidden="true"></span>` : ""}
         </button>
       </div>
     </aside>
-    <div id="wx-rail-resizer" class="wx-col-resizer wx-rail-resizer" title="${tHtml("拖拽缩放导航栏宽度（双击恢复默认，拖至最左收起）")}"></div>
+  `;
+}
+
+function renderDesktopTopCapsuleBar(state: ManagerSnapshot): string {
+  const isMac = state.platform === "macos";
+  const kbdText = isMac ? "⌘K" : "Ctrl K";
+  const syncInd = getCloudSyncIndicator(state);
+  const remoteCount = (state.remoteHosts ?? []).length;
+  const winControls = renderWindowsCaptionControls(state.platform);
+
+  const extCtx = buildDesktopExtensionContext(state);
+  const extTabsHtml = getDesktopExtensionTabs()
+    .map(
+      (tab) =>
+        `<button class="lg-topbar-chip ${desktopTab === tab.id ? "active" : ""}" data-desktop-tab="${escapeHtml(tab.id)}" type="button">${escapeHtml(tab.label(extCtx))}</button>`
+    )
+    .join("");
+
+  return `
+    <header class="glass-topbar" data-wx-drag="1">
+      <div class="glass-topbar-left" data-wx-drag="1">
+        ${renderAppLogoSvg("glass-topbar-brand-img")}
+        <span class="glass-topbar-title">${tHtml("叠号")}</span>
+        <button class="glass-icon-pill ${desktopSidebarLayout.listVisible ? "active" : ""}" data-toggle-desktop-pane="list" title="${desktopSidebarLayout.listVisible ? t("收起左侧列表") : t("展开左侧列表")}" type="button">
+          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="10" y1="3" x2="10" y2="21"/></svg>
+        </button>
+        <div class="lg-topbar-nav-chips">
+          <button class="lg-topbar-chip ${desktopTab === "contacts" ? "active" : ""}" data-desktop-tab="contacts" type="button">${tHtml("通讯录")}</button>
+          <button class="lg-topbar-chip ${desktopTab === "pools" ? "active" : ""}" data-desktop-tab="pools" type="button">${tHtml("代理池")}</button>
+          <button class="lg-topbar-chip ${desktopTab === "notes" ? "active" : ""}" data-desktop-tab="notes" type="button">${tHtml("笔记本")}</button>
+          ${extTabsHtml}
+        </div>
+        ${remoteCount > 0 ? `<span class="wx-stage-route-pill">💻 ${remoteCount}</span>` : ""}
+      </div>
+      <div class="glass-topbar-right">
+        <button id="glass-cmd-palette-btn" class="glass-cmd-pill" title="${tHtml("打开快速命令与搜索")}" type="button">
+          <span>${tHtml("命令")}</span>
+          <span class="glass-cmd-kbd">${kbdText}</span>
+        </button>
+        <div class="glass-seg-pill" data-lg-lens="theme-seg" role="group" aria-label="${tHtml("主题切换")}">
+          <button class="glass-seg-btn icon-pill ${themeMode === "light" ? "active" : ""}" data-appearance-theme="light" title="${tHtml("白天")}" type="button">${ICON_THEME_LIGHT}</button>
+          <button class="glass-seg-btn icon-pill ${themeMode === "dark" ? "active" : ""}" data-appearance-theme="dark" title="${tHtml("夜晚")}" type="button">${ICON_THEME_DARK}</button>
+          <button class="glass-seg-btn icon-pill ${themeMode === "system" ? "active" : ""}" data-appearance-theme="system" title="${tHtml("跟随系统")}" type="button">${ICON_THEME_SYSTEM}</button>
+        </div>
+        <button id="sync-btn" class="glass-icon-pill ${syncInd?.dotClass === "online" ? "active" : ""}" title="${escapeHtml(syncInd ? syncInd.tooltip : t("多端加密同步"))}" type="button">${ICON_SYNC}</button>
+        ${updateState.result?.hasUpdate ? `<button id="check-update-btn" class="lg-topbar-chip active" title="${tHtml("发现新版本")}" type="button">${tHtml("更新")}</button>` : ""}
+        ${winControls}
+      </div>
+    </header>
   `;
 }
 
 function renderDesktopPaneToggleGroup(): string {
-  return `
-    <div class="wx-pane-toggle-group" role="group" aria-label="${tHtml("侧栏折叠控制")}">
-      <button class="wx-pane-toggle-btn ${desktopSidebarLayout.railVisible ? "active" : ""}" data-toggle-desktop-pane="rail" title="${desktopSidebarLayout.railVisible ? t("收起导航与设置栏") : t("展开导航与设置栏")}" type="button">
-        <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="8.5" y1="3" x2="8.5" y2="21"/></svg>
-        <span>${tHtml("导航")}</span>
-      </button>
-      <button class="wx-pane-toggle-btn ${desktopSidebarLayout.listVisible ? "active" : ""}" data-toggle-desktop-pane="list" title="${desktopSidebarLayout.listVisible ? t("收起账号与会话列表") : t("展开账号与会话列表")}" type="button">
-        <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="11.5" y1="3" x2="11.5" y2="21"/></svg>
-        <span>${tHtml("列表")}</span>
-      </button>
-    </div>
-  `;
+  return "";
 }
 
 function renderDesktopQuickMenu(state: ManagerSnapshot): string {
@@ -3137,20 +3535,17 @@ function renderDesktopQuickMenu(state: ManagerSnapshot): string {
         <span class="wx-plus-icon">${ICON_GROUP}</span>
         <span>${tHtml("发起多 AI 群聊")}</span>
       </button>
-      <button class="wx-plus-item" data-desktop-quick-action="new-note" type="button">
-        <span class="wx-plus-icon">${ICON_NOTEBOOK_SM}</span>
-        <span>${tHtml("新建笔记本条目")}</span>
-      </button>
       <div class="wx-plus-divider"></div>
       ${enabledProviders
-        .map(
-          (p) => `
-        <button class="wx-plus-item" data-desktop-quick-add="${escapeHtml(p.id)}" type="button">
+        .map((p) => {
+          const unsupported = isUnsupportedProvider(p);
+          return `
+        <button class="wx-plus-item ${unsupported ? "is-unsupported" : ""}" data-desktop-quick-add="${escapeHtml(p.id)}" ${unsupported ? `title="${tHtml("暂未支持")}" disabled aria-disabled="true"` : ""} type="button">
           <span class="wx-plus-icon">${renderProviderLogo(p, "wx-plus-logo")}</span>
           <span>${tHtml("新增 {0} 账号", escapeHtml(localizeProviderShortName(p)))}</span>
         </button>
-      `
-        )
+      `;
+        })
         .join("")}
       <div class="wx-plus-divider"></div>
       <button class="wx-plus-item" data-desktop-quick-action="custom-provider" type="button">
@@ -3160,14 +3555,6 @@ function renderDesktopQuickMenu(state: ManagerSnapshot): string {
       <button class="wx-plus-item" data-desktop-quick-action="external" type="button">
         <span class="wx-plus-icon">${ICON_CONTACTS}</span>
         <span>${tHtml("管理 API / CLI 成员")}</span>
-      </button>
-      <button class="wx-plus-item" data-desktop-quick-action="proxy-pool" type="button">
-        <span class="wx-plus-icon">${ICON_POOL_RAIL}</span>
-        <span>${tHtml("管理代理池")}</span>
-      </button>
-      <button class="wx-plus-item" data-desktop-quick-action="sync" type="button">
-        <span class="wx-plus-icon">${ICON_SYNC}</span>
-        <span>${tHtml("多端加密同步")}</span>
       </button>
     </div>
   `;
@@ -3258,6 +3645,7 @@ function buildChatPlatformFilterPills(state: ManagerSnapshot): ChatFilterPill[] 
 }
 
 function resolveEffectiveChatFilter(pills: ChatFilterPill[]): string {
+  if (isUnsupportedProviderId(chatPlatformFilter, snapshot)) return "all";
   return pills.some((p) => p.id === chatPlatformFilter) ? chatPlatformFilter : "all";
 }
 
@@ -3279,14 +3667,15 @@ function renderChatPlatformFilterBar(state: ManagerSnapshot, variant: "desktop" 
     <div class="wx-chat-filter-bar ${variant === "mobile" ? "is-mobile" : ""}" role="tablist">
       ${pills
         .map((p) => {
-          const active = p.id === activeId;
+          const unsupported = isUnsupportedProviderId(p.id, state);
+          const active = !unsupported && p.id === activeId;
           const dotHtml =
-            !active && p.hasUnread
+            !active && !unsupported && p.hasUnread
               ? `<span class="wx-filter-dot unread"></span>`
-              : !active && p.hasAlert
+              : !active && !unsupported && p.hasAlert
                 ? `<span class="wx-filter-dot alert"></span>`
                 : "";
-          return `<button class="wx-chat-filter-pill ${active ? "active" : ""}" data-chat-filter="${escapeHtml(p.id)}" role="tab" aria-selected="${active}" type="button">${escapeHtml(p.label)}${dotHtml}</button>`;
+          return `<button class="wx-chat-filter-pill ${active ? "active" : ""} ${unsupported ? "is-unsupported" : ""}" data-chat-filter="${escapeHtml(p.id)}" role="tab" aria-selected="${active}" type="button" ${unsupported ? `disabled aria-disabled="true" title="${tHtml("暂未支持")}"` : ""}>${escapeHtml(p.label)}${dotHtml}</button>`;
         })
         .join("")}
       <button id="chat-filter-config-btn" class="wx-chat-filter-config-btn" type="button" title="${tHtml("自定义显示与排序")}" aria-label="${tHtml("自定义显示与排序")}">${ICON_SETTINGS}</button>
@@ -3309,10 +3698,13 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
     active: boolean;
     orderRank: number;
     timeMs: number;
+    activityMs: number;
     html: string;
   };
 
   const entries: ChatEntry[] = [];
+  const canDragChatRow = (isPinned: boolean) =>
+    !q && (isPinned || desktopChatSortMode === "manual");
 
   if (effectiveFilter === "all" || effectiveFilter === "group") {
     for (const g of state.groupChats) {
@@ -3340,6 +3732,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
     const id = `group:${g.id}`;
     const pinned = desktopPinnedIds.has(id);
     const unread = getUnreadCount(unreadKeyForGroup(g.id));
+    const activityMs = lastMsg?.createdAtMs ?? 0;
 
     entries.push({
       id,
@@ -3347,8 +3740,9 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
       active,
       orderRank: 0,
       timeMs: lastTs,
+      activityMs,
       html: `
-        <div class="wx-chat-row ${active ? "active" : ""} ${pinned ? "pinned" : ""}" data-select-group-id="${escapeHtml(g.id)}">
+        <div class="wx-chat-row ${active ? "active" : ""} ${pinned ? "pinned" : ""}" data-select-group-id="${escapeHtml(g.id)}" data-chat-entry-id="${escapeHtml(id)}" data-chat-pinned="${pinned ? "1" : "0"}" ${canDragChatRow(pinned) ? `draggable="true"` : ""}>
           <div class="wx-chat-avatar wx-group-avatar-wrap">
             ${renderGroupAvatarGrid(state, g)}
             ${unread > 0 ? renderUnreadBadgeHtml(unread) : needsAuth ? `<span class="wx-presence-dot offline" title="${tHtml("部分成员需重新认证")}">!</span>` : ""}
@@ -3412,6 +3806,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
     const timeMs = lastDirect?.createdAtMs ?? acc.createdAtMs;
     const timeText = lastDirect ? formatShortTime(lastDirect.createdAtMs) : "";
     const unread = getUnreadCount(unreadKeyForAccount(acc.providerId, acc.uuid));
+    const activityMs = lastDirect?.createdAtMs ?? 0;
 
     entries.push({
       id,
@@ -3419,8 +3814,9 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
       active,
       orderRank: 1,
       timeMs,
+      activityMs,
       html: `
-        <div class="wx-chat-row ${active ? "active" : ""} ${switching ? "switching" : ""} ${pinned ? "pinned" : ""} ${presence.state === "limited" ? "is-limited" : ""}" data-provider-id="${escapeHtml(acc.providerId)}" data-switch-uuid="${escapeHtml(acc.uuid)}">
+        <div class="wx-chat-row ${active ? "active" : ""} ${switching ? "switching" : ""} ${pinned ? "pinned" : ""} ${presence.state === "limited" ? "is-limited" : ""}" data-provider-id="${escapeHtml(acc.providerId)}" data-switch-uuid="${escapeHtml(acc.uuid)}" data-chat-entry-id="${escapeHtml(id)}" data-chat-pinned="${pinned ? "1" : "0"}" ${canDragChatRow(pinned) ? `draggable="true"` : ""}>
           <div class="wx-chat-avatar ${isAlertSub ? "warn" : ""}">
             ${(() => {
               const av = resolveAccountAvatarUrl(acc);
@@ -3475,6 +3871,8 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
         : [ext.command, ...ext.args].join(" ") || t("本地 CLI");
     const timeMs = lastDirect?.createdAtMs ?? ext.createdAtMs;
     const timeText = lastDirect ? formatShortTime(lastDirect.createdAtMs) : "";
+    const activityMs = lastDirect?.createdAtMs ?? 0;
+    const unread = getUnreadCount(unreadKeyForAccount(pid, ext.id));
 
     entries.push({
       id,
@@ -3482,11 +3880,13 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
       active,
       orderRank: 2,
       timeMs,
+      activityMs,
       html: `
-        <div class="wx-chat-row ${active ? "active" : ""} ${pinned ? "pinned" : ""}" data-desktop-ext-id="${escapeHtml(ext.id)}">
+        <div class="wx-chat-row ${active ? "active" : ""} ${pinned ? "pinned" : ""}" data-desktop-ext-id="${escapeHtml(ext.id)}" data-chat-entry-id="${escapeHtml(id)}" data-chat-pinned="${pinned ? "1" : "0"}" ${canDragChatRow(pinned) ? `draggable="true"` : ""}>
           <div class="wx-chat-avatar wx-ext-avatar">
             <span>${escapeHtml(Array.from(ext.name.trim())[0] || "A")}</span>
             ${active ? `<span class="wx-online-pip"></span>` : ""}
+            ${renderUnreadBadgeHtml(unread)}
           </div>
           <div class="wx-chat-body">
             <div class="wx-chat-top">
@@ -3505,12 +3905,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
     });
   }
 
-  entries.sort((a, b) => {
-    if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
-    if (a.orderRank !== b.orderRank) return a.orderRank - b.orderRank;
-    if (a.orderRank === 0) return b.timeMs - a.timeMs;
-    return 0;
-  });
+  sortChatEntries(entries);
 
   const searchHits = q
     ? searchAllMessages(state, query).filter((h) => matchesChatFilterForHit(h, effectiveFilter))
@@ -3549,8 +3944,8 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
         <div class="wx-empty-col">
           <div class="wx-empty-text">${tHtml("当前分类下暂无匹配会话")}</div>
           <div class="wx-empty-actions">
-            ${filterProv && filterProv.enabled ? `<button class="wx-pill-btn primary" data-desktop-quick-add="${escapeHtml(filterProv.id)}" type="button">${tHtml("新增 {0} 账号", escapeHtml(localizeProviderShortName(filterProv)))}</button>` : ""}
-            <button class="wx-pill-btn ${filterProv && filterProv.enabled ? "" : "primary"}" data-chat-filter="all" type="button">${tHtml("查看全部会话")}</button>
+            ${filterProv && filterProv.enabled && !isUnsupportedProvider(filterProv) ? `<button class="wx-pill-btn primary" data-desktop-quick-add="${escapeHtml(filterProv.id)}" type="button">${tHtml("新增 {0} 账号", escapeHtml(localizeProviderShortName(filterProv)))}</button>` : ""}
+            <button class="wx-pill-btn ${filterProv && filterProv.enabled && !isUnsupportedProvider(filterProv) ? "" : "primary"}" data-chat-filter="all" type="button">${tHtml("查看全部会话")}</button>
           </div>
         </div>
       `;
@@ -3601,7 +3996,7 @@ function renderDesktopContactsTab(
       const canReorderAccs = !q && canReorder && filtered.length > 1;
 
       return `
-        <div class="wx-contact-section ${isSelectedProv ? "current-prov" : ""}">
+        <div class="wx-contact-section ${isSelectedProv ? "current-prov" : ""} ${isUnsupportedProvider(p) ? "is-unsupported" : ""}">
           <div class="wx-group-head" data-toggle-desktop-group="${escapeHtml(groupKey)}">
             <span class="wx-chevron">${collapsed ? ICON_CHEVRON_RIGHT : ICON_CHEVRON_DOWN}</span>
             <span class="wx-group-logo-wrap">${renderProviderLogo(p, "wx-group-logo")}</span>
@@ -3614,7 +4009,7 @@ function renderDesktopContactsTab(
               </div>
             ` : ""}
             ${p.isCustom ? `<button class="wx-group-add-btn danger" data-delete-custom-provider="${escapeHtml(p.id)}" title="${tHtml("删除自定义站点「{0}」", escapeHtml(localizeProviderName(p)))}" type="button">${ICON_TRASH}</button>` : ""}
-            <button class="wx-group-add-btn" data-desktop-add-provider="${escapeHtml(p.id)}" title="${tHtml("新增 {0} 账号", escapeHtml(localizeProviderShortName(p)))}" type="button">${ICON_PLUS}</button>
+            <button class="wx-group-add-btn ${isUnsupportedProvider(p) ? "is-unsupported" : ""}" data-desktop-add-provider="${escapeHtml(p.id)}" title="${isUnsupportedProvider(p) ? tHtml("暂未支持") : tHtml("新增 {0} 账号", escapeHtml(localizeProviderShortName(p)))}" type="button" ${isUnsupportedProvider(p) ? `disabled aria-disabled="true"` : ""}>${ICON_PLUS}</button>
           </div>
           ${
             collapsed
@@ -3622,7 +4017,9 @@ function renderDesktopContactsTab(
               : `<div class="wx-contact-items">
                   ${
                     filtered.length === 0
-                      ? `<div class="wx-contact-empty" data-desktop-add-provider="${escapeHtml(p.id)}">${tHtml("点击添加第一个 {0} 账号", escapeHtml(localizeProviderShortName(p)))}</div>`
+                      ? isUnsupportedProvider(p)
+                        ? `<div class="wx-contact-empty is-unsupported">${tHtml("暂未支持")}</div>`
+                        : `<div class="wx-contact-empty" data-desktop-add-provider="${escapeHtml(p.id)}">${tHtml("点击添加第一个 {0} 账号", escapeHtml(localizeProviderShortName(p)))}</div>`
                       : filtered
                           .map((acc, aIdx) => {
                             const active = viewMode === "provider" && isSameKey(state.activeAccount, acc);
@@ -3779,7 +4176,7 @@ function renderDesktopContactsTab(
                               <div class="wx-contact-name-row">
                                 <span class="wx-contact-name">${escapeHtml(g.name)}</span>
                               </div>
-                              <div class="wx-contact-sub">${tHtml("{0} 个成员 · {1} 条消息", g.members.length, g.messages.length)}</div>
+                              <div class="wx-contact-sub">${tHtml("{0} 个成员 · {1} 条消息", g.members.length, g.messages.length + (state.historyStarts?.[`group:${g.id}`] ?? 0))}</div>
                             </div>
                             ${canReorderGroups ? `
                               <div class="wx-row-ops row-ops">
@@ -3859,7 +4256,7 @@ function renderDesktopPoolsTab(state: ManagerSnapshot, query: string): string {
         filtered.length === 0
           ? `<div class="wx-empty-col">
                <div class="wx-empty-text">${q ? t("未找到匹配的代理池") : t("尚未创建代理池")}</div>
-               <button class="wx-pill-btn primary" data-desktop-quick-action="proxy-pool" type="button">${tHtml("+ 新建代理池")}</button>
+               <button class="wx-pill-btn primary" data-desktop-quick-action="proxy-pool-create" type="button">${tHtml("+ 新建代理池")}</button>
              </div>`
           : `<div class="wx-pool-list">
               ${filtered
@@ -3868,7 +4265,7 @@ function renderDesktopPoolsTab(state: ManagerSnapshot, query: string): string {
                   const subCount = (pool.subscriptionNodes ?? []).filter((n) => n.enabled).length;
                   const totalNodes = pool.proxies.length + subCount;
                   return `
-                    <div class="wx-pool-card" data-desktop-quick-action="proxy-pool">
+                    <div class="wx-pool-card" data-edit-proxy-pool-id="${escapeHtml(pool.id)}">
                       <div class="wx-pool-card-top">
                         <span class="wx-pool-name">${escapeHtml(pool.name)}</span>
                         <span class="wx-brand-tag">${tHtml("{0} 节点{1}", totalNodes, subCount > 0 ? t(" · 含订阅") : "")}</span>
@@ -3976,8 +4373,12 @@ function renderDesktopNotesTab(state: ManagerSnapshot, query: string): string {
 }
 
 function renderDesktopMiddleColumn(state: ManagerSnapshot, provider: ProviderInfo): string {
+  const extTab = findDesktopExtensionTab(desktopTab);
+  const extCtx = extTab ? buildDesktopExtensionContext(state) : null;
   let bodyHtml = "";
-  if (desktopTab === "chats") {
+  if (extTab && extCtx) {
+    bodyHtml = extTab.renderList(extCtx);
+  } else if (desktopTab === "chats") {
     bodyHtml = renderDesktopChatsTab(state, desktopSearchQuery);
   } else if (desktopTab === "contacts") {
     bodyHtml = renderDesktopContactsTab(state, provider, desktopSearchQuery);
@@ -3987,13 +4388,36 @@ function renderDesktopMiddleColumn(state: ManagerSnapshot, provider: ProviderInf
     bodyHtml = renderDesktopPoolsTab(state, desktopSearchQuery);
   }
   const placeholder =
-    desktopTab === "chats"
-      ? t("搜索会话、AI 或群聊...")
-      : desktopTab === "contacts"
-        ? t("搜索平台、账号、代理...")
-        : desktopTab === "notes"
-          ? t("搜索笔记标题、正文或标签...")
-          : t("搜索代理池或节点...");
+    extTab && extCtx
+      ? extTab.searchPlaceholder(extCtx)
+      : desktopTab === "chats"
+        ? t("搜索会话、AI 或群聊...")
+        : desktopTab === "contacts"
+          ? t("搜索平台、账号、代理...")
+          : desktopTab === "notes"
+            ? t("搜索笔记标题、正文或标签...")
+            : t("搜索代理池或节点...");
+
+  let plusTitle = t("快速新建");
+  if (extTab && extCtx) {
+    plusTitle = extTab.plusTitle(extCtx);
+  } else if (desktopTab === "notes") {
+    plusTitle = t("新建笔记");
+  } else if (desktopTab === "pools") {
+    plusTitle = t("新建代理池");
+  } else if (desktopTab === "chats") {
+    const effective = resolveEffectiveChatFilter(buildChatPlatformFilterPills(state));
+    if (effective === "group") {
+      plusTitle = t("发起群聊");
+    } else if (effective === "external") {
+      plusTitle = t("管理 API / CLI 成员");
+    } else if (effective !== "all") {
+      const targetProv = state.providers.find((p) => p.id === effective);
+      plusTitle = targetProv
+        ? t("新增 {0} 账号", localizeProviderShortName(targetProv))
+        : t("新增账号");
+    }
+  }
 
   return `
     <section class="middle-column wx-middle-col">
@@ -4003,10 +4427,14 @@ function renderDesktopMiddleColumn(state: ManagerSnapshot, provider: ProviderInf
           <input id="desktop-search-input" class="wx-search-input" type="text" placeholder="${placeholder}" value="${escapeHtml(desktopSearchQuery)}" autocomplete="off" />
           ${desktopSearchQuery ? `<button id="desktop-search-clear" class="wx-search-clear" title="${tHtml("清除搜索")}" type="button">×</button>` : ""}
         </div>
-        <button id="desktop-quick-plus-btn" class="wx-plus-btn ${desktopQuickMenuOpen ? "active" : ""}" title="${tHtml("快速新建 / 管理")}" type="button">${ICON_PLUS}</button>
+        ${
+          desktopTab === "chats"
+            ? `<button id="desktop-chat-sort-toggle-btn" class="wx-plus-btn wx-sort-toggle-btn ${desktopChatSortMode === "recent" ? "active" : ""}" data-chat-sort-toggle="1" title="${desktopChatSortMode === "recent" ? tHtml("当前：新消息置前（点击切回固定顺序）") : tHtml("当前：固定顺序，可拖动排序（点击切为新消息置前）")}" aria-label="${tHtml("消息列表排序")}" type="button">${ICON_SORT}</button>`
+            : ""
+        }
+        <button id="desktop-quick-plus-btn" class="wx-plus-btn ${desktopQuickMenuOpen ? "active" : ""}" title="${escapeHtml(plusTitle)}" type="button">${ICON_PLUS}</button>
       </div>
       ${renderDesktopQuickMenu(state)}
-      ${desktopTab === "chats" ? renderChatPlatformFilterBar(state, "desktop") : ""}
       ${renderConflictsHtml(state)}
       <div class="wx-list-scroll account-list">
         ${bodyHtml}
@@ -4052,7 +4480,7 @@ function renderDesktopDetailDrawer(
               <span class="wx-brand-tag group">${escapeHtml(modeLabel)}</span>
             </div>
             <div class="wx-drawer-kv"><span>${tHtml("成员数量")}</span><strong>${tHtml("{0} 个", group.members.length)}</strong></div>
-            <div class="wx-drawer-kv"><span>${tHtml("消息总数")}</span><strong>${tHtml("{0} 条", group.messages.length)}</strong></div>
+            <div class="wx-drawer-kv"><span>${tHtml("消息总数")}</span><strong>${tHtml("{0} 条", group.messages.length + (state.historyStarts?.[`group:${group.id}`] ?? 0))}</strong></div>
             <div class="wx-drawer-kv"><span>${tHtml("共享技能")}</span><strong>${tHtml("{0} 启用", group.sharedSkills.filter((s) => s.enabled).length)}</strong></div>
           </div>
           <div class="wx-drawer-section-title">${tHtml("群成员 ({0})", group.members.length)}</div>
@@ -4252,6 +4680,19 @@ function renderDesktopStageArea(
   provider: ProviderInfo,
   isGroupsView: boolean
 ): string {
+  const extTab = findDesktopExtensionTab(desktopTab);
+  if (extTab) {
+    const extCtx = buildDesktopExtensionContext(state);
+    return `
+      <main class="wx-stage">
+        <div class="wx-stage-split">
+          <div class="wx-stage-primary">
+            ${extTab.renderStage(extCtx)}
+          </div>
+        </div>
+      </main>
+    `;
+  }
   const drawerOpen = canShowDesktopDrawer();
   const activeAcc = !isGroupsView ? findAccountRecord(state, state.activeAccount) : undefined;
   const activeExt = !isGroupsView ? findExternalAgent(state, state.activeAccount) : undefined;
@@ -4264,7 +4705,7 @@ function renderDesktopStageArea(
     !usesNativeDirectStage(activeAcc) &&
     !effectiveSwitchingKey(state) &&
     state.conflicts.length === 0;
-  const winControls = renderWindowsCaptionControls(state.platform);
+  const winControls = "";
 
   if (isWebViewStage && activeAcc) {
     const prov = state.providers.find((p) => p.id === activeAcc.providerId) ?? provider;
@@ -4329,13 +4770,10 @@ function renderDesktopStageArea(
 
   const hasTarget = isGroupsView ? Boolean(activeGroup) : Boolean(activeAcc || activeExt);
   const stageBodyHtml = isGroupsView ? renderGroupRightStage(state) : renderRightStage(state, provider);
-  const hasTopHeader =
-    stageBodyHtml.includes("wx-direct-header") || stageBodyHtml.includes("wx-group-header");
   return `
     <main class="wx-stage">
       <div class="wx-stage-split">
         <div class="wx-stage-primary">
-          ${hasTopHeader ? "" : `<div class="wx-stage-drag-bar" data-wx-drag="1">${renderDesktopPaneToggleGroup()}</div>`}
           ${stageBodyHtml}
           ${winControls}
           ${
@@ -4709,15 +5147,17 @@ function effectiveSwitchingKey(state: ManagerSnapshot): AccountKey | null {
 }
 
 function renderProviderLogo(provider: ProviderInfo, extraClass = ""): string {
+  const unsupportedCls = isUnsupportedProvider(provider) ? "icon-unsupported" : "";
   const cfg = PROVIDER_LOGOS[provider.id];
   if (cfg) {
-    const cls = `${extraClass} ${cfg.fullBleed ? "full-bleed" : ""} ${cfg.monoDark ? "mono-dark-logo" : ""}`.trim();
+    const cls = `${extraClass} ${cfg.fullBleed ? "full-bleed" : ""} ${cfg.monoDark ? "mono-dark-logo" : ""} ${unsupportedCls}`.trim();
     return `<img src="${cfg.src}" alt="${escapeHtml(provider.shortName)}" class="${cls}" draggable="false" />`;
   }
   const initial = Array.from(provider.shortName.trim())[0]?.toUpperCase() || "A";
   const color = provider.isCustom ? customProviderBadgeColor(provider.id) : "";
   const styleAttr = color ? ` style="background:${color};color:#fff"` : "";
-  return `<span class="group-provider-tag ${escapeHtml(extraClass)}"${styleAttr}>${escapeHtml(initial)}</span>`;
+  const tagCls = `group-provider-tag ${extraClass} ${unsupportedCls}`.trim();
+  return `<span class="${escapeHtml(tagCls)}"${styleAttr}>${escapeHtml(initial)}</span>`;
 }
 
 function renderCategoryIcon(
@@ -5494,11 +5934,33 @@ function isModalCloseBlocked(m: ModalMode): boolean {
   return false;
 }
 
+let lastModalTriggerRect: DOMRect | null = null;
+if (typeof document !== "undefined") {
+  document.addEventListener(
+    "pointerdown",
+    (ev) => {
+      const target = (ev.target as HTMLElement | null)?.closest<HTMLElement>(
+        "button, .wx-rail-btn, .wx-rail-util-btn, .account-row, [role='button']"
+      );
+      if (target && !target.closest(".inline-modal")) {
+        lastModalTriggerRect = target.getBoundingClientRect();
+      }
+    },
+    true
+  );
+}
+
 async function closeCurrentModal(): Promise<void> {
   const prev = modalReturnStack.pop();
   if (prev) {
     await setModal(prev, { preserveReturnStack: true });
     return;
+  }
+  if (snapshot && !isMobilePlatform(snapshot.platform)) {
+    const card = document.querySelector<HTMLElement>(".wx-desktop > .inline-modal .modal-card");
+    if (card) {
+      await animateModalMorphClose(card, lastModalTriggerRect);
+    }
   }
   await setModal({ kind: "none" });
 }
@@ -5547,11 +6009,14 @@ async function setModal(
     modalCardScrollTop = 0;
     modalInnerScrollTops = {};
   }
+  const wasOverlay = wasActive;
+  const nextOverlay = isActive;
   modal = next;
-  if (wasActive !== isActive) {
+  if (wasOverlay !== nextOverlay) {
+    lastSyncedDesktopOverlayActive = nextOverlay;
     try {
       snapshot = await invoke<ManagerSnapshot>("set_modal_active", {
-        active: isActive,
+        active: nextOverlay,
       });
     } catch (err) {
       if (snapshot) {
@@ -5823,7 +6288,16 @@ function formatGroupPickerHint(
 
 function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
   const platform = state.platform;
-  if (modal.kind === "none") return "";
+  if (modal.kind === "none") {
+    if (!isMobilePlatform(platform)) {
+      const extCtx = buildDesktopExtensionContext(state);
+      for (const ext of getDesktopExtensions()) {
+        const html = ext.renderModal?.(extCtx);
+        if (html) return html;
+      }
+    }
+    return "";
+  }
   if (modal.kind === "update") {
     return renderUpdateModal();
   }
@@ -6362,6 +6836,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     const supportsProxy = supportsAccountProxy(state.platform);
     const settingsTabs: Array<{ id: SettingsTab; label: string }> = [
       { id: "general", label: t("常规") },
+      { id: "appearance", label: t("外观") },
       { id: "automation", label: t("智能与保活") },
       { id: "notifications", label: t("消息提醒") },
       ...(!isMobile ? [{ id: "integrations" as const, label: t("扩展与通道") }] : []),
@@ -6380,28 +6855,17 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           <option value="en" lang="en" ${getLanguage() === "en" ? "selected" : ""}>English</option>
         </select>
       </label>
-      <div class="notify-sound-panel">
-        <div class="notify-sound-row">
-          <span class="notify-sound-label">${tHtml("字体与界面缩放")}</span>
-          <div class="notify-sound-controls">
-            <input id="modal-ui-zoom-slider" class="notify-volume-slider" type="range" min="${UI_ZOOM_MIN}" max="${UI_ZOOM_MAX}" step="${UI_ZOOM_STEP}" value="${escapeHtml(String(modal.uiZoomPercent))}" ${saving ? "disabled" : ""} />
-            <span id="modal-ui-zoom-pct" class="notify-volume-pct">${escapeHtml(String(modal.uiZoomPercent))}%</span>
-            <button id="modal-ui-zoom-reset-btn" class="btn mini-test-btn" type="button" ${saving ? "disabled" : ""}>${tHtml("重置")}</button>
+      <div class="appearance-section">
+        <div class="appearance-row-head">
+          <div>
+            <div class="appearance-title">${tHtml("消息列表排序")}</div>
+            <div class="appearance-sub">${desktopChatSortMode === "recent" ? tHtml("有新消息自动跳到最上方；置顶会话始终优先") : isMobile ? tHtml("保持手动长按拖动排定的顺序，不随新消息跳动；置顶会话始终优先") : tHtml("保持手动拖拽排定的顺序，不随新消息跳动；置顶会话始终优先")}</div>
+          </div>
+          <div class="appearance-seg" role="group">
+            <button class="appearance-seg-btn ${desktopChatSortMode === "manual" ? "active" : ""}" data-chat-sort-mode="manual" type="button">${tHtml("固定顺序")}</button>
+            <button class="appearance-seg-btn ${desktopChatSortMode === "recent" ? "active" : ""}" data-chat-sort-mode="recent" type="button">${tHtml("新消息置前")}</button>
           </div>
         </div>
-        <div class="notify-sound-row">
-          <span class="notify-sound-label">${tHtml("常用档位")}</span>
-          <div class="notify-sound-presets">
-            ${(() => {
-              const currentZoom = modal.uiZoomPercent;
-              return UI_ZOOM_PRESETS.map((pct) => {
-                const active = currentZoom === pct;
-                return `<button class="notify-preset-btn${active ? " active" : ""}" type="button" data-ui-zoom-preset="${pct}" ${saving ? "disabled" : ""}>${pct}%</button>`;
-              }).join("");
-            })()}
-          </div>
-        </div>
-        <div class="modal-hint">${isMobile ? tHtml("调整应用内字体与界面显示比例。") : tHtml("同步调整界面与内置网页字号，桌面端也支持 Cmd/Ctrl + +/-/0 快捷缩放，右侧网页支持 Ctrl + 滚轮微调。")}</div>
       </div>
       ${!isMobile ? `
       <label class="setting-row" for="modal-tray-checkbox">
@@ -6642,6 +7106,12 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
         )}</div>
       </div>
       ${renderImChannelsSettingsCard(modal, state)}
+      ${(() => {
+        const extCtx = buildDesktopExtensionContext(state);
+        return getDesktopExtensions()
+          .map((ext) => ext.renderSettingsSection?.(extCtx) ?? "")
+          .join("");
+      })()}
       `
       : "";
 
@@ -6669,8 +7139,97 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       ` : ""}
     `;
 
+    const appearanceTabHtml = `
+      <div class="appearance-section">
+        <div class="appearance-row-head">
+          <div>
+            <div class="appearance-title">${tHtml("主题模式")}</div>
+            <div class="appearance-sub">${tHtml("全局浅色 / 深色毛玻璃画布")}</div>
+          </div>
+          <div class="appearance-seg" role="group">
+            ${(["light", "dark", "system"] as const)
+              .map(
+                (m) =>
+                  `<button class="appearance-seg-btn ${themeMode === m ? "active" : ""}" data-appearance-theme="${m}" type="button">${m === "light" ? tHtml("白天") : m === "dark" ? tHtml("夜晚") : tHtml("跟随系统")}</button>`
+              )
+              .join("")}
+          </div>
+        </div>
+      </div>
+      <div class="appearance-section">
+        <div>
+          <div class="appearance-title">${tHtml("强调色")}</div>
+          <div class="appearance-sub">${tHtml("仅作用于按钮、气泡与选中状态，不改变背景画布")}</div>
+        </div>
+        <div class="appearance-swatches">
+          ${ACCENT_PRESETS.map(
+            (p) =>
+              `<button class="appearance-swatch ${appearanceConfig.accent.toLowerCase() === p.color.toLowerCase() ? "active" : ""}" style="background:${p.color};" title="${escapeHtml(t(p.label))}" data-appearance-accent="${p.color}" type="button">${appearanceConfig.accent.toLowerCase() === p.color.toLowerCase() ? "✓" : ""}</button>`
+          ).join("")}
+          <label class="appearance-custom-color-label" title="${tHtml("自定义强调色")}">
+            <input id="appearance-custom-accent" class="appearance-custom-color-input" type="color" value="${escapeHtml(appearanceConfig.accent)}" />
+          </label>
+        </div>
+      </div>
+      <div class="appearance-section">
+        <div class="appearance-row-head">
+          <div class="appearance-title">${tHtml("界面密度")}</div>
+          <div class="appearance-seg" role="group">
+            <button class="appearance-seg-btn ${appearanceConfig.density === "comfortable" ? "active" : ""}" data-appearance-density="comfortable" type="button">${tHtml("舒适")}</button>
+            <button class="appearance-seg-btn ${appearanceConfig.density === "compact" ? "active" : ""}" data-appearance-density="compact" type="button">${tHtml("紧凑")}</button>
+          </div>
+        </div>
+        <div class="notify-sound-row">
+          <span class="notify-sound-label">${tHtml("界面缩放")}</span>
+          <div class="notify-sound-controls">
+            <input id="modal-ui-zoom-slider" class="notify-volume-slider" type="range" min="${UI_ZOOM_MIN}" max="${UI_ZOOM_MAX}" step="${UI_ZOOM_STEP}" value="${escapeHtml(String(modal.uiZoomPercent))}" ${saving ? "disabled" : ""} />
+            <span id="modal-ui-zoom-pct" class="notify-volume-pct">${escapeHtml(String(modal.uiZoomPercent))}%</span>
+            <button id="modal-ui-zoom-reset-btn" class="btn mini-test-btn" type="button" ${saving ? "disabled" : ""}>${tHtml("重置")}</button>
+          </div>
+        </div>
+        <div class="notify-sound-row">
+          <span class="notify-sound-label">${tHtml("常用档位")}</span>
+          <div class="notify-sound-presets">
+            ${(() => {
+              const currentZoom = modal.uiZoomPercent;
+              return UI_ZOOM_PRESETS.map((pct) => {
+                const active = currentZoom === pct;
+                return `<button class="notify-preset-btn${active ? " active" : ""}" type="button" data-ui-zoom-preset="${pct}" ${saving ? "disabled" : ""}>${pct}%</button>`;
+              }).join("");
+            })()}
+          </div>
+        </div>
+        <div class="notify-sound-row">
+          <span class="notify-sound-label">${tHtml("毛玻璃模糊强度")}</span>
+          <div class="notify-sound-controls">
+            <input id="appearance-blur-slider" class="notify-volume-slider" type="range" min="0" max="60" step="2" value="${appearanceConfig.glassBlurPx}" />
+            <span id="appearance-blur-val" class="notify-volume-pct">${appearanceConfig.glassBlurPx}px</span>
+          </div>
+        </div>
+      </div>
+      <div class="appearance-section">
+        <label class="setting-row" style="padding:0;" for="appearance-reduce-motion">
+          <div>
+            <div class="appearance-title">${tHtml("减少动态效果")}</div>
+            <div class="appearance-sub">${tHtml("关闭滑动与淡入过渡动画")}</div>
+          </div>
+          <input id="appearance-reduce-motion" class="setting-checkbox" type="checkbox" ${appearanceConfig.reduceMotion ? "checked" : ""} />
+        </label>
+        <label class="setting-row" style="padding:4px 0 0;" for="appearance-perf-mode">
+          <div>
+            <div class="appearance-title">${tHtml("性能模式")}</div>
+            <div class="appearance-sub">${tHtml("多开会话窗口时关闭毛玻璃与环境光晕以节省 GPU")}</div>
+          </div>
+          <input id="appearance-perf-mode" class="setting-checkbox" type="checkbox" ${appearanceConfig.performanceMode ? "checked" : ""} />
+        </label>
+      </div>
+      <div class="modal-hint">${tHtml("本页外观与毛玻璃选项即时生效并自动保存在本地；其余分页设置请点击右下角「保存」。")}</div>
+    `;
+
     const tabBodyHtml =
-      activeTab === "automation"
+      activeTab === "appearance"
+        ? appearanceTabHtml
+        : activeTab === "automation"
         ? automationTabHtml
         : activeTab === "notifications"
         ? notificationsTabHtml
@@ -6680,10 +7239,65 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
         ? networkTabHtml
         : generalTabHtml;
 
+    const activeTabObj = settingsTabs.find((tb) => tb.id === activeTab) ?? settingsTabs[0];
+
+    if (!isMobile) {
+      return `
+        <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
+          <div class="modal-card settings-modal-card is-two-col">
+            <div class="settings-shell">
+              <aside class="settings-nav-col" role="tablist" aria-label="${tHtml("设置分类")}">
+                <div class="settings-nav-title">${tHtml("设置")}</div>
+                ${settingsTabs
+                  .map(
+                    (tb) => `
+                      <button class="settings-nav-item${activeTab === tb.id ? " active" : ""}" type="button" role="tab" aria-selected="${activeTab === tb.id ? "true" : "false"}" data-settings-tab="${tb.id}" ${saving ? "disabled" : ""}>
+                        <span class="settings-nav-dot" aria-hidden="true"></span>
+                        <span>${escapeHtml(tb.label)}</span>
+                      </button>
+                    `
+                  )
+                  .join("")}
+                <div class="settings-nav-footer">
+                  <button id="settings-community-btn" class="settings-nav-link" type="button" title="${tHtml("QQ 群 1134249277 · 微信群 · Telegram 群")}">
+                    <span class="settings-nav-link-icon">${ICON_COMMUNITY}</span>
+                    <span>${tHtml("AI 交流群")}</span>
+                  </button>
+                  <button id="settings-sponsor-btn" class="settings-nav-link" type="button" title="${tHtml("微信支付 · 支付宝 · 币安支付")}">
+                    <span class="settings-nav-link-icon">${ICON_SPONSOR}</span>
+                    <span>${tHtml("Token 赞助")}</span>
+                  </button>
+                  <button id="settings-update-btn" class="settings-nav-link" type="button">
+                    <span class="settings-nav-link-icon">${ICON_UPDATE}</span>
+                    <span>${tHtml("检查更新")}</span>
+                    ${updateState.result?.hasUpdate ? `<span class="settings-nav-badge">v${escapeHtml(updateState.result.latestVersion)}</span>` : ""}
+                  </button>
+                </div>
+              </aside>
+              <div class="settings-content-col">
+                <div class="settings-content-head">${escapeHtml(activeTabObj.label)}</div>
+                <div class="settings-tab-body" role="tabpanel">
+                  ${tabBodyHtml}
+                </div>
+                ${modal.error ? `<div id="modal-error-box" class="update-error-box" role="alert">${escapeHtml(tBackend(modal.error))}</div>` : ""}
+                <div class="settings-content-footer">
+                  <span class="modal-hint">${tHtml("外观与主题即时生效；其余选项点「保存」应用")}</span>
+                  <div style="display:flex;gap:8px;flex-shrink:0;">
+                    <button id="modal-cancel-btn" class="btn" type="button" ${saving ? "disabled" : ""}>${tHtml("关闭")}</button>
+                    <button id="modal-confirm-btn" class="btn primary" type="button" ${saving ? "disabled" : ""}>${saving ? t("保存中...") : t("保存")}</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
     return `
       <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
         <div class="modal-card settings-modal-card">
-          <div class="modal-title">${isMobile ? t("应用设置") : t("桌面端设置")}</div>
+          <div class="modal-title">${t("应用设置")}</div>
           <div class="settings-tabs" role="tablist">
             ${settingsTabs
               .map(
@@ -7779,7 +8393,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     return `
       <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
         <div class="modal-card proxy-pool-modal">
-          <div class="modal-title">${tHtml("路由器代理池（多对多绑定）")}</div>
+          <div class="modal-title">${ppModal.createOnly ? tHtml("新建代理池") : tHtml("路由器代理池（多对多绑定）")}</div>
           ${
             isDesktop
               ? `
@@ -7842,15 +8456,21 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               `
               : ""
           }
-          <div class="pool-tabs-row">
-            ${pools
-              .map((p) => {
-                const cnt = p.proxies.length + (p.subscriptionNodes ?? []).filter((n) => n.enabled).length;
-                return `<button class="pool-tab-btn ${ppModal.poolId === p.id ? "active" : ""}" data-select-pool="${escapeHtml(p.id)}" type="button" ${saving ? "disabled" : ""}>${escapeHtml(p.name)} <span>(${cnt})</span></button>`;
-              })
-              .join("")}
-            <button id="pool-new-tab-btn" class="pool-tab-btn ${!ppModal.poolId ? "active" : ""}" type="button" ${saving ? "disabled" : ""}>${tHtml("+ 新建池")}</button>
-          </div>
+          ${
+            !ppModal.createOnly && pools.length > 0
+              ? `
+                <div class="pool-tabs-row">
+                  ${pools
+                    .map((p) => {
+                      const cnt = p.proxies.length + (p.subscriptionNodes ?? []).filter((n) => n.enabled).length;
+                      return `<button class="pool-tab-btn ${ppModal.poolId === p.id ? "active" : ""}" data-select-pool="${escapeHtml(p.id)}" type="button" ${saving ? "disabled" : ""}>${escapeHtml(p.name)} <span>(${cnt})</span></button>`;
+                    })
+                    .join("")}
+                  <button id="pool-new-tab-btn" class="pool-tab-btn ${!ppModal.poolId ? "active" : ""}" type="button" ${saving ? "disabled" : ""}>${tHtml("+ 新建池")}</button>
+                </div>
+              `
+              : ""
+          }
           <div class="proxy-pool-grid">
             <div class="proxy-pool-col">
               <label class="modal-desc" for="pool-name-input">${tHtml("代理池名称")}</label>
@@ -7904,7 +8524,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                               }
                             </div>
                           `
-                          : `<div class="modal-hint">${tHtml("支持 vmess / vless / ss / trojan / hysteria2 / tuic。仅监听本机随机端口供绑定账号使用，不改系统代理。")}</div>`
+                          : `<div class="modal-hint">${tHtml("支持 vmess / vless / ss / trojan / hysteria2 / tuic / anytls。仅监听本机随机端口供绑定账号使用，不改系统代理。")}</div>`
                       }
                     `
                     : `
@@ -8513,6 +9133,72 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       </div>
     `;
   }
+  if (modal.kind === "command-palette") {
+    const q = modal.query.trim().toLowerCase();
+    const items: Array<{ label: string; tag: string; action: string; payload?: string }> = [];
+    for (const acc of state.accounts) {
+      const prov = state.providers.find((p) => p.id === acc.providerId);
+      const label = `${acc.alias || acc.uuid} (${prov?.shortName || acc.providerId})`;
+      if (!q || label.toLowerCase().includes(q)) {
+        items.push({
+          label,
+          tag: t("AI 账号"),
+          action: "switch-account",
+          payload: `${acc.providerId}::${acc.uuid}`,
+        });
+      }
+    }
+    for (const grp of state.groupChats) {
+      if (!q || grp.name.toLowerCase().includes(q)) {
+        items.push({ label: grp.name, tag: t("群聊"), action: "select-group", payload: grp.id });
+      }
+    }
+    const quickCmds: Array<{ label: string; tag: string; action: string }> = [
+      { label: t("打开外观与毛玻璃设置"), tag: t("设置"), action: "open-appearance" },
+      { label: t("切换浅色 / 深色主题"), tag: t("主题"), action: "cycle-theme" },
+      { label: t("加入 AI 交流群"), tag: t("社区"), action: "open-community" },
+      { label: t("Token 赞助支持"), tag: t("赞赏"), action: "open-sponsor" },
+    ];
+    for (const qc of quickCmds) {
+      if (!q || qc.label.toLowerCase().includes(q)) {
+        items.push(qc);
+      }
+    }
+    if (!isMobilePlatform(state.platform)) {
+      const extCtx = buildDesktopExtensionContext(state);
+      for (const ext of getDesktopExtensions()) {
+        const extra = ext.commandPaletteItems?.(extCtx, q);
+        if (extra?.length) items.push(...extra);
+      }
+    }
+    return `
+      <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
+        <div class="modal-card cmd-palette-card">
+          <input id="cmd-palette-input" class="modal-input" placeholder="${tHtml("搜索账号、群聊或快捷命令...")}" value="${escapeHtml(modal.query)}" autocomplete="off" />
+          <div class="cmd-palette-list">
+            ${
+              items.length === 0
+                ? `<div class="modal-hint" style="padding:14px;text-align:center;">${tHtml("没有匹配的账号或命令")}</div>`
+                : items
+                    .slice(0, 24)
+                    .map(
+                      (it) => `
+                        <button class="cmd-palette-item" data-cmd-action="${escapeHtml(it.action)}" data-cmd-payload="${escapeHtml(it.payload ?? "")}" type="button">
+                          <span>${escapeHtml(it.label)}</span>
+                          <span class="cmd-palette-tag">${escapeHtml(it.tag)}</span>
+                        </button>
+                      `
+                    )
+                    .join("")
+            }
+          </div>
+          <div class="modal-footer" style="margin-top:0;">
+            <button id="modal-cancel-btn" class="btn" type="button">${tHtml("关闭 (Esc)")}</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
   if (modal.kind === "media-preview") {
     const mp = modal;
     const readyUrl = mp.loadedBlobUrl || (mp.localPath ? mediaObjectUrlCache.get(mp.localPath) : "") || mp.url;
@@ -8806,10 +9492,10 @@ function renderMobileQuickMenu(state: ManagerSnapshot): string {
     <div class="mobile-quick-menu" role="menu">
       <button class="mobile-quick-item" data-quick-action="create-group" type="button">${ICON_GROUP}<span>${tHtml("发起群聊")}</span></button>
       ${enabledProviders
-        .map(
-          (p) =>
-            `<button class="mobile-quick-item" data-quick-add-provider="${escapeHtml(p.id)}" type="button">${renderProviderLogo(p, "mobile-quick-logo")}<span>${tHtml("新增 {0} 账号", escapeHtml(localizeProviderShortName(p)))}</span></button>`
-        )
+        .map((p) => {
+          const unsupported = isUnsupportedProvider(p);
+          return `<button class="mobile-quick-item ${unsupported ? "is-unsupported" : ""}" data-quick-add-provider="${escapeHtml(p.id)}" ${unsupported ? `title="${tHtml("暂未支持")}" disabled aria-disabled="true"` : ""} type="button">${renderProviderLogo(p, "mobile-quick-logo")}<span>${tHtml("新增 {0} 账号", escapeHtml(localizeProviderShortName(p)))}</span></button>`;
+        })
         .join("")}
       <button class="mobile-quick-item" data-quick-action="external" type="button">${ICON_USER_PLUS}<span>${tHtml("API / CLI 成员")}</span></button>
       <button class="mobile-quick-item" data-quick-action="sync" type="button">${ICON_SYNC}<span>${tHtml("多端加密同步")}</span></button>
@@ -8827,11 +9513,16 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
   );
 
   type ImEntry = {
-    sortMs: number;
-    rank: number;
+    id: string;
+    pinned: boolean;
+    orderRank: number;
+    timeMs: number;
+    activityMs: number;
     html: string;
   };
   const entries: ImEntry[] = [];
+  const canDragMobChatRow = (isPinned: boolean) =>
+    !q && state.conflicts.length === 0 && (isPinned || desktopChatSortMode === "manual");
 
   if (effectiveFilter === "all" || effectiveFilter === "group") {
     for (const g of state.groupChats) {
@@ -8868,12 +9559,18 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
       : t("{0} 位成员 · 点击开始群聊", g.members.length);
     const timeText = lastMsg ? formatShortTime(lastMsg.createdAtMs) : "";
     const unread = getUnreadCount(unreadKeyForGroup(g.id));
+    const id = `group:${g.id}`;
+    const pinned = desktopPinnedIds.has(id);
+    const activityMs = lastMsg?.createdAtMs ?? 0;
 
     entries.push({
-      sortMs: lastMsg?.createdAtMs ?? g.createdAtMs,
-      rank: lastMsg ? 0 : 1,
+      id,
+      pinned,
+      orderRank: 0,
+      timeMs: lastMsg?.createdAtMs ?? g.createdAtMs,
+      activityMs,
       html: `
-        <div class="wx-chat-row wx-mob-chat-row ${active ? "active" : ""}" data-select-group-id="${escapeHtml(g.id)}">
+        <div class="wx-chat-row wx-mob-chat-row ${active ? "active" : ""} ${pinned ? "pinned" : ""}" data-select-group-id="${escapeHtml(g.id)}" data-chat-entry-id="${escapeHtml(id)}" data-chat-pinned="${pinned ? "1" : "0"}">
           <div class="wx-chat-avatar wx-group-avatar-wrap">
             ${renderGroupAvatarGrid(state, g)}
             ${unread > 0 ? renderUnreadBadgeHtml(unread) : hasNeedsAuth ? `<span class="wx-presence-dot offline" title="${tHtml("部分成员需重新认证")}">!</span>` : ""}
@@ -8887,8 +9584,10 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
             </div>
             <div class="wx-chat-sub">
               <span class="wx-chat-preview ${hasNeedsAuth ? "warn" : ""}">${escapeHtml(preview)}</span>
+              <button class="wx-pin-btn ${pinned ? "pinned" : ""}" data-desktop-pin-id="${escapeHtml(id)}" title="${pinned ? t("取消置顶") : t("置顶会话")}" type="button">${pinned ? t("已置顶") : t("置顶")}</button>
             </div>
           </div>
+          ${canDragMobChatRow(pinned) ? `<button class="mob-drag-handle" data-mob-chat-drag-id="${escapeHtml(id)}" data-mob-chat-pinned="${pinned ? "1" : "0"}" title="${tHtml("长按拖动排序")}" aria-label="${tHtml("长按拖动排序")}" type="button">${ICON_GRIP_SIX}</button>` : ""}
         </div>
       `,
     });
@@ -8899,7 +9598,6 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
     if (!prov.enabled) continue;
     if (effectiveFilter !== "all" && effectiveFilter !== prov.id) continue;
     const provAccs = state.accounts.filter((a) => a.providerId === prov.id);
-    const canDragMobMsg = !q && state.conflicts.length === 0 && provAccs.length > 1;
     for (const acc of provAccs) {
     if (
       q &&
@@ -8943,12 +9641,18 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
 
     const timeText = lastMsg ? formatShortTime(lastMsg.createdAtMs) : "";
     const unread = getUnreadCount(unreadKeyForAccount(acc.providerId, acc.uuid));
+    const id = `acc:${acc.providerId}:${acc.uuid}`;
+    const pinned = desktopPinnedIds.has(id);
+    const activityMs = lastMsg?.createdAtMs ?? 0;
 
     entries.push({
-      sortMs: lastMsg?.createdAtMs ?? acc.createdAtMs,
-      rank: 1,
+      id,
+      pinned,
+      orderRank: 1,
+      timeMs: lastMsg?.createdAtMs ?? acc.createdAtMs,
+      activityMs,
       html: `
-        <div class="wx-chat-row wx-mob-chat-row ${active ? "active" : ""} ${switching ? "switching" : ""} ${presence.state === "limited" ? "is-limited" : ""}" data-provider-id="${escapeHtml(acc.providerId)}" data-switch-uuid="${escapeHtml(acc.uuid)}">
+        <div class="wx-chat-row wx-mob-chat-row ${active ? "active" : ""} ${pinned ? "pinned" : ""} ${switching ? "switching" : ""} ${presence.state === "limited" ? "is-limited" : ""}" data-provider-id="${escapeHtml(acc.providerId)}" data-switch-uuid="${escapeHtml(acc.uuid)}" data-chat-entry-id="${escapeHtml(id)}" data-chat-pinned="${pinned ? "1" : "0"}">
           <div class="wx-chat-avatar ${isAlertSub ? "warn" : ""}">
             ${(() => {
               const av = resolveAccountAvatarUrl(acc);
@@ -8965,15 +9669,18 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
             </div>
             <div class="wx-chat-sub">
               <span class="wx-chat-preview ${presence.state === "limited" ? "limited" : isAlertSub ? "warn" : ""}">${escapeHtml(preview)}</span>
-              ${
-                presence.state === "offline"
-                  ? `<button class="wx-mob-del-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-remove-uuid="${escapeHtml(acc.uuid)}" title="${tHtml("移除该账号")}" type="button">${ICON_TRASH}</button>`
-                  : ""
-              }
+              <span class="wx-chat-sub-ops">
+                <button class="wx-pin-btn ${pinned ? "pinned" : ""}" data-desktop-pin-id="${escapeHtml(id)}" title="${pinned ? t("取消置顶") : t("置顶会话")}" type="button">${pinned ? t("已置顶") : t("置顶")}</button>
+                ${
+                  presence.state === "offline"
+                    ? `<button class="wx-mob-del-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-remove-uuid="${escapeHtml(acc.uuid)}" title="${tHtml("移除该账号")}" type="button">${ICON_TRASH}</button>`
+                    : ""
+                }
+              </span>
             </div>
             ${renderSidebarQuotaStrip(acc, sidebarQuota)}
           </div>
-          ${canDragMobMsg ? `<button class="mob-drag-handle" data-mob-drag-provider="${escapeHtml(acc.providerId)}" data-mob-drag-uuid="${escapeHtml(acc.uuid)}" title="${tHtml("长按拖动排序")}" aria-label="${tHtml("长按拖动排序")}" type="button">${ICON_GRIP_SIX}</button>` : ""}
+          ${canDragMobChatRow(pinned) ? `<button class="mob-drag-handle" data-mob-chat-drag-id="${escapeHtml(id)}" data-mob-chat-pinned="${pinned ? "1" : "0"}" title="${tHtml("长按拖动排序")}" aria-label="${tHtml("长按拖动排序")}" type="button">${ICON_GRIP_SIX}</button>` : ""}
         </div>
       `,
     });
@@ -8993,6 +9700,7 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
     }
     const directChat = directChatMap.get(`${pid}:${ext.id}`);
     const lastMsg = directChat?.messages[directChat.messages.length - 1];
+    const unread = getUnreadCount(unreadKeyForAccount(pid, ext.id));
     const preview = lastMsg
       ? lastMsg.role === "user"
         ? t("我: {0}", lastMsg.content)
@@ -9002,14 +9710,21 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
         ? ext.model || ext.baseUrl || "OpenAI API"
         : `${ext.command} ${ext.args.join(" ")}`.trim() || t("本地 CLI");
     const timeText = lastMsg ? formatShortTime(lastMsg.createdAtMs) : "";
+    const id = `ext:${pid}:${ext.id}`;
+    const pinned = desktopPinnedIds.has(id);
+    const activityMs = lastMsg?.createdAtMs ?? 0;
 
     entries.push({
-      sortMs: lastMsg?.createdAtMs ?? ext.createdAtMs,
-      rank: lastMsg ? 0 : 3,
+      id,
+      pinned,
+      orderRank: 2,
+      timeMs: lastMsg?.createdAtMs ?? ext.createdAtMs,
+      activityMs,
       html: `
-        <div class="wx-chat-row wx-mob-chat-row" data-mobile-ext-chat-id="${escapeHtml(ext.id)}">
+        <div class="wx-chat-row wx-mob-chat-row ${pinned ? "pinned" : ""}" data-mobile-ext-chat-id="${escapeHtml(ext.id)}" data-chat-entry-id="${escapeHtml(id)}" data-chat-pinned="${pinned ? "1" : "0"}">
           <div class="wx-chat-avatar wx-ext-avatar">
             <span>${escapeHtml(Array.from(ext.name.trim())[0] || "A")}</span>
+            ${renderUnreadBadgeHtml(unread)}
           </div>
           <div class="wx-chat-body">
             <div class="wx-chat-top">
@@ -9020,12 +9735,16 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
             </div>
             <div class="wx-chat-sub">
               <span class="wx-chat-preview">${escapeHtml(preview)}</span>
+              <button class="wx-pin-btn ${pinned ? "pinned" : ""}" data-desktop-pin-id="${escapeHtml(id)}" title="${pinned ? t("取消置顶") : t("置顶会话")}" type="button">${pinned ? t("已置顶") : t("置顶")}</button>
             </div>
           </div>
+          ${canDragMobChatRow(pinned) ? `<button class="mob-drag-handle" data-mob-chat-drag-id="${escapeHtml(id)}" data-mob-chat-pinned="${pinned ? "1" : "0"}" title="${tHtml("长按拖动排序")}" aria-label="${tHtml("长按拖动排序")}" type="button">${ICON_GRIP_SIX}</button>` : ""}
         </div>
       `,
     });
   }
+
+  sortChatEntries(entries);
 
   const mobSearchHits = q
     ? searchAllMessages(state, mobileMessagesQuery).filter((h) =>
@@ -9070,8 +9789,8 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
           <div>${tHtml("当前分类下暂无匹配会话")}</div>
           <div>${q ? t("尝试切换为全部或更换关键词") : t("点击下方按钮切回全部会话")}</div>
           <div class="im-empty-actions">
-            ${filterProv && filterProv.enabled ? `<button class="btn primary" data-quick-add-provider="${escapeHtml(filterProv.id)}" type="button">${tHtml("新增 {0} 账号", escapeHtml(localizeProviderShortName(filterProv)))}</button>` : ""}
-            <button class="btn ${filterProv && filterProv.enabled ? "" : "primary"}" data-chat-filter="all" type="button">${tHtml("查看全部会话")}</button>
+            ${filterProv && filterProv.enabled && !isUnsupportedProvider(filterProv) ? `<button class="btn primary" data-quick-add-provider="${escapeHtml(filterProv.id)}" type="button">${tHtml("新增 {0} 账号", escapeHtml(localizeProviderShortName(filterProv)))}</button>` : ""}
+            <button class="btn ${filterProv && filterProv.enabled && !isUnsupportedProvider(filterProv) ? "" : "primary"}" data-chat-filter="all" type="button">${tHtml("查看全部会话")}</button>
           </div>
         </div>
       `;
@@ -9093,6 +9812,7 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
     <div class="mobile-im-header wx-mob-header">
       <div class="mobile-im-title">${tHtml("叠号")}</div>
       <div class="mobile-im-header-actions">
+        <button id="mobile-chat-sort-toggle-btn" class="ghost-icon-btn mobile-sort-btn ${desktopChatSortMode === "recent" ? "active" : ""}" data-chat-sort-toggle="1" type="button" title="${desktopChatSortMode === "recent" ? tHtml("当前：新消息置前（点击切回固定顺序）") : tHtml("当前：固定顺序，可拖动排序（点击切为新消息置前）")}" aria-label="${tHtml("消息列表排序")}">${ICON_SORT}<span>${desktopChatSortMode === "recent" ? tHtml("最近") : tHtml("固定")}</span></button>
         <button id="mobile-quick-menu-btn" class="ghost-icon-btn mobile-plus-btn" type="button" title="${tHtml("快捷菜单")}" aria-label="${tHtml("快捷菜单")}">${ICON_PLUS}</button>
       </div>
       ${renderMobileQuickMenu(state)}
@@ -9216,7 +9936,7 @@ function renderMobileContactsTab(state: ManagerSnapshot): string {
               </div>
             ` : ""}
             ${p.isCustom ? `<button class="qq-head-add-btn danger" data-delete-custom-provider="${escapeHtml(p.id)}" type="button" title="${tHtml("删除自定义站点")}">${ICON_TRASH}</button>` : ""}
-            <button class="qq-head-add-btn" data-quick-add-provider="${escapeHtml(p.id)}" type="button" title="${tHtml("新增 {0} 账号", escapeHtml(localizeProviderShortName(p)))}" aria-label="${tHtml("新增账号")}">${ICON_PLUS}</button>
+            <button class="qq-head-add-btn ${isUnsupportedProvider(p) ? "is-unsupported" : ""}" data-quick-add-provider="${escapeHtml(p.id)}" type="button" title="${isUnsupportedProvider(p) ? tHtml("暂未支持") : tHtml("新增 {0} 账号", escapeHtml(localizeProviderShortName(p)))}" aria-label="${tHtml("新增账号")}" ${isUnsupportedProvider(p) ? `disabled aria-disabled="true"` : ""}>${ICON_PLUS}</button>
           </div>
           ${
             collapsed
@@ -9609,11 +10329,20 @@ async function exportConversationMarkdown(
   filename: string,
   title: string,
   messages: GroupChatMessage[],
+  owner: string,
   onStatus?: (msg: string) => void
 ): Promise<void> {
   if (messages.length === 0) return;
-  const content = formatConversationMarkdown(title, messages);
   try {
+    let before = snapshot?.historyStarts?.[owner] ?? 0;
+    const pages = [messages];
+    while (before > 0) {
+      const page = await invoke<GroupChatMessage[]>("load_chat_history", { owner, before });
+      if (!page.length) throw new Error(t("历史消息读取不完整"));
+      pages.push(page);
+      before -= page.length;
+    }
+    const content = formatConversationMarkdown(title, pages.reverse().flat());
     const res = await invoke<{
       filename: string;
       savedPath: string | null;
@@ -9641,7 +10370,7 @@ async function exportConversationMarkdown(
       rerenderPreservingScroll();
     }
   } catch (err) {
-    onStatus?.(String(err));
+    (onStatus ?? showInlineNotice)(String(err));
   }
 }
 
@@ -9738,20 +10467,159 @@ function renderAiNoteActionsHtml(
   </div>`;
 }
 
+let earlierMessages: {
+  owner: string;
+  from: number;
+  to: number;
+  messages: GroupChatMessage[];
+  lastRecent: GroupChatMessage[];
+} | null = null;
+
+function getRecentMessagesForOwner(state: ManagerSnapshot, owner: string): GroupChatMessage[] {
+  if (owner.startsWith("group:")) {
+    const gid = owner.slice("group:".length);
+    return state.groupChats.find((g) => g.id === gid)?.messages ?? [];
+  }
+  if (owner.startsWith("direct:")) {
+    const rest = owner.slice("direct:".length);
+    const firstColon = rest.indexOf(":");
+    const secondColon = firstColon >= 0 ? rest.indexOf(":", firstColon + 1) : -1;
+    if (firstColon > 0 && secondColon > firstColon) {
+      const pid = rest.slice(0, firstColon);
+      const uuid = rest.slice(firstColon + 1, secondColon);
+      const topicId = rest.slice(secondColon + 1);
+      const chat = (state.cueDirectChats ?? []).find(
+        (c) => (c.providerId ?? "cue") === pid && c.accountUuid === uuid
+      );
+      if (!chat) return [];
+      if ((chat.activeTopicId ?? "") === topicId) return chat.messages;
+      return chat.archivedTopics?.find((t) => t.id === topicId)?.messages ?? [];
+    }
+  }
+  return [];
+}
+
+function chatPage(state: ManagerSnapshot, owner: string, recent: GroupChatMessage[], query: string) {
+  const start = state.historyStarts?.[owner] ?? 0;
+  if (earlierMessages && earlierMessages.owner !== owner) {
+    earlierMessages = null;
+  }
+  if (earlierMessages) {
+    if (start < earlierMessages.from || start < earlierMessages.to) {
+      earlierMessages = null;
+    } else if (start > earlierMessages.to) {
+      const delta = start - earlierMessages.to;
+      if (delta <= earlierMessages.lastRecent.length) {
+        const existingIds = new Set(earlierMessages.messages.map((m) => m.id));
+        const recentIds = new Set(recent.map((m) => m.id));
+        const slid = earlierMessages.lastRecent
+          .slice(0, delta)
+          .filter((m) => !existingIds.has(m.id) && !recentIds.has(m.id));
+        earlierMessages = {
+          owner,
+          from: earlierMessages.from,
+          to: start,
+          messages: slid.length ? [...earlierMessages.messages, ...slid] : earlierMessages.messages,
+          lastRecent: recent.slice(),
+        };
+      } else {
+        earlierMessages = null;
+      }
+    } else {
+      earlierMessages.lastRecent = recent.slice();
+    }
+  }
+  const loaded = earlierMessages?.messages ?? [];
+  const before = earlierMessages ? earlierMessages.from : start;
+  const matches = (m: GroupChatMessage) =>
+    m.content.toLowerCase().includes(query) || (m.senderName ?? "").toLowerCase().includes(query);
+  const messages = query ? recent.filter(matches) : recent;
+  const history = query ? loaded.filter(matches) : loaded;
+  return {
+    owner, messages, history, before,
+    visible: messages.length + history.length, total: recent.length + loaded.length,
+  };
+}
+
+function renderHistory({ owner, before, history }: ReturnType<typeof chatPage>): string {
+  const button = before > 0
+    ? `<button class="mini-link-btn" type="button" data-history-owner="${escapeHtml(owner)}" data-history-before="${before}">${tHtml("加载更早的消息")}</button>`
+    : "";
+  return button + history.map((message) => {
+    const name = message.role === "user" ? t("我") : message.senderName;
+    const role = message.role === "user" ? "user" : "assistant";
+    const content = message.noteActions?.length ? stripNoteActionBlocksForDisplay(message.content) : message.content;
+    return `<div class="group-msg ${role}" data-msg-id="${escapeHtml(message.id)}">
+      <div class="group-msg-col">
+        <div class="group-msg-head">${escapeHtml(name)} · ${escapeHtml(formatChatDividerTime(message.createdAtMs))}</div>
+        <div class="group-bubble ${role}">
+          <div class="group-msg-text md-rendered">${renderMessageTextWithMentions(content || message.error || "", [])}</div>
+          ${renderMessageMediaHtml(message.media ?? [])}
+        </div>
+      </div>
+    </div>`;
+  }).join("");
+}
+
+async function loadHistory(button: HTMLButtonElement): Promise<void> {
+  const owner = button.dataset.historyOwner;
+  const before = Number(button.dataset.historyBefore);
+  const container = button.closest<HTMLElement>("[data-chat-scroll-key]");
+  const start = owner && snapshot?.historyStarts?.[owner];
+  if (!owner || !start || !container || button.disabled) return;
+  const prevRecent = snapshot ? getRecentMessagesForOwner(snapshot, owner).slice() : [];
+  button.disabled = true;
+  try {
+    const page = await invoke<GroupChatMessage[]>("load_chat_history", { owner, before });
+    if (!button.isConnected || !page.length) return;
+    const curStart = snapshot?.historyStarts?.[owner] ?? 0;
+    const curRecent = snapshot ? getRecentMessagesForOwner(snapshot, owner) : [];
+    const height = container.scrollHeight;
+    const top = container.scrollTop;
+    const key = container.dataset.chatScrollKey!;
+    if (earlierMessages?.owner === owner && earlierMessages.from === before) {
+      earlierMessages = {
+        ...earlierMessages,
+        from: Math.max(0, before - page.length),
+        messages: [...page, ...earlierMessages.messages],
+      };
+    } else if (!earlierMessages && curStart >= before) {
+      const delta = curStart - before;
+      if (delta > prevRecent.length) return;
+      const curRecentIds = new Set(curRecent.map((m) => m.id));
+      const pageIds = new Set(page.map((m) => m.id));
+      const slid = prevRecent
+        .slice(0, delta)
+        .filter((m) => !curRecentIds.has(m.id) && !pageIds.has(m.id));
+      earlierMessages = {
+        owner,
+        from: Math.max(0, before - page.length),
+        to: curStart,
+        messages: slid.length ? [...page, ...slid] : page,
+        lastRecent: curRecent.slice(),
+      };
+    } else {
+      return;
+    }
+    rerenderPreservingScroll();
+    const updated = document.querySelector<HTMLElement>(`[data-chat-scroll-key="${CSS.escape(key)}"]`);
+    if (updated) setChatScrollTopProgrammatically(updated, top + updated.scrollHeight - height, false);
+  } catch (error) {
+    showInlineNotice(String(error));
+  } finally {
+    button.disabled = false;
+  }
+}
+
 function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): string {
   const directChat: CueDirectChatRecord | undefined = (state.cueDirectChats ?? []).find(
     (c) => (c.providerId ?? "cue") === cfg.providerId && c.accountUuid === cfg.uuid
   );
   const allMessages = directChat?.messages ?? [];
   const q = directSearchQuery.trim().toLowerCase();
-  const messages = q
-    ? allMessages.filter(
-        (m) =>
-          m.content.toLowerCase().includes(q) ||
-          (m.senderName ?? "").toLowerCase().includes(q)
-      )
-    : allMessages;
   const draftKey = `${cfg.providerId}:${cfg.uuid}`;
+  const owner = `direct:${draftKey}:${directChat?.activeTopicId ?? ""}`;
+  const page = chatPage(state, owner, allMessages, q);
   const draftVal = cueDirectDrafts[draftKey] ?? "";
   const attached = directAttachedFiles[draftKey] ?? [];
   const hasBusyMsg = allMessages.some(
@@ -9768,14 +10636,14 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
           <div class="group-empty-desc">${escapeHtml(cfg.emptyDesc)}</div>
         </div>
       `
-      : messages.length === 0
+      : page.visible === 0
         ? `
           <div class="group-empty-chat">
             <div class="group-empty-title">${tHtml("未找到匹配消息")}</div>
             <div class="group-empty-desc">${tHtml("关键词「{0}」无命中结果。", escapeHtml(directSearchQuery))}</div>
           </div>
         `
-        : messages
+        : page.messages
             .map((msg) => {
               const showTimeDivider = shouldShowChatTimeDivider(prevDirectMsgMs, msg.createdAtMs);
               prevDirectMsgMs = msg.createdAtMs;
@@ -9899,8 +10767,8 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
     : "group-chat-stage cue-direct-stage";
   const attachTrayHtml = renderComposerAttachTray(attached, "data-remove-attach-idx");
   const attachTitle = isMobile
-    ? t("附加图片或文件（单次最多 6 个，单文件 ≤ 20MB）")
-    : t("附加图片或文件（≤ 20MB 直接上传，> 20MB 自动按本地路径引用；最多 6 个）");
+    ? t("附加图片或文件（单次最多 6 个，单文件 ≤ 50MB）")
+    : t("附加图片或文件（≤ 50MB 直接上传，> 50MB 自动按本地路径引用；最多 6 个）");
   const inputPlaceholder = isMobile
     ? t("给 {0} 发消息…", cfg.displayName)
     : t("给 {0} 发消息（支持图片/文件拖入或粘贴，Enter 发送，Shift+Enter 换行）", cfg.displayName);
@@ -9919,7 +10787,7 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
           <div class="direct-topic-item active">
             <div class="direct-topic-main">
               <div class="direct-topic-title">${escapeHtml(activeTopicTitle)}</div>
-              <div class="direct-topic-meta">${tHtml("进行中 · {0} 条消息", allMessages.length)}</div>
+              <div class="direct-topic-meta">${tHtml("进行中 · {0} 条消息", allMessages.length + (state.historyStarts?.[owner] ?? 0))}</div>
             </div>
             ${allMessages.length > 0 ? `<button class="mini-link-btn danger" data-delete-topic-id="__current__" type="button" title="${tHtml("清空当前对话记录")}">${tHtml("清空")}</button>` : ""}
           </div>
@@ -9929,7 +10797,7 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
               <div class="direct-topic-item">
                 <button class="direct-topic-pick" data-switch-topic-id="${escapeHtml(t.id)}" type="button">
                   <div class="direct-topic-title">${escapeHtml(t.title)}</div>
-                  <div class="direct-topic-meta">${tHtml("{0} · {1} 条消息", formatShortTime(t.updatedAtMs), t.messages.length)}</div>
+                  <div class="direct-topic-meta">${tHtml("{0} · {1} 条消息", formatShortTime(t.updatedAtMs), t.messages.length + (state.historyStarts?.[`direct:${draftKey}:${t.id}`] ?? 0))}</div>
                 </button>
                 <button class="mini-link-btn danger" data-delete-topic-id="${escapeHtml(t.id)}" type="button" title="${tHtml("删除话题")}">×</button>
               </div>
@@ -9995,14 +10863,14 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
         directSearchOpen
           ? `<div class="chat-search-bar">
               <input id="direct-search-input" class="chat-search-input" placeholder="${tHtml("搜索当前对话消息内容…")}" value="${escapeHtml(directSearchQuery)}" />
-              ${q ? `<span class="chat-search-count">${tHtml("匹配 {0} / {1}", messages.length, allMessages.length)}</span>` : ""}
+              ${q ? `<span class="chat-search-count">${tHtml("匹配 {0} / {1}", page.visible, page.total)}</span>` : ""}
               <button id="direct-search-clear-btn" class="mini-link-btn" type="button">${tHtml("关闭")}</button>
             </div>`
           : ""
       }
       ${cfg.drawerHtml ?? ""}
       ${cueStageError ? `<div class="update-error-box cue-direct-err" role="alert">${escapeHtml(tBackend(cueStageError))}</div>` : ""}
-      <div class="group-messages" data-chat-scroll-key="direct:${escapeHtml(cfg.providerId)}:${escapeHtml(cfg.uuid)}">${msgsHtml}</div>
+      <div class="group-messages" data-chat-scroll-key="direct:${escapeHtml(cfg.providerId)}:${escapeHtml(cfg.uuid)}">${renderHistory(page)}${msgsHtml}</div>
       <div class="group-composer cue-direct-composer">
         <input id="direct-file-input" type="file" multiple hidden />
         <div id="direct-slash-menu" class="group-mention-menu slash-menu" hidden></div>
@@ -10016,7 +10884,6 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
               id="cue-direct-input"
               class="group-chat-input"
               rows="1"
-              maxlength="20000"
               placeholder="${escapeHtml(inputPlaceholder)}"
             >${escapeHtml(draftVal)}</textarea>
           </div>
@@ -11300,7 +12167,8 @@ function computeGroupMemberAliasesForRender(
 function renderGroupMessagesHtml(
   state: ManagerSnapshot,
   activeGroup: GroupChatRecord,
-  memberAliases: string[]
+  memberAliases: string[],
+  page = chatPage(state, `group:${activeGroup.id}`, activeGroup.messages, groupSearchQuery.trim().toLowerCase())
 ): string {
   const groupAliasCounts = new Map<string, number>();
   for (const m of activeGroup.members) {
@@ -11308,31 +12176,22 @@ function renderGroupMessagesHtml(
     const k = meta.alias.trim().toLowerCase();
     groupAliasCounts.set(k, (groupAliasCounts.get(k) ?? 0) + 1);
   }
-  const groupQ = groupSearchQuery.trim().toLowerCase();
-  const visibleGroupMessages = groupQ
-    ? activeGroup.messages.filter(
-        (m) =>
-          m.content.toLowerCase().includes(groupQ) ||
-          (m.senderName ?? "").toLowerCase().includes(groupQ)
-      )
-    : activeGroup.messages;
-
   let prevGroupMsgMs: number | null = null;
-  return activeGroup.messages.length === 0
+  return renderHistory(page) + (activeGroup.messages.length === 0
     ? `
       <div class="group-empty-chat">
         <div class="group-empty-title">${tHtml("群聊已就绪")}</div>
         <div class="group-empty-desc">${tHtml("可在下方切换「并行」「评审流」或「A2A 接力」协作模式；输入 @ 可模糊点名，网页成员将自动绑定独立专属会话。")}</div>
       </div>
     `
-    : visibleGroupMessages.length === 0
+    : page.visible === 0
       ? `
         <div class="group-empty-chat">
           <div class="group-empty-title">${tHtml("未找到匹配消息")}</div>
           <div class="group-empty-desc">${tHtml("关键词「{0}」无命中结果。", escapeHtml(groupSearchQuery))}</div>
         </div>
       `
-      : visibleGroupMessages
+      : page.messages
           .map((msg: GroupChatMessage) => {
             const showTimeDivider = shouldShowChatTimeDivider(prevGroupMsgMs, msg.createdAtMs);
             prevGroupMsgMs = msg.createdAtMs;
@@ -11404,6 +12263,23 @@ function renderGroupMessagesHtml(
             const senderKey = msg.sender;
             const meta = senderKey ? resolveMemberMeta(state, senderKey) : null;
             const senderDisplayName = resolveGroupMessageSenderName(state, msg);
+            const isRunning = (message: GroupChatMessage) =>
+              message.status === "queued" || message.status === "sending" || message.status === "streaming";
+            const unconfirmed = Boolean(msg.task?.submissionUnconfirmed);
+            const isDot = senderKey?.providerId === "dot";
+            const waitingDispatch = msg.task?.awaitDispatch && isRunning(msg);
+            const isCommanderSummary = msg.task?.kind === "commander_summary";
+            const canContinueCommander = msg.status === "done" && msg.task?.hasDispatch &&
+              !activeGroup.messages.some((other) =>
+                other.task?.userMsgId === msg.task?.userMsgId &&
+                (other.hopDepth ?? 0) === (msg.hopDepth ?? 0) + 1 &&
+                (other.task?.kind === "commander_summary" || isRunning(other))
+              );
+            const canSummarizeAgain = msg.status === "done" && isCommanderSummary &&
+              !activeGroup.messages.some((other) =>
+                other.task?.userMsgId === msg.task?.userMsgId &&
+                other.hopDepth === msg.hopDepth && isRunning(other)
+              );
             const jumpAttrs = senderKey
               ? meta?.isExternal
                 ? `data-open-ext-agent-id="${escapeHtml(senderKey.uuid)}"`
@@ -11415,13 +12291,13 @@ function renderGroupMessagesHtml(
                 : msg.status === "sending"
                   ? `<span class="group-status-pill sending">${tHtml("思考中…")}</span>`
                   : msg.status === "streaming"
-                    ? `<span class="group-status-pill streaming">${tHtml("输入中…")}</span>`
+                    ? `<span class="group-status-pill streaming">${waitingDispatch ? tHtml("等待派单") : tHtml("输入中…")}</span>`
                     : msg.status === "waiting_approval"
                       ? `<span class="group-status-pill warn">${tHtml("待交互确认")}</span>`
                       : msg.status === "needs_auth"
                         ? `<span class="group-status-pill warn">${tHtml("需重新登录")}</span>`
                         : msg.status === "error"
-                          ? `<span class="group-status-pill err">${tHtml("发送受阻")}</span>`
+                          ? `<span class="group-status-pill err">${unconfirmed ? tHtml("提交待确认") : tHtml("发送受阻")}</span>`
                           : "";
             const stagePill = msg.stageLabel
               ? `<span class="group-stage-pill">${escapeHtml(msg.stageLabel)}</span>`
@@ -11456,9 +12332,9 @@ function renderGroupMessagesHtml(
             const canSyncReply = Boolean(
               senderKey &&
                 !meta?.isExternal &&
-                msg.status !== "queued" &&
-                msg.status !== "sending" &&
-                msg.status !== "streaming"
+                !isRunning(msg) && msg.status !== "waiting_approval" &&
+                (isDot ? msg.task?.dotReceipt && unconfirmed
+                  : !isMobilePlatform(state.platform) && senderKey.providerId !== "cue")
             );
             const isSyncing = syncingMsgIds.has(msg.id);
             const syncBtnHtml = canSyncReply
@@ -11516,7 +12392,7 @@ function renderGroupMessagesHtml(
                   <div class="group-auth-card">
                     <span>${escapeHtml(msg.error ? tBackend(msg.error) : t("检测到安全授权弹窗，请切到该账号确认后重试"))}</span>
                     <div class="group-error-ops">
-                      <button class="mini-btn primary-text" data-retry-msg-id="${escapeHtml(msg.id)}" type="button">${tHtml("重试")}</button>
+                      ${!unconfirmed ? `<button class="mini-btn primary-text" data-retry-msg-id="${escapeHtml(msg.id)}" type="button">${tHtml("重试")}</button>` : ""}
                       ${canSyncReply ? `<button class="mini-btn" data-sync-msg-id="${escapeHtml(msg.id)}" type="button" ${isSyncing ? "disabled" : ""}>${isSyncing ? t("同步中…") : t("同步回复")}</button>` : ""}
                       ${senderKey ? `<button class="mini-btn warn-btn" type="button" ${jumpAttrs}>${tHtml("前往该账号授权 →")}</button>` : ""}
                     </div>
@@ -11527,7 +12403,7 @@ function renderGroupMessagesHtml(
                     <div class="group-error-box">
                       <span>${escapeHtml(tBackend(msg.error))}</span>
                       <div class="group-error-ops">
-                        <button class="mini-btn primary-text" data-retry-msg-id="${escapeHtml(msg.id)}" type="button">${tHtml("重试")}</button>
+                        ${!unconfirmed ? `<button class="mini-btn primary-text" data-retry-msg-id="${escapeHtml(msg.id)}" type="button">${tHtml("重试")}</button>` : ""}
                         ${canSyncReply ? `<button class="mini-btn" data-sync-msg-id="${escapeHtml(msg.id)}" type="button" ${isSyncing ? "disabled" : ""}>${isSyncing ? t("同步中…") : t("同步回复")}</button>` : ""}
                         ${senderKey ? `<button class="mini-btn" type="button" ${jumpAttrs}>${meta?.isExternal ? t("检查配置") : t("前往查看")}</button>` : ""}
                       </div>
@@ -11554,13 +12430,17 @@ function renderGroupMessagesHtml(
                     ${noteActionsHtml}
                     ${groupApprovalCard}
                     ${authCard}
+                    ${canContinueCommander || canSummarizeAgain ? `<div class="group-error-ops">
+                      ${canContinueCommander ? `<button class="mini-btn primary-text" data-retry-msg-id="${escapeHtml(msg.id)}" data-continue-commander type="button">${tHtml("继续指挥")}</button>` : ""}
+                      ${canSummarizeAgain ? `<button class="mini-btn" data-retry-msg-id="${escapeHtml(msg.id)}" type="button">${tHtml("重新汇总")}</button>` : ""}
+                    </div>` : ""}
                     ${pinHoverAction}
                   </div>
                 </div>
               </div>
             `;
           })
-          .join("");
+          .join(""));
 }
 
 function renderGroupRightStage(state: ManagerSnapshot): string {
@@ -11694,15 +12574,8 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
   const canPinRound = Boolean(getLatestRoundCompletedReplies(state, activeGroup));
 
   const groupQ = groupSearchQuery.trim().toLowerCase();
-  const visibleGroupMessages = groupQ
-    ? activeGroup.messages.filter(
-        (m) =>
-          m.content.toLowerCase().includes(groupQ) ||
-          (m.senderName ?? "").toLowerCase().includes(groupQ)
-      )
-    : activeGroup.messages;
-
-  const msgsHtml = renderGroupMessagesHtml(state, activeGroup, memberAliases);
+  const page = chatPage(state, `group:${activeGroup.id}`, activeGroup.messages, groupQ);
+  const msgsHtml = renderGroupMessagesHtml(state, activeGroup, memberAliases, page);
 
   const isMobile = isMobilePlatform(state.platform);
   const selectedTargetLabel =
@@ -11897,7 +12770,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
         groupSearchOpen
           ? `<div class="chat-search-bar">
               <input id="group-search-input" class="chat-search-input" placeholder="${tHtml("搜索当前群聊消息内容或成员名称…")}" value="${escapeHtml(groupSearchQuery)}" />
-              ${groupQ ? `<span class="chat-search-count">${tHtml("匹配 {0} / {1}", visibleGroupMessages.length, activeGroup.messages.length)}</span>` : ""}
+              ${groupQ ? `<span class="chat-search-count">${tHtml("匹配 {0} / {1}", page.visible, page.total)}</span>` : ""}
               <button id="group-search-clear-btn" class="mini-link-btn" type="button">${tHtml("关闭")}</button>
             </div>`
           : ""
@@ -12040,7 +12913,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
           <div id="group-slash-menu" class="group-mention-menu slash-menu" hidden></div>
           <input id="group-file-input" type="file" multiple hidden />
           <div class="group-input-row">
-            <button id="group-attach-btn" class="btn direct-attach-btn" type="button" title="${tHtml(isMobilePlatform(state.platform) ? "附加图片或文件（单次最多 6 个，单文件 ≤ 20MB）" : "附加图片或文件（≤ 20MB 直接上传，> 20MB 自动按本地路径引用；最多 6 个）")}" ${groupSending ? "disabled" : ""}>+</button>
+            <button id="group-attach-btn" class="btn direct-attach-btn" type="button" title="${tHtml(isMobilePlatform(state.platform) ? "附加图片或文件（单次最多 6 个，单文件 ≤ 50MB）" : "附加图片或文件（≤ 50MB 直接上传，> 50MB 自动按本地路径引用；最多 6 个）")}" ${groupSending ? "disabled" : ""}>+</button>
             <button id="group-template-btn" class="btn direct-attach-btn" type="button" title="${tHtml("Prompt 快捷指令模板（输入 / 呼出）")}">${ICON_TEMPLATE}</button>
             <button id="group-note-btn" class="btn direct-attach-btn" type="button" title="${tHtml("从笔记本引用内容")}">${ICON_NOTEBOOK_SM}</button>
             <div class="composer-input-box">
@@ -12057,7 +12930,6 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
                 id="group-chat-input"
                 class="group-chat-input"
                 rows="1"
-                maxlength="4000"
                 placeholder="${isMobilePlatform(state.platform) ? t("输入消息，@ 点名…") : t("输入消息，输入 @ 可点名成员，输入 / 可调出提示词模板（Enter 发送，Shift+Enter 换行）")}"
               >${escapeHtml(draftVal)}</textarea>
             </div>
@@ -12129,6 +13001,8 @@ function render(): void {
     "pool-timezone-input",
     "pool-sub-url-input",
     "pool-sub-filter-input",
+    "cmd-palette-input",
+    ...collectExtensionPreservedInputIds(),
   ]);
   const accountInputSelection =
     (focusedInput instanceof HTMLInputElement || focusedInput instanceof HTMLTextAreaElement) &&
@@ -12158,6 +13032,11 @@ function render(): void {
     if (showMobileGroupStage) {
       root.innerHTML = `
         <div class="mobile-shell wx-mobile">
+          <div class="lg-blobs lg-blobs-mobile" aria-hidden="true">
+            <div class="lg-blob lg-blob-1"></div>
+            <div class="lg-blob lg-blob-2"></div>
+            <div class="lg-blob lg-blob-3"></div>
+          </div>
           ${renderGroupRightStage(snapshot)}
           ${renderDesktopNoticeToast(snapshot)}
           ${renderDownloadToast()}
@@ -12173,6 +13052,11 @@ function render(): void {
             : renderMobileContactsTab(snapshot);
       root.innerHTML = `
         <div class="mobile-shell mobile-im-shell wx-mobile">
+          <div class="lg-blobs lg-blobs-mobile" aria-hidden="true">
+            <div class="lg-blob lg-blob-1"></div>
+            <div class="lg-blob lg-blob-2"></div>
+            <div class="lg-blob lg-blob-3"></div>
+          </div>
           <div class="mobile-im-body">${mobileBodyHtml}</div>
           <nav class="mobile-bottom-nav" aria-label="${tHtml("主导航")}">
             <button class="mobile-nav-item ${mobileTab === "messages" ? "active" : ""}" data-mobile-tab="messages" type="button">
@@ -12198,9 +13082,18 @@ function render(): void {
     syncDesktopNoticeAutoDismiss(snapshot);
     root.innerHTML = `
       <div class="desktop-shell wx-desktop ${snapshot.platform === "windows" ? "is-windows" : snapshot.platform === "macos" ? "is-macos" : ""}">
-        ${renderDesktopLeftRail(snapshot)}
-        ${renderDesktopMiddleColumn(snapshot, provider)}
-        ${renderDesktopStageArea(snapshot, provider, isGroupsView)}
+        <div class="lg-blobs" aria-hidden="true">
+          <div class="lg-blob lg-blob-1"></div>
+          <div class="lg-blob lg-blob-2"></div>
+          <div class="lg-blob lg-blob-3"></div>
+        </div>
+        <div class="wx-top-edge-drag" data-wx-drag="1" aria-hidden="true"></div>
+        ${renderDesktopTopCapsuleBar(snapshot)}
+        <div class="wx-workspace-body">
+          ${renderDesktopLeftRail(snapshot)}
+          ${renderDesktopMiddleColumn(snapshot, provider)}
+          ${renderDesktopStageArea(snapshot, provider, isGroupsView)}
+        </div>
         ${renderDesktopControlFloatingBar()}
         ${renderDesktopNoticeToast(snapshot)}
         ${renderDownloadToast()}
@@ -12212,6 +13105,68 @@ function render(): void {
   }
 
   bindEvents(snapshot, provider);
+  if (!isMobilePlatform(snapshot.platform)) {
+    if (!isLiquidPerfMode()) ensureGooFilter();
+    attachLiquidLens(
+      document.querySelector<HTMLElement>(".wx-rail-nav"),
+      "rail-ai",
+      {
+        axis: "y",
+        goo: true,
+        itemSelector: ".wx-rail-btn",
+        activeSelector: ".wx-rail-btn.active",
+        iconSelector: ".wx-rail-icon",
+        onSelect: (el) => el.click(),
+      }
+    );
+    attachLiquidLens(
+      document.querySelector<HTMLElement>(".glass-seg-pill[data-lg-lens='theme-seg']"),
+      "theme-seg",
+      {
+        axis: "x",
+        goo: false,
+        itemSelector: ".glass-seg-btn",
+        activeSelector: ".glass-seg-btn.active",
+        onSelect: (el) => el.click(),
+      }
+    );
+    attachLiquidLens(document.querySelector<HTMLElement>(".settings-nav-col"), "settings-nav", {
+      axis: "y",
+      goo: false,
+      itemSelector: ".settings-nav-item",
+      activeSelector: ".settings-nav-item.active",
+      iconSelector: ".settings-nav-dot",
+      onSelect: (el) => el.click(),
+    });
+    if (shouldAnimateModal && modal.kind !== "none") {
+      const cardEl = document.querySelector<HTMLElement>(".wx-desktop > .inline-modal .modal-card");
+      animateModalMorphOpen(cardEl, lastModalTriggerRect);
+    }
+  } else {
+    attachLiquidLens(
+      document.querySelector<HTMLElement>(".mobile-bottom-nav"),
+      "mobile-bottom-nav",
+      {
+        axis: "x",
+        goo: false,
+        itemSelector: ".mobile-nav-item",
+        activeSelector: ".mobile-nav-item.active",
+        iconSelector: ".mobile-nav-icon",
+        onSelect: (el) => el.click(),
+      }
+    );
+    attachLiquidLens(
+      document.querySelector<HTMLElement>(".wx-chat-filter-bar.is-mobile"),
+      "mobile-filter-pills",
+      {
+        axis: "x",
+        goo: false,
+        itemSelector: ".wx-chat-filter-pill",
+        activeSelector: ".wx-chat-filter-pill.active",
+        onSelect: (el) => el.click(),
+      }
+    );
+  }
   hydrateCachedMediaElements();
   if (accountInputSelection) {
     const input = document.getElementById(accountInputSelection.id) as
@@ -12304,6 +13259,7 @@ function bindGroupMessageRegionEvents(
       await callCommand("retry_group_message", {
         groupId: state.activeGroupId,
         msgId,
+        resumeCommander: btn.hasAttribute("data-continue-commander"),
       });
     });
   });
@@ -12745,6 +13701,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   };
 
   const openAddModalForProvider = async (targetPid: ProviderId) => {
+    if (isUnsupportedProviderId(targetPid, state)) return;
     await setModal({
       kind: "add",
       providerId: targetPid,
@@ -12901,7 +13858,13 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   });
 
   document.querySelectorAll<HTMLElement>("[data-mobile-ext-chat-id]").forEach((row) => {
-    row.addEventListener("click", async () => {
+    row.addEventListener("click", async (ev) => {
+      if (
+        (ev.target as HTMLElement | null)?.closest(".mob-drag-handle, [data-desktop-pin-id]") ||
+        Date.now() < suppressMobileRowClickUntilMs
+      ) {
+        return;
+      }
       if (modal.kind !== "none") return;
       const eid = row.dataset.mobileExtChatId;
       const ext = (state.externalAgents ?? []).find((e) => e.id === eid);
@@ -12914,20 +13877,66 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   document.querySelectorAll<HTMLElement>("[data-desktop-tab]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const next = btn.dataset.desktopTab as DesktopTab | undefined;
-      if (!next || desktopTab === next) return;
+      if (!next) return;
       desktopTab = next;
+      desktopRailAiPage = 0;
       desktopQuickMenuOpen = false;
+      const extTab = findDesktopExtensionTab(next);
+      if (extTab && snapshot) {
+        extTab.onSelect?.(buildDesktopExtensionContext(snapshot));
+      }
+      syncDesktopOverlayActive();
       rerenderPreservingScroll();
+    });
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-dock-domain]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const domain = btn.dataset.dockDomain;
+      if (!domain) return;
+      desktopQuickMenuOpen = false;
+      desktopRailAiPage = 0;
+      if (domain === "ai") {
+        if (findDesktopExtensionTab(desktopTab)) {
+          desktopTab = "chats";
+        }
+      } else {
+        desktopTab = domain;
+        const extTab = findDesktopExtensionTab(domain);
+        if (extTab && snapshot) {
+          extTab.onSelect?.(buildDesktopExtensionContext(snapshot));
+        }
+      }
+      syncDesktopOverlayActive();
+      rerenderPreservingScroll();
+    });
+  });
+
+  document.querySelector("#glass-cmd-palette-btn")?.addEventListener("click", () => {
+    void setModal({ kind: "command-palette", query: "" }).then(() => {
+      document.querySelector<HTMLInputElement>("#cmd-palette-input")?.focus();
     });
   });
 
   document.querySelectorAll<HTMLElement>("[data-chat-filter]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const next = btn.dataset.chatFilter;
-      if (!next || chatPlatformFilter === next) return;
+      if (!next || isUnsupportedProviderId(next, snapshot)) return;
+      const isDesktop = Boolean(snapshot && !isMobilePlatform(snapshot.platform));
+      if (
+        chatPlatformFilter === next &&
+        (!isDesktop || desktopTab === "chats")
+      ) {
+        return;
+      }
       saveScrollPosition();
       const bar = btn.closest<HTMLElement>(".wx-chat-filter-bar");
       if (bar) lastChatFilterBarScrollLeft = bar.scrollLeft;
+      if (isDesktop) {
+        desktopTab = "chats";
+        desktopQuickMenuOpen = false;
+        syncDesktopOverlayActive();
+      }
       setChatPlatformFilter(next);
       scrollOffsets["desktop:chats"] = 0;
       scrollOffsets["mobile:messages"] = 0;
@@ -13013,6 +14022,49 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
   document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev) => {
     ev.stopPropagation();
+    const extTab = findDesktopExtensionTab(desktopTab);
+    if (extTab) {
+      desktopQuickMenuOpen = false;
+      extTab.onPlusClick(buildDesktopExtensionContext(state));
+      return;
+    }
+    if (desktopTab === "notes") {
+      desktopQuickMenuOpen = false;
+      void setModal({
+        kind: "note-editor",
+        noteId: null,
+        titleDraft: "",
+        contentDraft: "",
+        tagsDraft: "",
+        pinnedDraft: false,
+        sourceLabelDraft: null,
+        previewMode: false,
+      });
+      return;
+    }
+    if (desktopTab === "pools") {
+      desktopQuickMenuOpen = false;
+      void openProxyPoolModal({ createNew: true });
+      return;
+    }
+    if (desktopTab === "chats") {
+      const effective = resolveEffectiveChatFilter(buildChatPlatformFilterPills(state));
+      if (effective === "group") {
+        desktopQuickMenuOpen = false;
+        void openCreateGroupModal(state);
+        return;
+      }
+      if (effective === "external") {
+        desktopQuickMenuOpen = false;
+        void openExternalAgentsModal();
+        return;
+      }
+      if (effective !== "all") {
+        desktopQuickMenuOpen = false;
+        void openAddModalForProvider(effective as ProviderId);
+        return;
+      }
+    }
     desktopQuickMenuOpen = !desktopQuickMenuOpen;
     rerenderPreservingScroll();
   });
@@ -13069,11 +14121,20 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         });
       } else if (action === "external") {
         await openExternalAgentsModal();
+      } else if (action === "proxy-pool-create") {
+        await openProxyPoolModal({ createNew: true });
       } else if (action === "proxy-pool") {
         await openProxyPoolModal();
       } else if (action === "sync") {
         await openSyncModal();
       }
+    });
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-edit-proxy-pool-id]").forEach((card) => {
+    card.addEventListener("click", () => {
+      const pid = card.dataset.editProxyPoolId;
+      void openProxyPoolModal(pid ? { poolId: pid } : undefined);
     });
   });
 
@@ -13084,6 +14145,135 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       if (!groupKey) return;
       toggleDesktopCollapsedGroup(groupKey);
       rerenderPreservingScroll();
+    });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-chat-sort-mode]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const next: DesktopChatSortMode = btn.dataset.chatSortMode === "recent" ? "recent" : "manual";
+      if (desktopChatSortMode === next) return;
+      desktopChatSortMode = next;
+      saveDesktopChatSortMode(next);
+      rerenderPreservingScroll();
+    });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-chat-sort-toggle]").forEach((btn) => {
+    btn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      const next: DesktopChatSortMode = desktopChatSortMode === "recent" ? "manual" : "recent";
+      desktopChatSortMode = next;
+      saveDesktopChatSortMode(next);
+      rerenderPreservingScroll();
+    });
+  });
+
+  document.querySelector("#dock-rail-pager-btn")?.addEventListener("click", (ev) => {
+    const btn = ev.currentTarget as HTMLButtonElement;
+    const total = Math.max(1, Number(btn.dataset.dockPagerTotal || "1"));
+    const delta = (ev as MouseEvent).shiftKey ? -1 : 1;
+    desktopRailAiPage = (desktopRailAiPage + delta + total) % total;
+    rerenderPreservingScroll();
+  });
+
+  document.querySelector<HTMLElement>(".lg-dock-rail .wx-rail-nav")?.addEventListener(
+    "wheel",
+    (ev) => {
+      const pager = document.querySelector<HTMLButtonElement>("#dock-rail-pager-btn");
+      if (!pager || Math.abs(ev.deltaY) < 8) return;
+      const now = Date.now();
+      if (now - lastDockWheelAt < 180) return;
+      lastDockWheelAt = now;
+      ev.preventDefault();
+      const total = Math.max(1, Number(pager.dataset.dockPagerTotal || "1"));
+      const delta = ev.deltaY > 0 ? 1 : -1;
+      desktopRailAiPage = (desktopRailAiPage + delta + total) % total;
+      rerenderPreservingScroll();
+    },
+    { passive: false }
+  );
+
+  document.querySelectorAll<HTMLElement>(".wx-chat-row[data-chat-entry-id]").forEach((row) => {
+    row.addEventListener("dragstart", (ev) => {
+      if (
+        row.getAttribute("draggable") !== "true" ||
+        isMobilePlatform(state.platform) ||
+        modal.kind !== "none" ||
+        busy
+      ) {
+        ev.preventDefault();
+        return;
+      }
+      const entryId = row.dataset.chatEntryId;
+      if (!entryId) {
+        ev.preventDefault();
+        return;
+      }
+      draggingChatEntryId = entryId;
+      draggingChatEntryPinned = row.dataset.chatPinned === "1";
+      if (ev.dataTransfer) {
+        ev.dataTransfer.effectAllowed = "move";
+        ev.dataTransfer.setData("text/plain", entryId);
+      }
+      requestAnimationFrame(() => row.classList.add("dragging"));
+    });
+
+    row.addEventListener("dragover", (ev) => {
+      if (!draggingChatEntryId) return;
+      const targetId = row.dataset.chatEntryId;
+      const targetPinned = row.dataset.chatPinned === "1";
+      if (!targetId || targetId === draggingChatEntryId || targetPinned !== draggingChatEntryPinned) {
+        return;
+      }
+      ev.preventDefault();
+      if (ev.dataTransfer) ev.dataTransfer.dropEffect = "move";
+      const rect = row.getBoundingClientRect();
+      const insertBefore = ev.clientY < rect.top + rect.height / 2;
+      row.classList.toggle("drag-over-top", insertBefore);
+      row.classList.toggle("drag-over-bottom", !insertBefore);
+    });
+
+    row.addEventListener("dragleave", (ev) => {
+      if (row.contains(ev.relatedTarget as Node | null)) return;
+      row.classList.remove("drag-over-top", "drag-over-bottom");
+    });
+
+    row.addEventListener("drop", (ev) => {
+      if (!draggingChatEntryId) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      const srcId = draggingChatEntryId;
+      const srcPinned = draggingChatEntryPinned;
+      const targetId = row.dataset.chatEntryId;
+      const targetPinned = row.dataset.chatPinned === "1";
+      const insertBefore = row.classList.contains("drag-over-top");
+      row.classList.remove("drag-over-top", "drag-over-bottom");
+      draggingChatEntryId = null;
+      if (!targetId || targetId === srcId || targetPinned !== srcPinned) return;
+
+      const visibleIds = Array.from(
+        document.querySelectorAll<HTMLElement>(".wx-chat-row[data-chat-entry-id]")
+      )
+        .map((el) => el.dataset.chatEntryId)
+        .filter((x): x is string => Boolean(x));
+
+      const reorderedVisible = [...visibleIds];
+      const fromVis = reorderedVisible.indexOf(srcId);
+      if (fromVis === -1) return;
+      reorderedVisible.splice(fromVis, 1);
+      const toVis = reorderedVisible.indexOf(targetId);
+      if (toVis === -1) return;
+      reorderedVisible.splice(insertBefore ? toVis : toVis + 1, 0, srcId);
+
+      applyChatOrderReorder(visibleIds, reorderedVisible);
+      rerenderPreservingScroll();
+    });
+
+    row.addEventListener("dragend", () => {
+      draggingChatEntryId = null;
+      document
+        .querySelectorAll<HTMLElement>(".wx-chat-row.dragging, .wx-chat-row.drag-over-top, .wx-chat-row.drag-over-bottom")
+        .forEach((el) => el.classList.remove("dragging", "drag-over-top", "drag-over-bottom"));
     });
   });
 
@@ -13259,7 +14449,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       state.groupChats.find((x) => x.id === state.activeGroupId) ??
       state.groupChats[0];
     if (g && g.messages.length > 0) {
-      void exportConversationMarkdown(`${g.name}.md`, t("群聊：{0}", g.name), g.messages);
+      void exportConversationMarkdown(`${g.name}.md`, t("群聊：{0}", g.name), g.messages, `group:${g.id}`);
     }
   });
 
@@ -13301,6 +14491,24 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   document.querySelector("#sponsor-btn")?.addEventListener("click", () => {
     if (modal.kind !== "none") return;
     void setModal({ kind: "sponsor" });
+  });
+
+  document.querySelector("#settings-community-btn")?.addEventListener("click", () => {
+    void openCommunityModal(false);
+  });
+
+  document.querySelector("#settings-sponsor-btn")?.addEventListener("click", () => {
+    void setModal({ kind: "sponsor" });
+  });
+
+  document.querySelector("#settings-update-btn")?.addEventListener("click", async () => {
+    await setModal({ kind: "update" });
+    const stale =
+      !updateState.result ||
+      (!updateState.result.hasUpdate && Date.now() - updateState.lastCheckedAt > 5 * 60 * 1000);
+    if (stale && !updateState.checking && !updateState.installing) {
+      await runCheckForUpdates(false);
+    }
   });
 
   document.querySelector("#update-community-btn")?.addEventListener("click", () => {
@@ -13467,7 +14675,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
   document.querySelectorAll<HTMLElement>("[data-select-group-id]").forEach((row) => {
     row.addEventListener("click", async (ev) => {
-      if ((ev.target as HTMLElement | null)?.closest(".reorder-stack")) return;
+      if (
+        (ev.target as HTMLElement | null)?.closest(".reorder-stack, .mob-drag-handle, [data-desktop-pin-id]") ||
+        Date.now() < suppressMobileRowClickUntilMs
+      ) {
+        return;
+      }
       if (modal.kind !== "none") return;
       const gid = row.dataset.selectGroupId;
       if (!gid) return;
@@ -13522,6 +14735,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       await callCommand("retry_group_message", {
         groupId: state.activeGroupId,
         msgId,
+        resumeCommander: btn.hasAttribute("data-continue-commander"),
       });
     });
   });
@@ -13748,7 +14962,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     void exportConversationMarkdown(
       `${activeGroup.name}.md`,
       t("群聊：{0}", activeGroup.name),
-      activeGroup.messages
+      activeGroup.messages,
+      `group:${activeGroup.id}`
     );
   });
 
@@ -14090,7 +15305,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     onError: (msg: string) => void
   ) => {
     if (!files || files.length === 0) return;
-    const maxSize = 20 * 1024 * 1024;
+    const maxSize = 50 * 1024 * 1024;
     const current = [...(store[key] ?? [])];
     for (const file of Array.from(files)) {
       if (current.length >= 6) {
@@ -14100,8 +15315,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       if (file.size > maxSize) {
         onError(
           isMobilePlatform(state.platform)
-            ? t("文件「{0}」超过 {1} 限制", file.name, "20MB")
-            : t("文件「{0}」超过 20MB，请点击「+」选择以本地路径附加", file.name)
+            ? t("文件「{0}」超过 {1} 限制", file.name, "50MB")
+            : t("文件「{0}」超过 50MB，请点击「+」选择以本地路径附加", file.name)
         );
         continue;
       }
@@ -14204,8 +15419,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   });
   document.querySelector<HTMLInputElement>("#group-file-input")?.addEventListener("change", (ev) => {
     const input = ev.currentTarget as HTMLInputElement;
-    void appendGroupFiles(input.files);
+    const picked = Array.from(input.files ?? []);
     input.value = "";
+    if (picked.length > 0) {
+      void appendGroupFiles(picked);
+    }
   });
   document.querySelectorAll<HTMLButtonElement>("[data-remove-group-attach-idx]").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -14228,7 +15446,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     const files = groupAttachedFiles[gid] ?? [];
     if (!raw && files.length === 0) return;
     const textFiles = files.filter((f) => !f.isBinary && f.textContent != null);
-    const binFiles = files.filter((f) => f.isBinary && (f.dataBase64 || f.localPath));
+    const binFiles = files.filter((f) => f.isBinary && (f.dataBase64 != null || Boolean(f.localPath)));
     const attachBlock = textFiles
       .map((f) => {
         const ext = f.name.includes(".") ? f.name.split(".").pop()?.toLowerCase() ?? "text" : "text";
@@ -16016,28 +17234,38 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     return "manual";
   };
 
-  const openProxyPoolModal = async () => {
+  const openProxyPoolModal = async (opts?: { createNew?: boolean; poolId?: string }) => {
     const pools = state.proxyPools ?? [];
-    const firstPool: ProxyPool | undefined = pools[0];
-    const selectedAccounts = firstPool
+    const createOnly = Boolean(opts?.createNew);
+    const targetPool: ProxyPool | undefined = createOnly
+      ? undefined
+      : opts?.poolId
+        ? pools.find((p) => p.id === opts.poolId) ?? pools[0]
+        : pools[0];
+    const selectedAccounts = targetPool
       ? state.accounts
-          .filter((a) => a.proxyPoolId === firstPool.id)
+          .filter((a) => a.proxyPoolId === targetPool.id)
           .map((a) => ({ providerId: a.providerId, uuid: a.uuid }))
       : [];
     const relayCfg = state.settings.relayProxy;
     await setModal({
       kind: "proxy-pool",
-      poolId: firstPool ? firstPool.id : null,
-      nameDraft: firstPool ? firstPool.name : t("默认代理池"),
-      proxiesDraft: firstPool ? firstPool.proxies.join("\n") : "",
-      timezoneDraft: firstPool?.timezone ?? "",
-      bypassTunDraft: firstPool?.bypassTun ?? true,
-      dynamicRotatingDraft: Boolean(firstPool?.dynamicRotating),
+      poolId: targetPool ? targetPool.id : null,
+      createOnly,
+      nameDraft: targetPool
+        ? targetPool.name
+        : pools.length === 0
+          ? t("默认代理池")
+          : t("代理池 {0}", pools.length + 1),
+      proxiesDraft: targetPool ? targetPool.proxies.join("\n") : "",
+      timezoneDraft: targetPool?.timezone ?? "",
+      bypassTunDraft: targetPool?.bypassTun ?? true,
+      dynamicRotatingDraft: Boolean(targetPool?.dynamicRotating),
       selectedAccounts,
-      sourceTab: defaultProxyPoolSourceTab(firstPool),
-      subUrlDraft: firstPool?.subscriptionUrl ?? "",
-      subFilterDraft: firstPool?.nodeFilter ?? "",
-      subNodes: (firstPool?.subscriptionNodes ?? []).map((n) => ({ ...n })),
+      sourceTab: defaultProxyPoolSourceTab(targetPool),
+      subUrlDraft: targetPool?.subscriptionUrl ?? "",
+      subFilterDraft: targetPool?.nodeFilter ?? "",
+      subNodes: (targetPool?.subscriptionNodes ?? []).map((n) => ({ ...n })),
       relayEnabledDraft: Boolean(relayCfg?.enabled),
       relayPoolIdDraft: relayCfg?.poolId ?? "",
       relayNodeIdDraft: relayCfg?.nodeId ?? "",
@@ -16047,8 +17275,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
   };
 
-  document.querySelector("#proxy-pool-btn")?.addEventListener("click", openProxyPoolModal);
-  document.querySelector("#settings-open-proxy-pool-btn")?.addEventListener("click", openProxyPoolModal);
+  document.querySelector("#proxy-pool-btn")?.addEventListener("click", () => {
+    void openProxyPoolModal();
+  });
+  document.querySelector("#settings-open-proxy-pool-btn")?.addEventListener("click", () => {
+    void openProxyPoolModal();
+  });
 
   if (modal.kind === "proxy-pool") {
     document.querySelector<HTMLInputElement>("#relay-enabled-checkbox")?.addEventListener("change", (ev) => {
@@ -16160,6 +17392,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       modal = {
         kind: "proxy-pool",
         poolId: null,
+        createOnly: false,
         nameDraft: t("代理池 {0}", (state.proxyPools ?? []).length + 1),
         proxiesDraft: "",
         timezoneDraft: "",
@@ -16703,6 +17936,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         t("{0}-对话记录.md", activeDirectTarget.displayName),
         t("{0} 单聊记录", activeDirectTarget.displayName),
         chat.messages,
+        `direct:${activeDirectPid}:${activeCueUuid}:${chat.activeTopicId ?? ""}`,
         (err) => {
           cueStageError = err;
           rerenderPreservingScroll();
@@ -16801,8 +18035,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
     document.querySelector<HTMLInputElement>("#direct-file-input")?.addEventListener("change", (ev) => {
       const input = ev.currentTarget as HTMLInputElement;
-      void appendDirectFiles(input.files);
+      const picked = Array.from(input.files ?? []);
       input.value = "";
+      if (picked.length > 0) {
+        void appendDirectFiles(picked);
+      }
     });
     document.querySelectorAll<HTMLButtonElement>("[data-remove-attach-idx]").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -17213,8 +18450,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const baseText = (cueDirectDrafts[activeDraftKey] ?? cueDirectInput?.value ?? "").trim();
       const files = directAttachedFiles[activeDraftKey] ?? [];
       if (!baseText && files.length === 0) return;
-      const textFiles = files.filter((f) => !f.isBinary && f.textContent != null);
-      const binFiles = files.filter((f) => f.isBinary && (f.dataBase64 || f.localPath));
+      const uploadAllAsBinary = activeDirectPid === "muse";
+      const textFiles = uploadAllAsBinary ? [] : files.filter((f) => !f.isBinary && f.textContent != null);
+      const binFiles = uploadAllAsBinary
+        ? files.filter((f) => f.dataBase64 != null || f.textContent != null || Boolean(f.localPath))
+        : files.filter((f) => f.isBinary && (f.dataBase64 != null || Boolean(f.localPath)));
       const attachBlock = textFiles
         .map((f) => {
           const ext = f.name.includes(".") ? f.name.split(".").pop()?.toLowerCase() ?? "text" : "text";
@@ -17225,7 +18465,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const uploadAttachments: DirectUploadAttachment[] = binFiles.map((f) => ({
         name: f.name,
         mimeType: f.mimeType,
-        dataBase64: f.dataBase64 ?? "",
+        dataBase64: f.dataBase64 ?? (f.textContent != null ? utf8ToBase64(f.textContent) : ""),
         size: f.size,
         localPath: f.localPath,
       }));
@@ -17664,6 +18904,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
   document.querySelectorAll<HTMLElement>("[data-switch-uuid]").forEach((row) => {
     row.addEventListener("dragstart", (ev) => {
+      if (row.classList.contains("wx-chat-row")) return;
       if (
         row.getAttribute("draggable") !== "true" ||
         isMobilePlatform(state.platform) ||
@@ -17689,6 +18930,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
 
     row.addEventListener("dragover", (ev) => {
+      if (row.classList.contains("wx-chat-row")) return;
       if (!draggingAccountUuid || !draggingAccountProviderId) return;
       const targetUuid = row.dataset.switchUuid;
       const targetPid = resolveElementProviderId(row, provider.id);
@@ -17780,7 +19022,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
     row.addEventListener("click", async (ev) => {
       if (
-        (ev.target as HTMLElement | null)?.closest(".reorder-stack, .mob-drag-handle") ||
+        (ev.target as HTMLElement | null)?.closest(".reorder-stack, .mob-drag-handle, [data-desktop-pin-id]") ||
         Date.now() < suppressMobileRowClickUntilMs
       ) {
         return;
@@ -17803,6 +19045,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       let dragRow: HTMLElement | null = null;
       let dragParent: HTMLElement | null = null;
       let dragPid: ProviderId | null = null;
+      let dragChatId: string | null = null;
+      let dragChatPinned = false;
+      let dragOrigVisibleIds: string[] = [];
 
       const clearPressTimer = () => {
         if (pressTimer !== null) {
@@ -17813,7 +19058,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
       const finishDrag = async (commit: boolean) => {
         clearPressTimer();
-        if (!dragActive || !dragRow || !dragParent || !dragPid) {
+        if (!dragActive || !dragRow || !dragParent || (!dragPid && !dragChatId)) {
           dragActive = false;
           return;
         }
@@ -17822,7 +19067,30 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         dragParent.classList.remove("mob-drag-active");
         suppressMobileRowClickUntilMs = Date.now() + 350;
 
-        const pid = dragPid;
+        if (dragChatId) {
+          const allVisible = Array.from(dragParent.children)
+            .filter((el): el is HTMLElement => el instanceof HTMLElement && Boolean(el.dataset.chatEntryId))
+            .map((el) => el.dataset.chatEntryId || "")
+            .filter(Boolean);
+          const origVisible = dragOrigVisibleIds;
+          dragRow = null;
+          dragParent = null;
+          dragChatId = null;
+          dragOrigVisibleIds = [];
+          if (
+            commit &&
+            allVisible.length === origVisible.length &&
+            allVisible.some((id, i) => id !== origVisible[i])
+          ) {
+            applyChatOrderReorder(origVisible, allVisible);
+            rerenderPreservingScroll();
+          } else {
+            rerenderPreservingScroll();
+          }
+          return;
+        }
+
+        const pid = dragPid!;
         const siblings = Array.from(dragParent.children).filter(
           (el): el is HTMLElement =>
             el instanceof HTMLElement &&
@@ -17860,13 +19128,31 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         (ev) => {
           if (ev.touches.length !== 1 || busy) return;
           ev.stopPropagation();
-          const row = handle.closest<HTMLElement>("[data-switch-uuid]");
-          const parent = row?.parentElement;
-          const pid = handle.dataset.mobDragProvider as ProviderId | undefined;
-          if (!row || !parent || !pid) return;
-          dragRow = row;
-          dragParent = parent;
-          dragPid = pid;
+          const chatId = handle.dataset.mobChatDragId;
+          if (chatId) {
+            const row = handle.closest<HTMLElement>("[data-chat-entry-id]");
+            const parent = row?.parentElement;
+            if (!row || !parent) return;
+            dragRow = row;
+            dragParent = parent;
+            dragPid = null;
+            dragChatId = chatId;
+            dragChatPinned = handle.dataset.mobChatPinned === "1";
+            dragOrigVisibleIds = Array.from(parent.children)
+              .filter((el): el is HTMLElement => el instanceof HTMLElement && Boolean(el.dataset.chatEntryId))
+              .map((el) => el.dataset.chatEntryId || "")
+              .filter(Boolean);
+          } else {
+            const row = handle.closest<HTMLElement>("[data-switch-uuid]");
+            const parent = row?.parentElement;
+            const pid = handle.dataset.mobDragProvider as ProviderId | undefined;
+            if (!row || !parent || !pid) return;
+            dragRow = row;
+            dragParent = parent;
+            dragPid = pid;
+            dragChatId = null;
+            dragOrigVisibleIds = [];
+          }
           dragActive = false;
           dragCancelled = false;
           startX = ev.touches[0].clientX;
@@ -17881,7 +19167,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             try {
               navigator.vibrate?.(15);
             } catch {}
-          }, 400);
+          }, 350);
         },
         { passive: true }
       );
@@ -17900,13 +19186,20 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           }
           ev.preventDefault();
           ev.stopPropagation();
-          if (!dragRow || !dragParent || !dragPid) return;
-          const siblings = Array.from(dragParent.children).filter(
-            (el): el is HTMLElement =>
-              el instanceof HTMLElement &&
-              el.dataset.providerId === dragPid &&
-              Boolean(el.dataset.switchUuid)
-          );
+          if (!dragRow || !dragParent || (!dragPid && !dragChatId)) return;
+          const siblings = dragChatId
+            ? Array.from(dragParent.children).filter(
+                (el): el is HTMLElement =>
+                  el instanceof HTMLElement &&
+                  Boolean(el.dataset.chatEntryId) &&
+                  (el.dataset.chatPinned === "1") === dragChatPinned
+              )
+            : Array.from(dragParent.children).filter(
+                (el): el is HTMLElement =>
+                  el instanceof HTMLElement &&
+                  el.dataset.providerId === dragPid &&
+                  Boolean(el.dataset.switchUuid)
+              );
           const dragIdx = siblings.indexOf(dragRow);
           if (dragIdx === -1) return;
           const y = touch.clientY;
@@ -20525,6 +21818,112 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
   });
 
+  document.querySelectorAll<HTMLButtonElement>("[data-appearance-theme]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const m = btn.dataset.appearanceTheme as ThemeMode | undefined;
+      if (!m || themeMode === m) return;
+      themeMode = m;
+      try {
+        localStorage.setItem(THEME_STORAGE_KEY, themeMode);
+      } catch {}
+      applyTheme();
+      rerenderPreservingScroll();
+    });
+  });
+  document.querySelectorAll<HTMLButtonElement>("[data-appearance-accent]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const accent = btn.dataset.appearanceAccent;
+      if (accent) updateAppearanceConfig({ accent });
+    });
+  });
+  document.querySelector<HTMLInputElement>("#appearance-custom-accent")?.addEventListener("input", (ev) => {
+    const val = (ev.currentTarget as HTMLInputElement).value;
+    if (/^#[0-9a-fA-F]{6}$/.test(val)) {
+      updateAppearanceConfig({ accent: val }, false);
+      document.querySelectorAll<HTMLElement>("[data-appearance-accent]").forEach((el) => {
+        el.classList.remove("active");
+        el.textContent = "";
+      });
+    }
+  });
+  document.querySelectorAll<HTMLButtonElement>("[data-appearance-density]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const d = btn.dataset.appearanceDensity as AppearanceDensity | undefined;
+      if (d) updateAppearanceConfig({ density: d });
+    });
+  });
+  document.querySelector<HTMLInputElement>("#appearance-blur-slider")?.addEventListener("input", (ev) => {
+    const val = Number((ev.currentTarget as HTMLInputElement).value);
+    const valEl = document.querySelector("#appearance-blur-val");
+    if (valEl) valEl.textContent = `${val}px`;
+    updateAppearanceConfig({ glassBlurPx: val }, false);
+  });
+  document.querySelector<HTMLInputElement>("#appearance-reduce-motion")?.addEventListener("change", (ev) => {
+    updateAppearanceConfig({ reduceMotion: Boolean((ev.currentTarget as HTMLInputElement).checked) }, false);
+  });
+  document.querySelector<HTMLInputElement>("#appearance-perf-mode")?.addEventListener("change", (ev) => {
+    updateAppearanceConfig({ performanceMode: Boolean((ev.currentTarget as HTMLInputElement).checked) }, false);
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-open-external]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const url = btn.dataset.openExternal;
+      if (!url) return;
+      await invoke("open_external_url", { url }).catch(() => {});
+    });
+  });
+
+  document.querySelector<HTMLInputElement>("#cmd-palette-input")?.addEventListener("input", (ev) => {
+    if (modal.kind === "command-palette") {
+      modal.query = (ev.currentTarget as HTMLInputElement).value;
+      render();
+    }
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-cmd-action]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const act = btn.dataset.cmdAction;
+      const payload = btn.dataset.cmdPayload || "";
+      await setModal({ kind: "none" });
+      if (act === "switch-account") {
+        const [pid, uuid] = payload.split("::");
+        if (pid && uuid) {
+          desktopTab = "chats";
+          viewMode = "provider";
+          syncDesktopOverlayActive();
+          await callCommand("switch_account", { providerId: pid, uuid });
+        }
+      } else if (act === "select-group" && payload) {
+        desktopTab = "chats";
+        viewMode = "groups";
+        syncDesktopOverlayActive();
+        await callCommand("select_group_chat", { groupId: payload });
+      } else if (act === "open-appearance") {
+        await openSettingsModal("appearance");
+      } else if (act === "cycle-theme") {
+        cycleThemeMode();
+      } else if (act === "open-community") {
+        await openCommunityModal(false);
+      } else if (act === "open-sponsor") {
+        await setModal({ kind: "sponsor" });
+      } else if (act && snapshot && !isMobilePlatform(snapshot.platform)) {
+        const extCtx = buildDesktopExtensionContext(snapshot);
+        for (const ext of getDesktopExtensions()) {
+          if (await ext.handleCommandAction?.(act, payload, extCtx)) {
+            break;
+          }
+        }
+      }
+    });
+  });
+
+  if (!isMobilePlatform(state.platform)) {
+    const extCtx = buildDesktopExtensionContext(state);
+    for (const ext of getDesktopExtensions()) {
+      ext.bindEvents?.(extCtx);
+    }
+  }
+
   bindChatMessageScrollTracking();
 }
 
@@ -20584,6 +21983,29 @@ async function bootstrap(): Promise<void> {
   };
   document.addEventListener("compositionend", finishComposition, true);
   document.addEventListener("focusout", finishComposition, true);
+
+  await listen<[string, string, string]>("manager-stream-text", ({ payload: [key, id, content] }) => {
+    if (!snapshot) return;
+    const group = snapshot.groupChats.find((entry) => `group:${entry.id}` === key);
+    const chat = group ? undefined : snapshot.cueDirectChats?.find(
+      (entry) => `direct:${entry.providerId ?? "cue"}:${entry.accountUuid}` === key
+    );
+    const message = (group ?? chat)?.messages.find((entry) => entry.id === id)
+      ?? chat?.archivedTopics?.flatMap((topic) => topic.messages).find((entry) => entry.id === id);
+    if (!message || message.status !== "streaming") return;
+    message.content = content;
+    const container = document.querySelector<HTMLElement>(`.group-messages[data-chat-scroll-key="${CSS.escape(key)}"]`);
+    if (!container) return;
+    const body = container.querySelector<HTMLElement>(`.group-msg[data-msg-id="${CSS.escape(id)}"] .group-msg-text`);
+    if (!body || (group ? groupSearchQuery : directSearchQuery)) {
+      if (imeComposing) pendingRenderAfterComposition = true;
+      else rerenderPreservingScroll();
+      return;
+    }
+    const atBottom = chatScrollStates[key]?.atBottom ?? true;
+    body.innerHTML = renderMessageTextWithMentions(content, group ? computeGroupMemberAliasesForRender(snapshot, group) : []);
+    if (atBottom) setChatScrollTopProgrammatically(container, container.scrollHeight, true);
+  }, { target: "manager" });
 
   await listen<ManagerSnapshot>("manager-state-changed", (event) => {
     const prevSnapshot = snapshot;
@@ -20692,13 +22114,14 @@ async function bootstrap(): Promise<void> {
       await callCommand("select_group_chat", { groupId: target.groupId });
       return;
     }
-    if (target.kind === "direct" && target.providerId && target.accountUuid) {
+    if ((target.kind === "direct" || target.kind === "alert") && target.providerId && target.accountUuid) {
       const pid = target.providerId as ProviderId;
       clearUnreadForTarget(unreadKeyForAccount(pid, target.accountUuid));
       viewMode = "provider";
       directTopicsOpen = false;
       if (snapshot && !isMobilePlatform(snapshot.platform)) {
         desktopTab = "chats";
+        syncDesktopOverlayActive();
       }
       const ok = await callCommand("switch_account", {
         providerId: pid,
@@ -20816,6 +22239,11 @@ async function bootstrap(): Promise<void> {
 
   document.addEventListener("click", (ev) => {
     const target = ev.target as HTMLElement | null;
+    const historyButton = target?.closest<HTMLButtonElement>("button[data-history-owner]");
+    if (historyButton) {
+      void loadHistory(historyButton);
+      return;
+    }
     const anchor = target?.closest<HTMLAnchorElement>("a.md-link[href], a.group-media-file[href], a.group-media-img-link[href], .group-media-doc-ops a[href], .modal-footer a.btn[href]");
     if (!anchor) return;
     const href = anchor.getAttribute("href") ?? "";
@@ -20832,6 +22260,16 @@ async function bootstrap(): Promise<void> {
       (ev.metaKey || ev.ctrlKey) &&
       !ev.altKey
     ) {
+      if (!ev.shiftKey && ev.key.toLowerCase() === "k") {
+        ev.preventDefault();
+        if (modal.kind === "command-palette") {
+          await setModal({ kind: "none" });
+        } else {
+          await setModal({ kind: "command-palette", query: "" });
+          document.querySelector<HTMLInputElement>("#cmd-palette-input")?.focus();
+        }
+        return;
+      }
       const isZoomIn =
         ev.key === "=" || ev.key === "+" || ev.code === "Equal" || ev.code === "NumpadAdd";
       const isZoomOut =
@@ -20888,8 +22326,14 @@ async function bootstrap(): Promise<void> {
         !(modal.kind === "update" && updateState.installing)
       ) {
         ev.preventDefault();
-        await setModal({ kind: "none" });
+        await closeCurrentModal();
       }
+      return;
+    }
+    if (ev.key === "Escape" && closeActiveExtensionModal()) {
+      ev.preventDefault();
+      syncDesktopOverlayActive();
+      rerenderPreservingScroll();
       return;
     }
     const target = ev.target as HTMLElement | null;
@@ -20957,10 +22401,40 @@ async function bootstrap(): Promise<void> {
     }
   });
 
-  snapshot = await invoke<ManagerSnapshot>("get_manager_state");
+  try {
+    snapshot = await invoke<ManagerSnapshot>("get_manager_state");
+  } catch (error) {
+    const root = document.getElementById("app");
+    const errText = String(error);
+    if (root) {
+      root.innerHTML = `
+        <div style="min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px;box-sizing:border-box;">
+          <div style="max-width:520px;width:100%;background:var(--wx-panel-bg,#fff);border:1px solid var(--wx-border,rgba(0,0,0,0.12));border-radius:14px;padding:22px 24px;box-shadow:0 12px 32px rgba(0,0,0,0.08);">
+            <div style="font-size:16px;font-weight:700;margin-bottom:8px;">${tHtml("本地账号数据加载失败")}</div>
+            <div style="font-size:12.5px;color:var(--wx-text-sub,#666);line-height:1.55;margin-bottom:12px;">
+              ${tHtml("为防止数据被覆盖，应用已停止写入并保留原有 accounts.db / accounts.json.bak 文件。请确认没有其他进程占用或检查磁盘权限后重试。")}
+            </div>
+            <pre style="margin:0 0 14px;padding:10px 12px;border-radius:8px;background:rgba(220,38,38,0.08);color:#b91c1c;font-size:12px;white-space:pre-wrap;word-break:break-word;">${escapeHtml(errText)}</pre>
+            <div style="display:flex;gap:8px;justify-content:flex-end;">
+              <button id="boot-copy-err-btn" class="btn" type="button">${tHtml("复制错误信息")}</button>
+              <button id="boot-retry-btn" class="btn primary" type="button">${tHtml("重试加载")}</button>
+            </div>
+          </div>
+        </div>
+      `;
+      document.getElementById("boot-retry-btn")?.addEventListener("click", () => {
+        window.location.reload();
+      });
+      document.getElementById("boot-copy-err-btn")?.addEventListener("click", () => {
+        void navigator.clipboard?.writeText(errText);
+      });
+    }
+    return;
+  }
   document.documentElement.dataset.platform = snapshot.platform;
   syncAndroidDocumentZoom(clampUiZoomPercent(snapshot.settings.uiZoomPercent));
   applyTheme();
+  applyAppearance();
   await syncNativeLanguage();
   syncViewModeFromSnapshot(snapshot);
   if (isMobilePlatform(snapshot.platform)) {
@@ -21009,15 +22483,27 @@ async function bootstrap(): Promise<void> {
       window.setTimeout(handleRotateOrResize, 60);
     });
   }
+  clearUnreadForActiveSelection(snapshot);
+  if (!isMobilePlatform(snapshot.platform)) {
+    for (const ext of getDesktopExtensions()) {
+      ext.init?.({
+        rerender: rerenderPreservingScroll,
+        syncOverlay: syncDesktopOverlayActive,
+      });
+    }
+  }
   render();
   syncDesktopLeftPaneWidthToBackend(true);
   scheduleDesktopLayoutSyncAfterZoom();
   let lastDesktopDrawerEligible = canShowDesktopDrawer();
+  let lastDockCapacity = Math.floor((computeDockNavAvailableHeight() + 6) / 48);
   const handleDesktopLayoutChange = () => {
     if (!snapshot || isMobilePlatform(snapshot.platform)) return;
     const nextEligible = canShowDesktopDrawer();
-    if (nextEligible !== lastDesktopDrawerEligible) {
+    const nextDockCapacity = Math.floor((computeDockNavAvailableHeight() + 6) / 48);
+    if (nextEligible !== lastDesktopDrawerEligible || nextDockCapacity !== lastDockCapacity) {
       lastDesktopDrawerEligible = nextEligible;
+      lastDockCapacity = nextDockCapacity;
       rerenderPreservingScroll();
     } else {
       applyDesktopSidebarDom(false);
@@ -21026,6 +22512,7 @@ async function bootstrap(): Promise<void> {
   };
   window.addEventListener("resize", handleDesktopLayoutChange);
   window.visualViewport?.addEventListener("resize", handleDesktopLayoutChange);
+  requestAnimationFrame(handleDesktopLayoutChange);
   void refreshProxyHealth(snapshot.selectedProviderId);
   setTimeout(() => {
     void runCheckForUpdates(true);

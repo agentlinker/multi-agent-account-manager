@@ -127,11 +127,71 @@ fn allocate_ports(count: usize) -> Result<Vec<u16>, String> {
 fn standalone_node(node: &SubscriptionNode) -> SubscriptionNode {
   let mut node = node.clone();
   if let Some(outbound) = node.outbound.as_object_mut() {
-    outbound.remove("detour");
-    outbound.remove("bind_interface");
-    outbound.remove("routing_mark");
+    super::sanitize_singbox_outbound(outbound);
   }
   node
+}
+
+fn check_nodes_subset_mobile(
+  nodes: &[&SubscriptionNode],
+  enable_ipv6: bool,
+) -> Result<(), String> {
+  if nodes.is_empty() {
+    return Ok(());
+  }
+  let entries: Vec<_> = nodes.iter().map(|node| (0, *node, false)).collect();
+  let mut config = build_singbox_config_full(&entries, None, None, &[], None, enable_ipv6);
+  config["inbounds"] = json!([]);
+  config["route"] = json!({ "final": "direct" });
+  Engine::start_config(config).map(drop)
+}
+
+fn partition_valid_nodes_mobile_recursive(
+  nodes: &[&SubscriptionNode],
+  indices: &[usize],
+  enable_ipv6: bool,
+  valid: &mut Vec<usize>,
+  invalid: &mut Vec<(usize, String)>,
+) {
+  if indices.is_empty() {
+    return;
+  }
+  let subset: Vec<&SubscriptionNode> = indices.iter().map(|&i| nodes[i]).collect();
+  match check_nodes_subset_mobile(&subset, enable_ipv6) {
+    Ok(()) => valid.extend_from_slice(indices),
+    Err(err) => {
+      if indices.len() == 1 {
+        invalid.push((indices[0], err));
+      } else {
+        let mid = indices.len() / 2;
+        partition_valid_nodes_mobile_recursive(
+          nodes,
+          &indices[..mid],
+          enable_ipv6,
+          valid,
+          invalid,
+        );
+        partition_valid_nodes_mobile_recursive(
+          nodes,
+          &indices[mid..],
+          enable_ipv6,
+          valid,
+          invalid,
+        );
+      }
+    }
+  }
+}
+
+fn partition_valid_nodes_mobile(
+  nodes: &[&SubscriptionNode],
+  enable_ipv6: bool,
+) -> (Vec<usize>, Vec<(usize, String)>) {
+  let all: Vec<usize> = (0..nodes.len()).collect();
+  let mut valid = Vec::with_capacity(nodes.len());
+  let mut invalid = Vec::new();
+  partition_valid_nodes_mobile_recursive(nodes, &all, enable_ipv6, &mut valid, &mut invalid);
+  (valid, invalid)
 }
 
 fn loopback_url(port: u16) -> Url {
@@ -237,11 +297,34 @@ pub async fn sync_runtime(pools: &[ProxyPool], enable_ipv6: bool) -> Result<(), 
     }
     let next = (|| {
       engine_api()?;
+      let mut active_entries = entries;
+      let node_refs: Vec<_> = active_entries.iter().map(|(_, node)| node).collect();
+      if check_nodes_subset_mobile(&node_refs, enable_ipv6).is_err() {
+        let (valid_idx, invalid_idx) = partition_valid_nodes_mobile(&node_refs, enable_ipv6);
+        for (idx, reason) in &invalid_idx {
+          let (_, n) = &active_entries[*idx];
+          eprintln!(
+            "[sing-box-mobile] skipped invalid node {} ({}): {}",
+            n.name, n.protocol, reason
+          );
+        }
+        active_entries = valid_idx
+          .into_iter()
+          .map(|i| active_entries[i].clone())
+          .collect();
+        if active_entries.is_empty() {
+          let first_reason = invalid_idx
+            .first()
+            .map(|(_, r)| r.as_str())
+            .unwrap_or("节点配置无效");
+          return Err(format!("订阅节点均未通过移动端 sing-box 校验: {first_reason}"));
+        }
+      }
       let mut last_err = None;
       let mut started = None;
       for _ in 0..3 {
-        let ports = allocate_ports(entries.len())?;
-        let nodes: Vec<_> = entries.iter().map(|(_, node)| node).collect();
+        let ports = allocate_ports(active_entries.len())?;
+        let nodes: Vec<_> = active_entries.iter().map(|(_, node)| node).collect();
         match Engine::start(&ports, &nodes, enable_ipv6) {
           Ok(engine) => {
             started = Some((ports, engine));
@@ -257,7 +340,7 @@ pub async fn sync_runtime(pools: &[ProxyPool], enable_ipv6: bool) -> Result<(), 
         None => return Err(last_err.unwrap_or_else(|| "启动移动端 sing-box 失败".to_string())),
       };
       let mut pools = HashMap::<String, Vec<PoolLocalNode>>::new();
-      for ((pool_id, node), port) in entries.into_iter().zip(ports) {
+      for ((pool_id, node), port) in active_entries.into_iter().zip(ports) {
         pools.entry(pool_id).or_default().push(PoolLocalNode {
           node_id: node.id,
           name: node.name,
@@ -308,33 +391,59 @@ pub async fn test_subscription_nodes_temp(
   let mut results = Vec::new();
   for batch in nodes.chunks(super::MAX_ACTIVE_NODES_PER_POOL) {
     let batch = batch.to_vec();
-    let (engine, endpoints) = tokio::task::spawn_blocking(move || {
-      let ports = allocate_ports(batch.len())?;
-      let engine = Engine::start(&ports, &batch.iter().collect::<Vec<_>>(), enable_ipv6)?;
-      let endpoints: Vec<_> = batch.into_iter().zip(ports).collect();
-      Ok::<_, String>((engine, endpoints))
+    let (engine_opt, endpoints, invalid_probes) = tokio::task::spawn_blocking(move || {
+      let node_refs: Vec<_> = batch.iter().collect();
+      let mut invalid_probes: Vec<NodeProbe> = Vec::new();
+      let valid_batch: Vec<SubscriptionNode> =
+        if check_nodes_subset_mobile(&node_refs, enable_ipv6).is_ok() {
+          batch
+        } else {
+          let (valid_idx, invalid_idx) = partition_valid_nodes_mobile(&node_refs, enable_ipv6);
+          for (idx, reason) in invalid_idx {
+            let n = &batch[idx];
+            invalid_probes.push((
+              n.id.clone(),
+              n.name.clone(),
+              Err(format!("节点配置无效: {reason}")),
+            ));
+          }
+          valid_idx.into_iter().map(|i| batch[i].clone()).collect()
+        };
+      if valid_batch.is_empty() {
+        return Ok::<_, String>((None, Vec::new(), invalid_probes));
+      }
+      let ports = allocate_ports(valid_batch.len())?;
+      let valid_refs: Vec<_> = valid_batch.iter().collect();
+      let engine = Engine::start(&ports, &valid_refs, enable_ipv6)?;
+      let endpoints: Vec<_> = valid_batch.into_iter().zip(ports).collect();
+      Ok::<_, String>((Some(engine), endpoints, invalid_probes))
     })
     .await
     .map_err(|error| format!("订阅节点测速任务失败: {error}"))??;
-    results.extend(
-      stream::iter(endpoints)
-        .map(|(node, port)| async move {
-          let outcome = crate::platform::test_proxy_node_latency(loopback_url(port).as_str())
-            .await
-            .and_then(|result| {
-              if result.ok {
-                Ok((result.latency_ms, result.message))
-              } else {
-                Err(result.message)
-              }
-            });
-          (node.id, node.name, outcome)
-        })
-        .buffer_unordered(8)
-        .collect::<Vec<_>>()
-        .await,
-    );
-    let _ = tokio::task::spawn_blocking(move || drop(engine)).await;
+    results.extend(invalid_probes);
+    if !endpoints.is_empty() {
+      results.extend(
+        stream::iter(endpoints)
+          .map(|(node, port)| async move {
+            let outcome = crate::platform::test_proxy_node_latency(loopback_url(port).as_str())
+              .await
+              .and_then(|result| {
+                if result.ok {
+                  Ok((result.latency_ms, result.message))
+                } else {
+                  Err(result.message)
+                }
+              });
+            (node.id, node.name, outcome)
+          })
+          .buffer_unordered(8)
+          .collect::<Vec<_>>()
+          .await,
+      );
+    }
+    if let Some(engine) = engine_opt {
+      let _ = tokio::task::spawn_blocking(move || drop(engine)).await;
+    }
   }
   Ok(results)
 }

@@ -30,6 +30,8 @@ pub struct OpenMobileAccountPayload {
   pub switch_seq: u64,
   pub view_instance_id: u64,
   pub is_cold_start: bool,
+  #[serde(default)]
+  pub desktop_bridge_script: Option<String>,
 }
 
 #[cfg(mobile)]
@@ -111,6 +113,14 @@ pub enum MobileSessionEvent {
     uuid: String,
     switch_seq: u64,
     view_instance_id: u64,
+  },
+  #[serde(rename_all = "camelCase")]
+  DesktopActionRequested {
+    switch_seq: u64,
+    view_instance_id: u64,
+    request_id: String,
+    raw_json: String,
+    approved_by_user: bool,
   },
 }
 
@@ -212,6 +222,24 @@ pub async fn update_account_title(
     .run_mobile_plugin_async::<serde_json::Value>(
       "updateAccountTitle",
       serde_json::json!({ "switchSeq": switch_seq, "title": title }),
+    )
+    .await
+    .map(|_| ())
+    .map_err(|e| e.to_string())
+}
+
+#[cfg(mobile)]
+pub async fn eval_active_webview_js(
+  app: &AppHandle,
+  switch_seq: u64,
+  script: &str,
+) -> Result<(), String> {
+  let bridge = app.state::<MobileSessionBridge<tauri::Wry>>();
+  bridge
+    .0
+    .run_mobile_plugin_async::<serde_json::Value>(
+      "evalActiveWebviewJs",
+      serde_json::json!({ "switchSeq": switch_seq, "script": script }),
     )
     .await
     .map(|_| ())
