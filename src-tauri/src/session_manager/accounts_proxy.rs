@@ -72,10 +72,59 @@ impl SessionManager {
     raw_proxy_pool_node_id: Option<&str>,
     proxy_via_relay: Option<bool>,
   ) -> Result<ManagerSnapshot, String> {
+    let (snap_opt, _, _, _) = self
+      .add_account_inner(
+        app,
+        raw_provider,
+        raw_alias,
+        raw_proxy_url,
+        raw_timezone,
+        raw_cookies,
+        raw_proxy_pool_id,
+        raw_proxy_pool_node_id,
+        proxy_via_relay,
+        true,
+      )
+      .await?;
+    crate::observability::record_feature("account.create");
+    Ok(snap_opt.unwrap_or(self.get_snapshot().await))
+  }
+
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) async fn add_account_inner(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    raw_provider: &str,
+    raw_alias: &str,
+    raw_proxy_url: Option<&str>,
+    raw_timezone: Option<&str>,
+    raw_cookies: Option<&str>,
+    raw_proxy_pool_id: Option<&str>,
+    raw_proxy_pool_node_id: Option<&str>,
+    proxy_via_relay: Option<bool>,
+    switch_and_sync: bool,
+  ) -> Result<(Option<ManagerSnapshot>, AccountKey, String, bool), String> {
     let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
+    let spec = resolve_provider(&provider_id)
+      .ok_or_else(|| "未找到对应的服务配置".to_string())?;
+    if !spec.info.enabled {
+      return Err(format!("{} 当前待接入，暂不支持添加内嵌账号", spec.info.name));
+    }
     let trimmed = raw_alias.trim();
     let (alias, auto_alias) = if trimmed.is_empty() {
-      ("待登录账号".to_string(), true)
+      if provider_id.is_custom() {
+        let fallback_name = spec.info.short_name.trim();
+        (
+          if fallback_name.is_empty() {
+            "自定义账号".to_string()
+          } else {
+            fallback_name.to_string()
+          },
+          false,
+        )
+      } else {
+        ("待登录账号".to_string(), true)
+      }
     } else {
       (trimmed.to_string(), false)
     };
@@ -107,12 +156,8 @@ impl SessionManager {
       .map(|s| s.trim())
       .filter(|s| !s.is_empty());
 
-    let (parsed_cookie_specs, cookie_hint, url_opt, spec_enabled_check) = {
-      let spec = resolve_provider(&provider_id)
-        .ok_or_else(|| "未找到对应的服务配置".to_string())?;
-      if !spec.info.enabled {
-        return Err(format!("{} 当前待接入，暂不支持添加内嵌账号", spec.info.name));
-      }
+    let (parsed_cookie_specs, cookie_hint, url_opt, cookie_hosts) = {
+      let hosts = spec.cookie_hosts();
       if let Some(raw_ck) = cookie_raw_opt {
         let url = Url::parse(&spec.info.entry_url).map_err(|_| "服务入口地址无效".to_string())?;
         let default_host = url
@@ -122,16 +167,15 @@ impl SessionManager {
         let specs = platform::parse_imported_cookies(
           raw_ck,
           &default_host,
-          &spec.cookie_hosts(),
+          &hosts,
           (now_ms() / 1000) as i64,
         )?;
         let hint = platform::extract_identity_hint_from_cookies(&specs);
-        (Some(specs), hint, Some(url), spec.info.name)
+        (Some(specs), hint, Some(url), hosts)
       } else {
-        (None, None, None, spec.info.name)
+        (None, None, None, hosts)
       }
     };
-    let _ = spec_enabled_check;
 
     let (created_key, profile_dir) = {
       let mut locked = self.inner.lock().await;
@@ -148,7 +192,9 @@ impl SessionManager {
         }
       };
 
-      let initial_auth = if parsed_cookie_specs.is_some() {
+      let initial_auth = if provider_id.is_custom() {
+        AuthState::Authenticated
+      } else if parsed_cookie_specs.is_some() {
         AuthState::Unknown
       } else {
         AuthState::LoggedOut
@@ -205,13 +251,35 @@ impl SessionManager {
       (AccountKey { provider_id, uuid }, dir)
     };
 
-    if effective_via_relay {
+    let needs_singbox_sync = effective_via_relay || clean_pool_id.is_some();
+    if needs_singbox_sync {
       let _ = self.sync_singbox_runtime(app).await;
+      if clean_pool_id.is_some() {
+        let locked = self.inner.lock().await;
+        if let Some(acc) = locked
+          .store
+          .accounts
+          .iter()
+          .find(|a| a.provider_id == created_key.provider_id && a.uuid == created_key.uuid)
+        {
+          if let Ok(Some(eff)) = Self::resolve_account_effective_proxy(&locked.store, acc) {
+            proxy_raw = eff.to_string();
+          }
+        }
+      }
     }
 
     if let (Some(specs), Some(url)) = (parsed_cookie_specs.as_ref(), url_opt.as_ref()) {
       let write_res = self
-        .write_imported_cookies_to_store(app, &created_key, url, &proxy_raw, &profile_dir, specs)
+        .write_imported_cookies_to_store(
+          app,
+          &created_key,
+          url,
+          &proxy_raw,
+          &profile_dir,
+          specs,
+          &cookie_hosts,
+        )
         .await;
       let win_cold_summary = match write_res {
         Ok(summary) => summary,
@@ -227,6 +295,10 @@ impl SessionManager {
         }
       };
 
+      if created_key.provider_id.is_muse() {
+        crate::protocol_muse::invalidate_account_caches(&created_key.uuid);
+      }
+
       if let Some(hint) = cookie_hint {
         let mut locked = self.inner.lock().await;
         locked.cookie_identity_hints.insert(created_key.clone(), hint);
@@ -239,23 +311,63 @@ impl SessionManager {
       #[cfg(not(desktop))]
       let _ = win_cold_summary;
 
-      if created_key.provider_id.is_xiaodou() || created_key.provider_id.is_dot() {
+      if created_key.provider_id.is_cue() {
+        let _ = self.refresh_cue_account_status(app, &created_key.uuid).await;
+      } else if created_key.provider_id.is_xiaodou() || created_key.provider_id.is_dot() {
         let _ = self
           .refresh_lightweight_account_status(app, created_key.clone(), false)
           .await;
+      } else {
+        #[cfg(desktop)]
+        if win_cold_summary.is_none() {
+          self
+            .refresh_account_cookie_expiry(app, created_key.clone(), true)
+            .await;
+        }
       }
 
-      let _ = self.switch_account_internal(app, created_key, false).await?;
-      let snap = {
-        let mut locked = self.inner.lock().await;
-        locked.notice = Some("已通过 Cookie 添加一个账号".to_string());
-        Self::snapshot_from_locked(&locked)
+      let resolved_alias = {
+        let locked = self.inner.lock().await;
+        locked
+          .store
+          .accounts
+          .iter()
+          .find(|a| a.provider_id == created_key.provider_id && a.uuid == created_key.uuid)
+          .map(|a| a.alias.clone())
+          .unwrap_or_else(|| "待登录账号".to_string())
       };
-      self.emit_snapshot(app, &snap);
-      return Ok(snap);
+
+      if switch_and_sync {
+        self.schedule_auth_cloud_push(app);
+        let _ = self.switch_account_internal(app, created_key.clone(), false).await?;
+        let snap = {
+          let mut locked = self.inner.lock().await;
+          locked.notice = Some("已通过 Cookie 添加一个账号".to_string());
+          Self::snapshot_from_locked(&locked)
+        };
+        self.emit_snapshot(app, &snap);
+        return Ok((Some(snap), created_key, resolved_alias, needs_singbox_sync));
+      }
+
+      return Ok((None, created_key, resolved_alias, needs_singbox_sync));
     }
 
-    self.switch_account_internal(app, created_key, false).await
+    let resolved_alias = {
+      let locked = self.inner.lock().await;
+      locked
+        .store
+        .accounts
+        .iter()
+        .find(|a| a.provider_id == created_key.provider_id && a.uuid == created_key.uuid)
+        .map(|a| a.alias.clone())
+        .unwrap_or_else(|| "待登录账号".to_string())
+    };
+    if switch_and_sync {
+      let snap = self.switch_account_internal(app, created_key.clone(), false).await?;
+      Ok((Some(snap), created_key, resolved_alias, needs_singbox_sync))
+    } else {
+      Ok((None, created_key, resolved_alias, needs_singbox_sync))
+    }
   }
 
   #[allow(clippy::too_many_arguments)]
@@ -276,38 +388,109 @@ impl SessionManager {
       .entry_url;
 
     let clean_pool_id = proxy_pool_id.map(str::trim).filter(|s| !s.is_empty());
+    let clean_pref_node_id = proxy_pool_node_id.map(str::trim).filter(|s| !s.is_empty());
     let pool_probe = if let Some(pool_id) = clean_pool_id {
-      let locked = self.inner.lock().await;
       let probe_uuid = account_uuid
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("probe000");
-      let alias_opt = locked
-        .store
-        .accounts
-        .iter()
-        .find(|a| a.provider_id == provider_id && a.uuid == probe_uuid)
-        .map(|a| a.alias.clone());
-      let resolved = Self::resolve_account_pool_route_candidates(
-        &locked.store,
-        pool_id,
-        probe_uuid,
-        provider_id.as_str(),
-        alias_opt.as_deref(),
-        locked
-          .store
+
+      enum PoolProbeResolution {
+        Candidate((String, String, bool, Url)),
+        TempSubNode {
+          pool_name: String,
+          node: SubscriptionNode,
+          bypass_tun: bool,
+          enable_ipv6: bool,
+        },
+        NeedsRuntimeSync,
+      }
+
+      let resolve_candidate = |store: &AccountsStoreFile| -> Result<Option<(String, String, bool, Url)>, String> {
+        let acc = store
           .accounts
           .iter()
-          .find(|a| a.provider_id == provider_id && a.uuid == probe_uuid)
-          .and_then(|a| a.proxy_session_nonce.as_deref()),
-        proxy_pool_node_id,
-        true,
-      )?;
-      let Some((pool_name, candidates, active_idx, pinned, _dynamic_rotating)) = resolved else {
-        return Err("所选代理池内没有可用节点（如已勾选订阅节点请先保存代理池）".to_string());
+          .find(|a| a.provider_id == provider_id && a.uuid == probe_uuid);
+        let resolved = Self::resolve_account_pool_route_candidates(
+          store,
+          pool_id,
+          probe_uuid,
+          provider_id.as_str(),
+          acc.map(|a| a.alias.as_str()),
+          acc.and_then(|a| a.proxy_session_nonce.as_deref()),
+          clean_pref_node_id,
+          true,
+        )?;
+        Ok(resolved.map(|(pool_name, candidates, active_idx, pinned, _)| {
+          let (_, node_name, candidate_url) = candidates[active_idx].clone();
+          (pool_name, node_name, pinned, candidate_url)
+        }))
       };
-      let (_, node_name, candidate_url) = candidates[active_idx].clone();
-      Some((pool_name, node_name, pinned, candidate_url))
+
+      let first_try = {
+        let locked = self.inner.lock().await;
+        if let Some(item) = resolve_candidate(&locked.store)? {
+          PoolProbeResolution::Candidate(item)
+        } else {
+          let pool = locked
+            .store
+            .proxy_pools
+            .iter()
+            .find(|p| p.id == pool_id)
+            .ok_or_else(|| "所选代理池不存在".to_string())?;
+          if let Some(pref_id) = clean_pref_node_id {
+            if let Some(reason) = crate::singbox_sidecar::get_skipped_pool_node_reason(pool_id, pref_id) {
+              return Err(format!("所选节点未通过 sing-box 校验：{reason}"));
+            }
+            if let Some(sub_node) = pool.subscription_nodes.iter().find(|n| n.id == pref_id) {
+              if !sub_node.enabled {
+                return Err("所选节点当前未启用，请先在代理池中勾选并保存".to_string());
+              }
+              PoolProbeResolution::TempSubNode {
+                pool_name: pool.name.clone(),
+                node: sub_node.clone(),
+                bypass_tun: pool.bypass_tun,
+                enable_ipv6: locked.store.settings.relay_proxy.enable_ipv6,
+              }
+            } else {
+              return Err("所选指定节点不在当前代理池中，请重新选择或保存代理池".to_string());
+            }
+          } else if pool.subscription_nodes.iter().any(|n| n.enabled) {
+            PoolProbeResolution::NeedsRuntimeSync
+          } else {
+            return Err("所选代理池内没有可用节点（如已勾选订阅节点请先保存代理池）".to_string());
+          }
+        }
+      };
+
+      match first_try {
+        PoolProbeResolution::Candidate(item) => Some(item),
+        PoolProbeResolution::TempSubNode {
+          pool_name,
+          node,
+          bypass_tun,
+          enable_ipv6,
+        } => {
+          let route_tag = format!("池「{}」· {} (固定)", pool_name, node.name);
+          return crate::singbox_sidecar::probe_subscription_node_temp(
+            app,
+            &node,
+            &entry_url,
+            bypass_tun,
+            enable_ipv6,
+            &route_tag,
+          )
+          .await;
+        }
+        PoolProbeResolution::NeedsRuntimeSync => {
+          self.sync_singbox_runtime(app).await?;
+          let locked = self.inner.lock().await;
+          let Some(item) = resolve_candidate(&locked.store)? else {
+            return Err("所选代理池内没有可用节点（如已勾选订阅节点请先保存代理池）".to_string());
+          };
+          Some(item)
+        }
+      }
     } else {
       None
     };
@@ -1085,6 +1268,7 @@ impl SessionManager {
     bypass_tun: bool,
     enable_ipv6: Option<bool>,
   ) -> Result<Vec<ProxyPoolNodeTestResult>, String> {
+    crate::observability::record_feature("proxy_pool.test");
     let has_nonempty_manual = raw_proxies
       .iter()
       .any(|l| !l.trim().is_empty() && !l.trim().starts_with('#'));
@@ -1570,15 +1754,8 @@ impl SessionManager {
   }
 
   pub(super) fn invalidate_windows_protocol_cookie_cache(&self, key: &AccountKey) {
-    #[cfg(windows)]
-    {
-      if let Ok(mut cache) = self.windows_protocol_cookie_cache.lock() {
-        cache.remove(key);
-      }
-    }
-    #[cfg(not(windows))]
-    {
-      let _ = key;
+    if let Ok(mut cache) = self.windows_protocol_cookie_cache.lock() {
+      cache.remove(key);
     }
   }
 
@@ -1750,12 +1927,27 @@ impl SessionManager {
     proxy_raw: &str,
     profile_dir: &Path,
     specs: &[platform::ImportedCookieSpec],
+    clear_hosts: &[String],
   ) -> Result<Option<platform::CookieExpirySummary>, String> {
     #[cfg(target_os = "macos")]
     {
       let _ = (url, proxy_raw, profile_dir);
       let parsed_uuid = Uuid::parse_str(&key.uuid).map_err(|_| "账号资料标识无效".to_string())?;
-      platform::write_macos_cookies_to_store(app, parsed_uuid, specs).await?;
+      platform::write_macos_cookies_to_store(app, parsed_uuid, specs, clear_hosts).await?;
+      let seeded_header = specs
+        .iter()
+        .filter(|c| !c.name.trim().is_empty())
+        .map(|c| format!("{}={}", c.name.trim(), c.value))
+        .collect::<Vec<_>>()
+        .join("; ");
+      if let Ok(mut cache) = self.windows_protocol_cookie_cache.lock() {
+        let cache_key = base_account_key(key);
+        if seeded_header.is_empty() {
+          cache.remove(&cache_key);
+        } else {
+          cache.insert(cache_key, (seeded_header, now_ms()));
+        }
+      }
       return Ok(None);
     }
 
@@ -1807,11 +1999,29 @@ impl SessionManager {
       let apply_res: Result<Option<platform::CookieExpirySummary>, String> = async {
         platform::verify_desktop_profile_binding(&wv, parsed_uuid, profile_dir).await?;
         #[cfg(windows)]
-        platform::write_windows_cookie_specs(&wv, specs).await?;
+        platform::write_windows_cookie_specs(&wv, specs, clear_hosts).await?;
         #[cfg(not(windows))]
-        for cookie in tauri_cookies {
-          wv.set_cookie(cookie)
-            .map_err(|err| format!("写入 Cookie 失败: {err}"))?;
+        {
+          if !clear_hosts.is_empty() {
+            if let Ok(existing_cookies) = wv.cookies() {
+              for old in existing_cookies {
+                if let Some(dom) = old.domain() {
+                  let clean_dom = dom.trim_start_matches('.').to_ascii_lowercase();
+                  let matched = clear_hosts.iter().any(|h| {
+                    let ch = h.trim().trim_start_matches('.').to_ascii_lowercase();
+                    !ch.is_empty() && (clean_dom == ch || clean_dom.ends_with(&format!(".{ch}")))
+                  });
+                  if matched {
+                    let _ = wv.delete_cookie(old);
+                  }
+                }
+              }
+            }
+          }
+          for cookie in tauri_cookies {
+            wv.set_cookie(cookie)
+              .map_err(|err| format!("写入 Cookie 失败: {err}"))?;
+          }
         }
         tokio::time::sleep(std::time::Duration::from_millis(350)).await;
         #[cfg(windows)]
@@ -1831,14 +2041,27 @@ impl SessionManager {
         let _ = wv.close();
       }
       if apply_res.is_ok() {
-        self.invalidate_windows_protocol_cookie_cache(key);
+        let seeded_header = specs
+          .iter()
+          .filter(|c| !c.name.trim().is_empty())
+          .map(|c| format!("{}={}", c.name.trim(), c.value))
+          .collect::<Vec<_>>()
+          .join("; ");
+        if let Ok(mut cache) = self.windows_protocol_cookie_cache.lock() {
+          let cache_key = base_account_key(key);
+          if seeded_header.is_empty() {
+            cache.remove(&cache_key);
+          } else {
+            cache.insert(cache_key, (seeded_header, now_ms()));
+          }
+        }
       }
       apply_res
     }
 
     #[cfg(mobile)]
     {
-      let _ = (self, proxy_raw, profile_dir);
+      let _ = (proxy_raw, profile_dir);
       let headers = specs
         .iter()
         .map(platform::imported_cookie_to_set_cookie_header)
@@ -1862,9 +2085,23 @@ impl SessionManager {
         url.as_str(),
         headers,
         mobile_specs,
+        clear_hosts.to_vec(),
       )
       .await?;
-      self.invalidate_windows_protocol_cookie_cache(key);
+      let seeded_header = specs
+        .iter()
+        .filter(|c| !c.name.trim().is_empty())
+        .map(|c| format!("{}={}", c.name.trim(), c.value))
+        .collect::<Vec<_>>()
+        .join("; ");
+      if let Ok(mut cache) = self.windows_protocol_cookie_cache.lock() {
+        let cache_key = base_account_key(key);
+        if seeded_header.is_empty() {
+          cache.remove(&cache_key);
+        } else {
+          cache.insert(cache_key, (seeded_header, now_ms()));
+        }
+      }
       Ok(None)
     }
 
@@ -1928,28 +2165,47 @@ impl SessionManager {
       )
     };
 
+    let cookie_hosts = spec.cookie_hosts();
     let specs = platform::parse_imported_cookies(
       raw_cookies,
       &default_host,
-      &spec.cookie_hosts(),
+      &cookie_hosts,
       (now_ms() / 1000) as i64,
     )?;
     let cookie_hint = platform::extract_identity_hint_from_cookies(&specs);
 
     let win_cold_summary = self
-      .write_imported_cookies_to_store(app, &key, &url, &proxy_raw, &profile_dir, &specs)
+      .write_imported_cookies_to_store(
+        app,
+        &key,
+        &url,
+        &proxy_raw,
+        &profile_dir,
+        &specs,
+        &cookie_hosts,
+      )
       .await?;
-    self.invalidate_windows_protocol_cookie_cache(&key);
+    crate::observability::record_feature("account.import_cookie");
+    Self::clear_translate_thread_cache_for_account(&provider_id, &uuid);
+    if provider_id.is_muse() {
+      crate::protocol_muse::invalidate_account_caches(&uuid);
+    }
+    if provider_id.is_gemini() {
+      crate::protocol_gemini::clear_persisted_state(&profile_dir, &uuid);
+    }
     if provider_id.is_hark() {
       self.clear_pending_hark_login(&uuid);
     }
 
     #[cfg(desktop)]
     {
-      let (was_active, was_warm, dot_protocol_mode) = {
+      let (was_active, was_warm, dot_protocol_mode, xiaodou_protocol_mode) = {
         let mut locked = self.inner.lock().await;
         if provider_id.is_hark() && locked.hark_browser_waiting_uuid.as_deref() == Some(uuid.as_str()) {
           locked.hark_browser_waiting_uuid = None;
+        }
+        if provider_id.is_gemini() && locked.gemini_browser_waiting_uuid.as_deref() == Some(uuid.as_str()) {
+          locked.gemini_browser_waiting_uuid = None;
         }
         locked.account_page_errors.remove(&key);
         locked.prewarm_failed.remove(&key);
@@ -1958,14 +2214,20 @@ impl SessionManager {
           locked.cookie_identity_hints.insert(key.clone(), hint);
         }
         let mut dot_protocol_mode = false;
+        let mut xiaodou_protocol_mode = false;
         if let Some(target) = locked
           .store
           .accounts
           .iter_mut()
           .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
         {
-          dot_protocol_mode = target.provider_id.is_dot() && target.lightweight_chat;
-          target.auth_state = AuthState::Unknown;
+          dot_protocol_mode = target.provider_id.is_dot() || target.provider_id.is_gemini();
+          xiaodou_protocol_mode = target.provider_id.is_xiaodou() && target.lightweight_chat;
+          target.auth_state = if provider_id.is_custom() {
+            AuthState::Authenticated
+          } else {
+            AuthState::Unknown
+          };
           target.auth_updated_at_ms = now_ms();
           target.cookie_expires_at_ms = None;
           target.cookie_session_only = false;
@@ -1977,20 +2239,23 @@ impl SessionManager {
           .as_ref()
           .is_some_and(|s| s.account_key == key);
         let warm = locked.warm_pool.contains_key(&key);
-        (active, warm, dot_protocol_mode)
+        (active, warm, dot_protocol_mode, xiaodou_protocol_mode)
       };
 
-      self.schedule_auth_cloud_push(app);
-
       if provider_id.is_cue() {
-        return self.refresh_cue_account_status(app, &uuid).await;
+        let snap = self.refresh_cue_account_status(app, &uuid).await?;
+        self.schedule_auth_cloud_push(app);
+        return Ok(snap);
       }
-      if provider_id.is_xiaodou() || dot_protocol_mode {
-        return self.refresh_lightweight_account_status(app, key, true).await;
+      if xiaodou_protocol_mode || dot_protocol_mode {
+        let snap = self.refresh_lightweight_account_status(app, key, true).await?;
+        self.schedule_auth_cloud_push(app);
+        return Ok(snap);
       }
 
       if was_active || was_warm {
         let _ = self.reload_account(app, raw_provider, raw_uuid).await?;
+        self.schedule_auth_cloud_push(app);
         let snap = {
           let mut locked = self.inner.lock().await;
           locked.notice = Some("已通过 Cookie 更新账号登录态并刷新页面".to_string());
@@ -2000,12 +2265,15 @@ impl SessionManager {
         return Ok(snap);
       }
 
-      if let Some(summary) = win_cold_summary {
-        self.apply_cookie_expiry_summary(app, &key, summary).await;
-      } else {
-        self.refresh_account_cookie_expiry(app, key.clone(), true).await;
+      if !provider_id.is_custom() {
+        if let Some(summary) = win_cold_summary {
+          self.apply_cookie_expiry_summary(app, &key, summary).await;
+        } else {
+          self.refresh_account_cookie_expiry(app, key.clone(), true).await;
+        }
       }
 
+      self.schedule_auth_cloud_push(app);
       let snap = {
         let mut locked = self.inner.lock().await;
         locked.notice = Some("已通过 Cookie 更新账号登录态，点击账号即可加载".to_string());
@@ -2019,10 +2287,14 @@ impl SessionManager {
     {
       let _ = win_cold_summary;
       if provider_id.is_cue() {
-        return self.refresh_cue_account_status(app, &uuid).await;
+        let snap = self.refresh_cue_account_status(app, &uuid).await?;
+        self.schedule_auth_cloud_push(app);
+        return Ok(snap);
       }
       if provider_id.is_xiaodou() || provider_id.is_dot() {
-        return self.refresh_lightweight_account_status(app, key, true).await;
+        let snap = self.refresh_lightweight_account_status(app, key, true).await?;
+        self.schedule_auth_cloud_push(app);
+        return Ok(snap);
       }
       let snap = {
         let mut locked = self.inner.lock().await;
@@ -2036,8 +2308,14 @@ impl SessionManager {
           .iter_mut()
           .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
         {
-          target.auth_state = AuthState::Unknown;
+          target.auth_state = if provider_id.is_custom() {
+            AuthState::Authenticated
+          } else {
+            AuthState::Unknown
+          };
           target.auth_updated_at_ms = now_ms();
+          target.cookie_expires_at_ms = None;
+          target.cookie_session_only = false;
         }
         locked.persist_or_notify(MessageWrites::Unchanged);
         self.mark_store_dirty();
@@ -2080,6 +2358,7 @@ impl SessionManager {
       self.cancel_dot_watchers_for_account(&uuid);
     }
     self.invalidate_windows_protocol_cookie_cache(&key);
+    Self::clear_translate_thread_cache_for_account(&provider_id, &uuid);
 
     let (closed_desktop_view, removed_via_relay, profile_dir_for_dot) = {
       let mut locked = self.inner.lock().await;
@@ -2145,6 +2424,10 @@ impl SessionManager {
       if locked.dot_browser_waiting_uuid.as_deref() == Some(uuid.as_str()) {
         locked.dot_browser_waiting_uuid = None;
         locked.dot_oauth_authorize_url = None;
+      }
+      if provider_id.is_gemini() && locked.gemini_browser_waiting_uuid.as_deref() == Some(uuid.as_str()) {
+        self.cancel_pending_gemini_browser_login_for_uuid(&uuid);
+        locked.gemini_browser_waiting_uuid = None;
       }
       let active_matches = locked
         .active_slot

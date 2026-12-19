@@ -6,6 +6,7 @@ import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.PersistableBundle
@@ -15,8 +16,11 @@ import android.webkit.WebView
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.ActivityResultLauncher
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.browser.customtabs.CustomTabsClient
 import androidx.browser.customtabs.CustomTabsIntent
+import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.webkit.ProfileStore
 import androidx.webkit.WebViewFeature
@@ -157,6 +161,7 @@ class ImportProfileCookiesArgs {
     var url: String = ""
     var cookies: Array<String> = emptyArray()
     var cookieSpecs: Array<MobileCookieSpecArg> = emptyArray()
+    var clearHosts: Array<String> = emptyArray()
 }
 
 @InvokeArg
@@ -212,6 +217,8 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
     @Volatile
     private var backCallbackInstalled: Boolean = false
 
+    private val localNetPermSeq = AtomicInteger(0)
+
     override fun load(webView: WebView) {
         if (backCallbackInstalled) return
         val compActivity = activity as? ComponentActivity ?: return
@@ -254,7 +261,7 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
     @Command
     fun subscribeEvents(invoke: Invoke) {
         val args = invoke.parseArgs(SubscribeEventsArgs::class.java)
-        AccountSessionCoordinator.setEventChannel(args.channel)
+        AccountSessionCoordinator.setEventChannel(activity.applicationContext, args.channel)
         invoke.resolve(JSObject())
     }
 
@@ -262,15 +269,19 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
     fun checkCapabilities(invoke: Invoke) {
         activity.runOnUiThread {
             try {
-                val supported = WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)
+                val hasMultiProfile = WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)
                 val profiles = JSArray()
-                if (supported) {
+                if (hasMultiProfile) {
                     for (name in ProfileStore.getInstance().allProfileNames) {
+                        profiles.put(name)
+                    }
+                } else {
+                    for (name in LegacyCookieVault.allProfileNames(activity)) {
                         profiles.put(name)
                     }
                 }
                 val ret = JSObject().apply {
-                    put("multiProfileSupported", supported)
+                    put("multiProfileSupported", true)
                     put("profileNames", profiles)
                 }
                 invoke.resolve(ret)
@@ -286,16 +297,21 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
             val args = invoke.parseArgs(OpenSessionArgs::class.java)
             activity.runOnUiThread {
                 try {
-                    if (!WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
-                        invoke.reject(AccountSessionLanguage.text("系统 WebView 不支持 MULTI_PROFILE", "System WebView does not support MULTI_PROFILE"))
-                        return@runOnUiThread
-                    }
-                    if (args.isColdStart) {
-                        val allNames = ProfileStore.getInstance().allProfileNames
-                        if (!allNames.contains(args.uuid)) {
+                    val hasMultiProfile = WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)
+                    if (hasMultiProfile) {
+                        if (args.isColdStart) {
+                            val allNames = ProfileStore.getInstance().allProfileNames
+                            if (!allNames.contains(args.uuid)) {
+                                invoke.reject(AccountSessionLanguage.text("已提交账号的 Profile 不存在", "Account profile does not exist"))
+                                return@runOnUiThread
+                            }
+                        }
+                    } else {
+                        if (args.isColdStart && !LegacyCookieVault.allProfileNames(activity).contains(args.uuid)) {
                             invoke.reject(AccountSessionLanguage.text("已提交账号的 Profile 不存在", "Account profile does not exist"))
                             return@runOnUiThread
                         }
+                        LegacyCookieVault.ensureProfile(activity, args.uuid)
                     }
 
                     val spec = AndroidAccountSessionSpec(
@@ -376,6 +392,8 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
         activity.runOnUiThread {
             try {
                 if (!WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
+                    RecentAccountPages.discardProfile(args.uuid)
+                    LegacyCookieVault.deleteProfile(activity, args.uuid)
                     invoke.resolve(JSObject())
                     return@runOnUiThread
                 }
@@ -406,11 +424,9 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
             try {
                 val cookies = if (!args.text.isNullOrEmpty()) {
                     args.text!!
+                } else if (!WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
+                    LegacyCookieVault.getCookieForUrl(activity, args.uuid, args.url)
                 } else {
-                    if (!WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
-                        invoke.reject(AccountSessionLanguage.text("系统 WebView 不支持 MULTI_PROFILE", "System WebView does not support MULTI_PROFILE"))
-                        return@runOnUiThread
-                    }
                     ProfileStore.getInstance().getProfile(args.uuid)
                         ?.cookieManager?.getCookie(args.url)
                 }
@@ -442,12 +458,6 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
         val args = invoke.parseArgs(ImportProfileCookiesArgs::class.java)
         activity.runOnUiThread {
             try {
-                if (!WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
-                    invoke.reject(AccountSessionLanguage.text("系统 WebView 不支持 MULTI_PROFILE", "System WebView does not support MULTI_PROFILE"))
-                    return@runOnUiThread
-                }
-                val cookieManager = ProfileStore.getInstance().getOrCreateProfile(args.uuid).cookieManager
-                cookieManager.setAcceptCookie(true)
                 val pairs = ArrayList<Pair<String, String>>()
                 if (args.cookieSpecs.isNotEmpty()) {
                     for (spec in args.cookieSpecs) {
@@ -491,12 +501,53 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
                     return@runOnUiThread
                 }
                 RecentAccountPages.discardProfile(args.uuid)
-                val remaining = AtomicInteger(pairs.size)
-                for ((targetUrl, header) in pairs) {
-                    cookieManager.setCookie(targetUrl, header) {
-                        if (remaining.decrementAndGet() == 0) {
-                            cookieManager.flush()
-                            invoke.resolve(JSObject())
+                if (!WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
+                    LegacyCookieVault.setCookies(activity, args.uuid, pairs, args.clearHosts.toList()) {
+                        invoke.resolve(JSObject())
+                    }
+                    return@runOnUiThread
+                }
+                val cookieManager = ProfileStore.getInstance().getOrCreateProfile(args.uuid).cookieManager
+                cookieManager.setAcceptCookie(true)
+                val clearOps = ArrayList<Pair<String, String>>()
+                for (rawHost in args.clearHosts) {
+                    val host = rawHost.trim().trimStart('.').lowercase()
+                    if (host.isEmpty() || host.contains('/') || host.contains(' ')) continue
+                    val hostUrl = "https://$host/"
+                    val existing = cookieManager.getCookie(hostUrl)
+                    if (!existing.isNullOrBlank()) {
+                        for (part in existing.split(';')) {
+                            val eq = part.indexOf('=')
+                            if (eq <= 0) continue
+                            val cname = part.substring(0, eq).trim()
+                            if (cname.isEmpty()) continue
+                            clearOps.add(Pair(hostUrl, "$cname=; Path=/; Max-Age=0"))
+                            if (!cname.startsWith("__Host-")) {
+                                clearOps.add(Pair(hostUrl, "$cname=; Domain=.$host; Path=/; Max-Age=0"))
+                            }
+                        }
+                    }
+                }
+                val writeNewPairs = {
+                    val remaining = AtomicInteger(pairs.size)
+                    for ((targetUrl, header) in pairs) {
+                        cookieManager.setCookie(targetUrl, header) {
+                            if (remaining.decrementAndGet() == 0) {
+                                cookieManager.flush()
+                                invoke.resolve(JSObject())
+                            }
+                        }
+                    }
+                }
+                if (clearOps.isEmpty()) {
+                    writeNewPairs()
+                } else {
+                    val clearRemaining = AtomicInteger(clearOps.size)
+                    for ((clearUrl, clearHeader) in clearOps) {
+                        cookieManager.setCookie(clearUrl, clearHeader) {
+                            if (clearRemaining.decrementAndGet() == 0) {
+                                writeNewPairs()
+                            }
                         }
                     }
                 }
@@ -526,10 +577,19 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
         activity.runOnUiThread {
             try {
                 if (!WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
-                    invoke.reject(AccountSessionLanguage.text("系统 WebView 不支持 MULTI_PROFILE", "System WebView does not support MULTI_PROFILE"))
+                    val ret = JSObject().apply {
+                        put("cookies", LegacyCookieVault.exportCookies(activity, args.uuid, args.urls.toList(), args.allowedHosts.toList()))
+                    }
+                    invoke.resolve(ret)
                     return@runOnUiThread
                 }
-                val cookieManager = ProfileStore.getInstance().getProfile(args.uuid)?.cookieManager
+                val profileStore = ProfileStore.getInstance()
+                val cookieManager = profileStore.getProfile(args.uuid)?.cookieManager
+                    ?: if (profileStore.allProfileNames.contains(args.uuid)) {
+                        profileStore.getOrCreateProfile(args.uuid).cookieManager
+                    } else {
+                        null
+                    }
                 val arr = JSArray()
                 val allowedSet = args.allowedHosts
                     .map { it.trim().trimStart('.').lowercase() }
@@ -1016,6 +1076,81 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
                 invoke.resolve(JSObject().apply { put("location", location) })
             } catch (error: Exception) {
                 invoke.reject(error.message ?: AccountSessionLanguage.text("保存文件失败", "Could not save file"))
+            }
+        }
+    }
+
+    @Command
+    fun getDeviceIdentity(invoke: Invoke) {
+        val context = activity.applicationContext
+        val rawId = try {
+            Settings.Secure.getString(context.contentResolver, Settings.Secure.ANDROID_ID)?.trim().orEmpty()
+        } catch (_: Throwable) {
+            ""
+        }
+        val deviceId = if (rawId.isNotEmpty() && !rawId.equals("9774d56d682e549c", ignoreCase = true)) {
+            val digest = MessageDigest.getInstance("SHA-256")
+                .digest("diehao-dev-v1:android:$rawId".toByteArray(Charsets.UTF_8))
+                .joinToString("") { "%02x".format(it) }
+            "dev_and_${digest.take(24)}"
+        } else {
+            ""
+        }
+        val manufacturer = (Build.MANUFACTURER ?: "").trim()
+        val model = (Build.MODEL ?: "").trim()
+        val rawName = when {
+            manufacturer.isEmpty() -> model
+            model.isEmpty() -> manufacturer
+            model.startsWith(manufacturer, ignoreCase = true) -> model
+            else -> "$manufacturer $model"
+        }.trim()
+        val deviceName = if (rawName.isNotEmpty()) {
+            rawName.replaceFirstChar { if (it.isLowerCase()) it.titlecase(Locale.getDefault()) else it.toString() }
+        } else {
+            "Android"
+        }
+        val ret = JSObject().apply {
+            put("deviceId", deviceId)
+            put("deviceName", deviceName)
+        }
+        invoke.resolve(ret)
+    }
+
+    @Command
+    fun ensureLocalNetworkPermission(invoke: Invoke) {
+        if (Build.VERSION.SDK_INT < 37) {
+            invoke.resolve(JSObject().apply { put("granted", true) })
+            return
+        }
+        val permission = "android.permission.ACCESS_LOCAL_NETWORK"
+        if (ContextCompat.checkSelfPermission(activity, permission) == PackageManager.PERMISSION_GRANTED) {
+            invoke.resolve(JSObject().apply { put("granted", true) })
+            return
+        }
+        val compActivity = activity as? ComponentActivity
+        if (compActivity == null) {
+            invoke.resolve(JSObject().apply { put("granted", false) })
+            return
+        }
+        activity.runOnUiThread {
+            try {
+                val key = "maam_lan_perm_${localNetPermSeq.incrementAndGet()}"
+                var launcher: ActivityResultLauncher<String>? = null
+                launcher = compActivity.activityResultRegistry.register(
+                    key,
+                    ActivityResultContracts.RequestPermission(),
+                ) { granted ->
+                    launcher?.unregister()
+                    invoke.resolve(JSObject().apply { put("granted", granted) })
+                }
+                launcher.launch(permission)
+            } catch (t: Throwable) {
+                invoke.reject(
+                    t.message ?: AccountSessionLanguage.text(
+                        "请求本地网络权限失败",
+                        "Failed to request local network permission",
+                    ),
+                )
             }
         }
     }

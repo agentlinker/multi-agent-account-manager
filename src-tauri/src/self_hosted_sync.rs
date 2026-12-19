@@ -9,9 +9,10 @@ use crate::sync_bundle::{
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::Duration;
 use tauri::AppHandle;
 use tokio::sync::watch;
@@ -21,6 +22,19 @@ use tokio_tungstenite::tungstenite::Message;
 use url::Url;
 
 const EVENT_SCOPE_DEFAULT: &str = "diehao-self-hosted-v1";
+const RAW_OFFICIAL_SERVER_URL: &str = match option_env!("DIEHAO_SERVER_URL") {
+  Some(v) => v,
+  None => "",
+};
+
+pub fn official_server_url() -> Option<String> {
+  let clean = RAW_OFFICIAL_SERVER_URL.trim().trim_end_matches('/');
+  if clean.starts_with("https://") || clean.starts_with("http://") {
+    Some(clean.to_string())
+  } else {
+    None
+  }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -29,6 +43,25 @@ pub struct SelfHostedAuthResult {
   pub username: String,
   pub device_id: String,
   pub access_token: String,
+  #[serde(default)]
+  pub plan: String,
+  #[serde(default)]
+  pub plan_expires_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SelfHostedDevicesResponse {
+  #[serde(default)]
+  pub username: String,
+  #[serde(default)]
+  pub plan: String,
+  #[serde(default)]
+  pub plan_expires_at_ms: u64,
+  #[serde(default)]
+  pub max_devices: u32,
+  #[serde(default)]
+  pub devices: Vec<SelfHostedDeviceInfo>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -180,6 +213,25 @@ pub enum SyncEventPayload {
   },
 }
 
+impl SyncEventPayload {
+  pub fn expected_kind(&self) -> &'static str {
+    match self {
+      Self::GroupUpsert { .. } => "group_upsert",
+      Self::GroupMessageUpsert { .. } => "group_message_upsert",
+      Self::GroupDelete { .. } => "group_delete",
+      Self::DirectMessageUpsert { .. } => "direct_message_upsert",
+      Self::NoteUpsert { .. } => "note_upsert",
+      Self::NoteDelete { .. } => "note_delete",
+      Self::RemoteHostPresence { .. } => "remote_host_presence",
+      Self::RemoteTaskDispatch { .. } => "remote_task_dispatch",
+      Self::RemoteApprovalDecision { .. } => "remote_approval_decision",
+      Self::RemoteTaskCancel { .. } => "remote_task_cancel",
+      Self::RemoteToolCall { .. } => "remote_tool_call",
+      Self::RemoteToolResult { .. } => "remote_tool_result",
+    }
+  }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct SelfHostedSyncStatus {
@@ -187,6 +239,21 @@ pub struct SelfHostedSyncStatus {
   pub connecting: bool,
   pub latest_seq: u64,
   pub last_error: Option<String>,
+}
+
+pub fn same_server_origin(a: &str, b: &str) -> bool {
+  let Ok(ua) = Url::parse(a.trim()) else {
+    return false;
+  };
+  let Ok(ub) = Url::parse(b.trim()) else {
+    return false;
+  };
+  ua.scheme().eq_ignore_ascii_case(ub.scheme())
+    && ua
+      .host_str()
+      .zip(ub.host_str())
+      .is_some_and(|(ha, hb)| ha.eq_ignore_ascii_case(hb))
+    && ua.port_or_known_default() == ub.port_or_known_default()
 }
 
 pub fn normalize_self_hosted_url(raw_url: &str) -> Result<String, String> {
@@ -241,14 +308,224 @@ fn parse_error_message(body: &str, fallback: String) -> String {
   fallback
 }
 
-pub fn default_device_name() -> String {
-  match crate::platform::current_platform_name() {
-    "macos" => "Diehao macOS".to_string(),
-    "windows" => "Diehao Windows".to_string(),
-    "android" => "Diehao Android".to_string(),
-    "ios" => "Diehao iOS".to_string(),
-    _ => "Diehao Desktop".to_string(),
+static STABLE_HW_ID_CACHE: OnceLock<Option<String>> = OnceLock::new();
+static DESKTOP_DEVICE_NAME_CACHE: OnceLock<String> = OnceLock::new();
+#[cfg(mobile)]
+static MOBILE_DEVICE_IDENTITY_CACHE: StdMutex<Option<(String, String)>> = StdMutex::new(None);
+
+fn format_stable_device_id(prefix: &str, seed: &str) -> String {
+  let mut hasher = Sha256::new();
+  hasher.update(b"diehao-dev-v1:");
+  hasher.update(prefix.as_bytes());
+  hasher.update(b":");
+  hasher.update(seed.trim().as_bytes());
+  let digest = hasher.finalize();
+  let mut hex = String::with_capacity(24);
+  for b in &digest[..12] {
+    hex.push_str(&format!("{b:02x}"));
   }
+  format!("dev_{prefix}_{hex}")
+}
+
+#[cfg(target_os = "macos")]
+fn read_platform_hardware_seed() -> Option<(&'static str, String)> {
+  let out = std::process::Command::new("ioreg")
+    .args(["-rd1", "-c", "IOPlatformExpertDevice"])
+    .output()
+    .ok()?;
+  if !out.status.success() {
+    return None;
+  }
+  let stdout = String::from_utf8_lossy(&out.stdout);
+  for line in stdout.lines() {
+    if !line.contains("IOPlatformUUID") {
+      continue;
+    }
+    if let Some((_, rhs)) = line.split_once('=') {
+      let cleaned = rhs
+        .trim()
+        .trim_matches('"')
+        .trim()
+        .to_ascii_lowercase();
+      if cleaned.len() >= 8 {
+        return Some(("mac", cleaned));
+      }
+    }
+  }
+  None
+}
+
+#[cfg(windows)]
+fn read_platform_hardware_seed() -> Option<(&'static str, String)> {
+  use std::os::windows::process::CommandExt;
+  const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+  let out = std::process::Command::new("reg")
+    .args([
+      "query",
+      r"HKLM\SOFTWARE\Microsoft\Cryptography",
+      "/v",
+      "MachineGuid",
+    ])
+    .creation_flags(CREATE_NO_WINDOW)
+    .output()
+    .ok()?;
+  if !out.status.success() {
+    return None;
+  }
+  let stdout = String::from_utf8_lossy(&out.stdout);
+  for line in stdout.lines() {
+    if !line.contains("MachineGuid") {
+      continue;
+    }
+    if let Some(val) = line.split_whitespace().last() {
+      let cleaned = val.trim().to_ascii_lowercase();
+      if cleaned.len() >= 8 {
+        return Some(("win", cleaned));
+      }
+    }
+  }
+  None
+}
+
+#[cfg(all(not(target_os = "macos"), not(windows), not(mobile)))]
+fn read_platform_hardware_seed() -> Option<(&'static str, String)> {
+  for path in ["/etc/machine-id", "/var/lib/dbus/machine-id"] {
+    if let Ok(raw) = std::fs::read_to_string(path) {
+      let cleaned = raw.trim().to_ascii_lowercase();
+      if cleaned.len() >= 8 {
+        return Some(("lin", cleaned));
+      }
+    }
+  }
+  None
+}
+
+#[cfg(mobile)]
+fn read_platform_hardware_seed() -> Option<(&'static str, String)> {
+  None
+}
+
+pub fn stable_hardware_device_id() -> Option<String> {
+  if let Some(cached) = STABLE_HW_ID_CACHE.get() {
+    if cached.is_some() {
+      return cached.clone();
+    }
+  }
+  let computed = read_platform_hardware_seed().map(|(prefix, seed)| format_stable_device_id(prefix, &seed));
+  if computed.is_some() {
+    let _ = STABLE_HW_ID_CACHE.set(computed.clone());
+    return computed;
+  }
+  #[cfg(mobile)]
+  if let Ok(guard) = MOBILE_DEVICE_IDENTITY_CACHE.lock() {
+    if let Some((id, _)) = guard.as_ref() {
+      if id.trim().len() >= 8 {
+        return Some(id.trim().to_string());
+      }
+    }
+  }
+  None
+}
+
+fn read_desktop_os_device_name() -> String {
+  #[cfg(target_os = "macos")]
+  {
+    for key in ["ComputerName", "LocalHostName"] {
+      if let Ok(out) = std::process::Command::new("scutil").args(["--get", key]).output() {
+        if out.status.success() {
+          let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
+          if !name.is_empty() {
+            return name;
+          }
+        }
+      }
+    }
+    if let Ok(host) = std::env::var("HOSTNAME") {
+      let clean = host.trim().trim_end_matches(".local").trim();
+      if !clean.is_empty() {
+        return clean.to_string();
+      }
+    }
+    return "macOS".to_string();
+  }
+  #[cfg(windows)]
+  {
+    if let Ok(host) = std::env::var("COMPUTERNAME") {
+      let clean = host.trim();
+      if !clean.is_empty() {
+        return clean.to_string();
+      }
+    }
+    return "Windows".to_string();
+  }
+  #[cfg(all(not(target_os = "macos"), not(windows), not(mobile)))]
+  {
+    if let Ok(raw) = std::fs::read_to_string("/etc/hostname") {
+      let clean = raw.trim();
+      if !clean.is_empty() {
+        return clean.to_string();
+      }
+    }
+    if let Ok(host) = std::env::var("HOSTNAME") {
+      let clean = host.trim();
+      if !clean.is_empty() {
+        return clean.to_string();
+      }
+    }
+    return "Linux".to_string();
+  }
+  #[cfg(mobile)]
+  {
+    match crate::platform::current_platform_name() {
+      "android" => "Android".to_string(),
+      "ios" => "iOS".to_string(),
+      _ => "Mobile".to_string(),
+    }
+  }
+}
+
+pub fn default_device_name() -> String {
+  #[cfg(mobile)]
+  if let Ok(guard) = MOBILE_DEVICE_IDENTITY_CACHE.lock() {
+    if let Some((_, name)) = guard.as_ref() {
+      let clean = name.trim();
+      if !clean.is_empty() {
+        return clean.to_string();
+      }
+    }
+  }
+  DESKTOP_DEVICE_NAME_CACHE
+    .get_or_init(read_desktop_os_device_name)
+    .clone()
+}
+
+pub async fn resolve_stable_device_identity(app: &AppHandle, fallback_id: &str) -> (String, String) {
+  #[cfg(mobile)]
+  {
+    if let Ok(ident) = crate::platform::mobile::get_device_identity(app).await {
+      let id = ident.device_id.trim().to_string();
+      let name = ident.device_name.trim().to_string();
+      let resolved_id = if id.len() >= 8 {
+        id
+      } else {
+        fallback_id.to_string()
+      };
+      let resolved_name = if !name.is_empty() {
+        name
+      } else {
+        default_device_name()
+      };
+      if let Ok(mut guard) = MOBILE_DEVICE_IDENTITY_CACHE.lock() {
+        *guard = Some((resolved_id.clone(), resolved_name.clone()));
+      }
+      return (resolved_id, resolved_name);
+    }
+  }
+  #[cfg(not(mobile))]
+  let _ = app;
+  let id = stable_hardware_device_id().unwrap_or_else(|| fallback_id.to_string());
+  let name = default_device_name();
+  (id, name)
 }
 
 pub async fn auth_register_or_login(
@@ -273,14 +550,22 @@ pub async fn auth_register_or_login(
   } else {
     format!("{clean_base}/v1/auth/login")
   };
+  let fallback_id = device_id.map(str::trim).unwrap_or("");
+  let (resolved_device_id, resolved_device_name) =
+    resolve_stable_device_identity(app, fallback_id).await;
   let mut body = json!({
     "username": clean_user,
     "password": password,
-    "deviceName": default_device_name(),
+    "deviceName": resolved_device_name,
     "platform": crate::platform::current_platform_name(),
   });
-  if let Some(did) = device_id.map(str::trim).filter(|s| s.len() >= 8) {
-    body["deviceId"] = Value::String(did.to_string());
+  let effective_did = if resolved_device_id.trim().len() >= 8 {
+    resolved_device_id.trim()
+  } else {
+    fallback_id
+  };
+  if effective_did.len() >= 8 {
+    body["deviceId"] = Value::String(effective_did.to_string());
   }
   if is_register {
     if let Some(code) = invite_code.map(str::trim).filter(|s| !s.is_empty()) {
@@ -308,29 +593,34 @@ pub async fn auth_register_or_login(
   Ok((clean_base, parsed))
 }
 
+pub async fn list_devices_with_profile(
+  app: &AppHandle,
+  base_url: &str,
+  token: &str,
+) -> Result<SelfHostedDevicesResponse, String> {
+  let clean_base = normalize_self_hosted_url(base_url)?;
+  let headers = bearer_headers(token, false)?;
+  let url = format!("{clean_base}/v1/auth/devices");
+  let (status, body) = cloud_http_request(app, "GET", &url, headers, None, false).await?;
+  if status == 401 {
+    return Err("登录状态已失效，请重新登录".to_string());
+  }
+  if status == 403 {
+    return Err(parse_error_message(&body, "当前账号操作未获授权（HTTP 403）".to_string()));
+  }
+  if !(200..300).contains(&status) {
+    return Err(parse_error_message(&body, format!("获取设备列表失败（HTTP {status}）")));
+  }
+  serde_json::from_str::<SelfHostedDevicesResponse>(&body)
+    .map_err(|_| "解析账号与设备列表响应失败".to_string())
+}
+
 pub async fn list_devices(
   app: &AppHandle,
   base_url: &str,
   token: &str,
 ) -> Result<Vec<SelfHostedDeviceInfo>, String> {
-  let clean_base = normalize_self_hosted_url(base_url)?;
-  let headers = bearer_headers(token, false)?;
-  let url = format!("{clean_base}/v1/auth/devices");
-  let (status, body) = cloud_http_request(app, "GET", &url, headers, None, false).await?;
-  if status == 401 || status == 403 {
-    return Err("自建同步登录状态已失效，请重新登录".to_string());
-  }
-  if !(200..300).contains(&status) {
-    return Err(parse_error_message(&body, format!("获取设备列表失败（HTTP {status}）")));
-  }
-  #[derive(Deserialize)]
-  struct Resp {
-    #[serde(default)]
-    devices: Vec<SelfHostedDeviceInfo>,
-  }
-  let parsed: Resp =
-    serde_json::from_str(&body).map_err(|_| "解析设备列表响应失败".to_string())?;
-  Ok(parsed.devices)
+  Ok(list_devices_with_profile(app, base_url, token).await?.devices)
 }
 
 pub async fn revoke_device(
@@ -400,8 +690,11 @@ pub async fn test_connection(
   let headers = bearer_headers(token, false)?;
   let snap_url = format!("{clean_base}/v1/snapshot");
   let (status, body) = cloud_http_request(app, "GET", &snap_url, headers, None, false).await?;
-  if status == 401 || status == 403 {
+  if status == 401 {
     return Err("自建同步登录已失效或被下线，请重新登录".to_string());
+  }
+  if status == 403 {
+    return Err(parse_error_message(&body, "当前账号无权访问云端同步服务（HTTP 403）".to_string()));
   }
   if !(200..300).contains(&status) {
     return Err(parse_error_message(&body, format!("测试自建同步失败（HTTP {status}）")));
@@ -444,8 +737,11 @@ pub async fn push_snapshot(
   }
   let (status, body) =
     cloud_http_request(app, "PUT", &url, headers, Some(req_body.to_string()), false).await?;
-  if status == 401 || status == 403 {
+  if status == 401 {
     return Err("自建同步登录已失效，请重新登录".to_string());
+  }
+  if status == 403 {
+    return Err(parse_error_message(&body, "上传快照未获授权（HTTP 403）".to_string()));
   }
   if status == 409 {
     return Err("云端快照已被其他设备更新，请先拉取一次再上传".to_string());
@@ -465,8 +761,11 @@ pub async fn pull_snapshot(
   let headers = bearer_headers(token, false)?;
   let url = format!("{clean_base}/v1/snapshot");
   let (status, body) = cloud_http_request(app, "GET", &url, headers, None, false).await?;
-  if status == 401 || status == 403 {
+  if status == 401 {
     return Err("自建同步登录已失效，请重新登录".to_string());
+  }
+  if status == 403 {
+    return Err(parse_error_message(&body, "拉取快照未获授权（HTTP 403）".to_string()));
   }
   if !(200..300).contains(&status) {
     return Err(parse_error_message(&body, format!("从自建服务拉取快照失败（HTTP {status}）")));
@@ -517,8 +816,11 @@ pub async fn push_single_event(
   .to_string();
   let (status, resp_body) =
     cloud_http_request(app, "POST", &url, headers, Some(body), false).await?;
-  if status == 401 || status == 403 {
+  if status == 401 {
     return Err("自建同步登录已失效".to_string());
+  }
+  if status == 403 {
+    return Err(parse_error_message(&resp_body, "当前增量事件未获服务端授权（HTTP 403）".to_string()));
   }
   if !(200..300).contains(&status) {
     return Err(parse_error_message(&resp_body, format!("推送增量事件失败（HTTP {status}）")));
@@ -555,8 +857,11 @@ pub async fn pull_events(
     limit.clamp(1, 200)
   );
   let (status, body) = cloud_http_request(app, "GET", &url, headers, None, false).await?;
-  if status == 401 || status == 403 {
+  if status == 401 {
     return Err("自建同步登录已失效，请重新登录".to_string());
+  }
+  if status == 403 {
+    return Err(parse_error_message(&body, "拉取增量事件未获授权（HTTP 403）".to_string()));
   }
   if !(200..300).contains(&status) {
     return Err(parse_error_message(&body, format!("拉取增量事件失败（HTTP {status}）")));
@@ -604,8 +909,11 @@ pub async fn upload_encrypted_blob(
   );
   let (status, resp_body) =
     cloud_http_request(app, "PUT", &url, put_headers, Some(envelope_json), false).await?;
-  if status == 401 || status == 403 {
+  if status == 401 {
     return Err("自建同步登录已失效，请重新登录".to_string());
+  }
+  if status == 403 {
+    return Err(parse_error_message(&resp_body, "上传加密附件未获授权（HTTP 403）".to_string()));
   }
   if !(200..300).contains(&status) {
     return Err(parse_error_message(&resp_body, format!("上传加密附件失败（HTTP {status}）")));
@@ -626,8 +934,11 @@ pub async fn download_encrypted_blob(
   let url = format!("{clean_base}/v1/blobs/{clean_hash}");
   let (status, resp_body) =
     cloud_http_request(app, "GET", &url, headers, None, false).await?;
-  if status == 401 || status == 403 {
+  if status == 401 {
     return Err("自建同步登录已失效，请重新登录".to_string());
+  }
+  if status == 403 {
+    return Err(parse_error_message(&resp_body, "下载加密附件未获授权（HTTP 403）".to_string()));
   }
   if status == 404 {
     return Err("云端暂未同步该附件（请先在原设备上传同步）".to_string());
@@ -777,22 +1088,37 @@ impl SelfHostedRealtimeRuntime {
         let (ws_stream, _) = match ws_connect {
           Ok(pair) => pair,
           Err(err) => {
-            let unauthorized = matches!(
-              &err,
+            let mut fatal_auth_or_policy = false;
+            let err_text = match &err {
               tokio_tungstenite::tungstenite::Error::Http(resp)
-                if matches!(resp.status(), StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
-            );
+                if resp.status() == StatusCode::UNAUTHORIZED =>
+              {
+                fatal_auth_or_policy = true;
+                "自建同步登录已失效，请重新登录".to_string()
+              }
+              tokio_tungstenite::tungstenite::Error::Http(resp)
+                if resp.status() == StatusCode::FORBIDDEN =>
+              {
+                fatal_auth_or_policy = true;
+                let body_str = resp
+                  .body()
+                  .as_deref()
+                  .map(|b| String::from_utf8_lossy(b).into_owned())
+                  .unwrap_or_default();
+                parse_error_message(
+                  &body_str,
+                  "当前同步服务未授权该账号或需要 Pro 会员".to_string(),
+                )
+              }
+              _ => format!("连接实时同步通道失败: {err}"),
+            };
             rt.update_status(next_gen, |st| {
               st.connecting = false;
               st.connected = false;
-              st.last_error = Some(if unauthorized {
-                "自建同步登录已失效，请重新登录".to_string()
-              } else {
-                format!("连接实时同步通道失败: {err}")
-              });
+              st.last_error = Some(err_text);
             });
             mgr.emit_current_snapshot(&app).await;
-            if unauthorized {
+            if fatal_auth_or_policy {
               break;
             }
             tokio::select! {
@@ -1032,6 +1358,7 @@ mod tests {
           data_base64: "AA==".to_string(),
           size: 1,
           local_path: None,
+          extracted_text: None,
         }],
         created_at_ms: 234567,
       },
@@ -1079,5 +1406,22 @@ mod tests {
       let raw2 = serde_json::to_value(&dec).unwrap();
       assert_eq!(raw1, raw2);
     }
+  }
+
+  #[test]
+  fn device_name_has_no_diehao_prefix_and_hw_id_is_stable() {
+    let name = default_device_name();
+    assert!(!name.trim().is_empty());
+    assert!(!name.starts_with("Diehao "));
+    if let Some(id1) = stable_hardware_device_id() {
+      let id2 = stable_hardware_device_id().expect("second call returns id");
+      assert_eq!(id1, id2);
+      assert!((8..=64).contains(&id1.len()));
+      assert!(id1.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'));
+    }
+    let f1 = format_stable_device_id("mac", "ABC-123");
+    let f2 = format_stable_device_id("mac", "ABC-123");
+    assert_eq!(f1, f2);
+    assert_eq!(f1.len(), 32);
   }
 }

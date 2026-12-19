@@ -2,9 +2,31 @@ use crate::storage::ComputerUseSettings;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use tokio::sync::oneshot;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopQueueStatus {
+  pub busy: bool,
+  pub active_tool: Option<String>,
+  pub active_caller: Option<String>,
+  pub waiting_count: usize,
+}
+
+pub fn needs_global_queue(tool_name: &str, settings: &ComputerUseSettings) -> bool {
+  match tool_name {
+    "desktop_mouse"
+    | "desktop_keyboard"
+    | "desktop_screenshot"
+    | "desktop_ui_tree"
+    | "desktop_clipboard"
+    | "desktop_open" => true,
+    "desktop_shell" | "desktop_file" => settings.serialize_shell_and_file,
+    _ => false,
+  }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -214,6 +236,7 @@ pub fn build_desktop_control_prompt_with_hosts(
   format!(
     "[电脑控制协议]\n\
 {host_section}\n\
+重要：严禁只口头回复「我来看看/我来查一下」就结束！只要用户要求查看或操作电脑，必须在本次回复中直接输出 ```diehao-desktop 代码块，否则叠号不会执行任何工具。\n\
 查看目录或读写文件优先使用 desktop_file，仅在必要时使用与目标系统匹配的 desktop_shell。\n\
 你已连接用户授权的「叠号桌面控制器」，仅当用户明确要求查看或操作电脑时使用。如需调用工具，请在回复中输出一个或多个 ```diehao-desktop 代码块（每块内为 JSON，支持对象或对象数组），系统会自动执行并把结果/截图回传给你继续完成任务；普通问答请勿输出该代码块。\n\
 非侵入优先原则：\n\
@@ -253,22 +276,28 @@ pub fn build_desktop_control_prompt() -> String {
   build_desktop_control_prompt_with_hosts(Some(os_label), &[])
 }
 
-#[cfg_attr(desktop, allow(dead_code))]
-pub fn build_mobile_webview_desktop_bridge_js(remote_hosts: &[(String, String, String)]) -> String {
-  let hosts_json = serde_json::to_string(
-    &remote_hosts
-      .iter()
-      .map(|(id, name, plat)| json!({ "id": id, "name": name, "platform": plat }))
-      .collect::<Vec<_>>(),
-  )
-  .unwrap_or_else(|_| "[]".to_string());
-  let protocol_hint = build_desktop_control_prompt_with_hosts(None, remote_hosts);
+pub fn build_webview_desktop_bridge_js(
+  local_os: Option<&str>,
+  remote_hosts: &[(String, String, String)],
+  is_desktop: bool,
+) -> String {
+  let mut host_items: Vec<Value> = Vec::new();
+  if let Some(os) = local_os {
+    host_items.push(json!({ "id": "__local__", "name": "本机", "platform": os }));
+  }
+  for (id, name, plat) in remote_hosts {
+    host_items.push(json!({ "id": id, "name": name, "platform": plat }));
+  }
+  let hosts_json = serde_json::to_string(&host_items).unwrap_or_else(|_| "[]".to_string());
+  let protocol_hint = build_desktop_control_prompt_with_hosts(local_os, remote_hosts);
   let protocol_json = serde_json::to_string(&protocol_hint).unwrap_or_else(|_| "\"\"".to_string());
+  let desktop_flag = if is_desktop { "true" } else { "false" };
   format!(
     r#"(function() {{
   try {{
     var hosts = {hosts_json};
     var protocolHint = {protocol_json};
+    var isDesktop = {desktop_flag};
     window.__diehaoDesktopHosts = hosts;
     window.__diehaoDesktopProtocolHint = protocolHint;
     if (window.__diehaoUpdateHosts) {{
@@ -278,11 +307,130 @@ pub fn build_mobile_webview_desktop_bridge_js(remote_hosts: &[(String, String, S
 
     var TOOL_RE = /^desktop_(ui_tree|screenshot|mouse|keyboard|clipboard|open|file|send_file|shell|browser)$/i;
     var READ_ONLY_TOOLS = new Set(['desktop_ui_tree', 'desktop_screenshot', 'desktop_browser']);
+    var RESULT_MARKERS = ['[本机桌面控制执行结果]', '[远程电脑执行结果]'];
     var pendingRequests = new Map();
     var processedEls = new WeakSet();
     var baselineEls = new WeakSet();
     var blockTimers = new WeakMap();
+    var executedFingerprints = new Set();
+    var inFlightJson = new Set();
+    var lastExecAtByJson = new Map();
+    var lastHref = String(window.location && window.location.href || '');
+    var baselineUntil = Date.now() + 2500;
+    var loadedStorageKey = '';
     var reqSeq = 0;
+
+    function getStorageKey() {{
+      var p = '';
+      try {{ p = String(window.location && window.location.pathname || ''); }} catch (_) {{}}
+      return '__dh_desktop_exec_v1:' + p;
+    }}
+
+    function loadPersistedFingerprints() {{
+      var key = getStorageKey();
+      if (key === loadedStorageKey) return;
+      loadedStorageKey = key;
+      try {{
+        var raw = window.sessionStorage && window.sessionStorage.getItem(key);
+        if (!raw) return;
+        var list = JSON.parse(raw);
+        if (Array.isArray(list)) {{
+          for (var i = 0; i < list.length; i++) {{
+            if (typeof list[i] === 'string' && list[i]) executedFingerprints.add(list[i]);
+          }}
+        }}
+      }} catch (_) {{}}
+    }}
+
+    function persistFingerprints() {{
+      var key = getStorageKey();
+      try {{
+        if (!window.sessionStorage) return;
+        var arr = Array.from(executedFingerprints);
+        if (arr.length > 200) arr = arr.slice(arr.length - 200);
+        window.sessionStorage.setItem(key, JSON.stringify(arr));
+      }} catch (_) {{}}
+    }}
+
+    function markFingerprintExecuted(fp) {{
+      if (!fp) return;
+      loadPersistedFingerprints();
+      executedFingerprints.add(fp);
+      persistFingerprints();
+    }}
+
+    function syncRouteBaseline() {{
+      var curHref = '';
+      try {{ curHref = String(window.location && window.location.href || ''); }} catch (_) {{}}
+      if (curHref && curHref !== lastHref) {{
+        lastHref = curHref;
+        baselineUntil = Date.now() + 2500;
+      }}
+      loadPersistedFingerprints();
+    }}
+
+    function findMessageAnchor(el) {{
+      var cur = el ? el.parentElement : null;
+      var msgBox = null;
+      while (cur && cur !== document.body && cur !== document.documentElement) {{
+        var mid = (cur.getAttribute && (
+          cur.getAttribute('data-message-id') ||
+          cur.getAttribute('data-msg-id') ||
+          cur.getAttribute('data-turn-id') ||
+          cur.getAttribute('data-id')
+        )) || '';
+        if (mid) return 'id:' + mid;
+        if (!msgBox && cur.id && !/^dh_/.test(cur.id)) return 'domid:' + cur.id;
+        var cls = typeof cur.className === 'string' ? cur.className : '';
+        if (!msgBox && (/message|turn|chat-item|bubble|assistant|prose|markdown/i.test(cls) || cur.tagName === 'ARTICLE')) {{
+          msgBox = cur;
+        }}
+        cur = cur.parentElement;
+      }}
+      var scope = msgBox || (el ? el.parentElement : null);
+      if (scope) {{
+        try {{
+          var clone = scope.cloneNode(true);
+          var rm = clone.querySelectorAll('pre, code, [data-dh-desktop-card], [data-dh-pill], button');
+          for (var i = 0; i < rm.length; i++) rm[i].remove();
+          var txt = (clone.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+          if (txt) return 'txt:' + txt;
+        }} catch (_) {{}}
+      }}
+      return 'root';
+    }}
+
+    function computeFingerprint(el, rawJson) {{
+      var path = '';
+      try {{ path = String(window.location && window.location.pathname || ''); }} catch (_) {{}}
+      return path + '|' + findMessageAnchor(el) + '|' + rawJson;
+    }}
+
+    function hasBridgeResultAfter(el) {{
+      if (!el || !document.body || typeof document.createTreeWalker !== 'function') return false;
+      try {{
+        var walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, null);
+        var node;
+        while ((node = walker.nextNode())) {{
+          var val = node.nodeValue;
+          if (!val) continue;
+          var hit = false;
+          for (var i = 0; i < RESULT_MARKERS.length; i++) {{
+            if (val.indexOf(RESULT_MARKERS[i]) !== -1) {{ hit = true; break; }}
+          }}
+          if (!hit) continue;
+          var parentEl = node.parentElement;
+          if (!parentEl || isEditable(parentEl)) continue;
+          if (parentEl.closest && parentEl.closest('[data-dh-desktop-card], [data-dh-pill]')) continue;
+          if (el.compareDocumentPosition(parentEl) & Node.DOCUMENT_POSITION_FOLLOWING) {{
+            return true;
+          }}
+        }}
+      }} catch (_) {{}}
+      return false;
+    }}
+
+    loadPersistedFingerprints();
 
     function isEditable(el) {{
       return !!(el && el.closest && el.closest('textarea, input, [contenteditable="true"]'));
@@ -292,6 +440,7 @@ pub fn build_mobile_webview_desktop_bridge_js(remote_hosts: &[(String, String, S
       if (!el || isEditable(el)) return null;
       var txt = (el.innerText || el.textContent || '').trim();
       if (!txt || txt.length > 20000) return null;
+      txt = txt.replace(/^(diehao[-_]desktop|jsonc?|javascript|txt)\s*\n+/i, '').trim();
       var startIdx = -1;
       for (var i = 0; i < txt.length; i++) {{
         var ch = txt[i];
@@ -333,7 +482,9 @@ pub fn build_mobile_webview_desktop_bridge_js(remote_hosts: &[(String, String, S
     function formatBatchSummary(items) {{
       return items.map(function(it) {{
         var t = String(it.tool || it.name || '').trim();
-        var a = it.args || it.arguments || {{}};
+        var a = (it.args && typeof it.args === 'object')
+          ? it.args
+          : ((it.arguments && typeof it.arguments === 'object') ? it.arguments : it);
         var tgt = it.target || it.device || it.host ? (' @ ' + (it.target || it.device || it.host)) : '';
         if (t === 'desktop_shell') return t + tgt + ': ' + String(a.command || '').slice(0, 60);
         if (t === 'desktop_file' || t === 'desktop_send_file') return t + tgt + ': ' + String(a.path || '');
@@ -341,17 +492,32 @@ pub fn build_mobile_webview_desktop_bridge_js(remote_hosts: &[(String, String, S
       }}).join('；');
     }}
 
-    function postToNative(requestId, rawJson) {{
+    function toUrlSafeB64(str) {{
+      var utf8 = unescape(encodeURIComponent(str));
+      return btoa(utf8).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    }}
+
+    function postToNative(requestId, rawJson, approved) {{
+      if (isDesktop) {{
+        try {{
+          var url = 'diehao-desktop://action?id=' + encodeURIComponent(requestId)
+            + '&approved=' + (approved ? '1' : '0')
+            + '&payload=' + encodeURIComponent(toUrlSafeB64(rawJson));
+          window.location.href = url;
+          return true;
+        }} catch (_) {{}}
+      }}
       var payloadStr = JSON.stringify({{
         requestId: requestId,
-        rawJson: rawJson
+        rawJson: rawJson,
+        approved: !!approved
       }});
       if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.diehaoDesktop) {{
         window.webkit.messageHandlers.diehaoDesktop.postMessage(payloadStr);
         return true;
       }}
       if (window.__diehaoDesktop && typeof window.__diehaoDesktop.postAction === 'function') {{
-        window.__diehaoDesktop.postAction(requestId, rawJson, false);
+        window.__diehaoDesktop.postAction(requestId, rawJson, !!approved);
         return true;
       }}
       return false;
@@ -370,16 +536,32 @@ pub fn build_mobile_webview_desktop_bridge_js(remote_hosts: &[(String, String, S
       return card;
     }}
 
-    function triggerExecute(el, info) {{
+    function triggerExecute(el, info, approved, isManual) {{
+      var fp = computeFingerprint(el, info.rawJson);
+      if (!isManual) {{
+        if (hasBridgeResultAfter(el) || executedFingerprints.has(fp) || inFlightJson.has(info.rawJson)) {{
+          renderManualOrApproval(el, info, true);
+          return;
+        }}
+        var prevAt = lastExecAtByJson.get(info.rawJson) || 0;
+        if (prevAt > 0 && Date.now() - prevAt < 15000) {{
+          renderManualOrApproval(el, info, true);
+          return;
+        }}
+      }}
+      markFingerprintExecuted(fp);
+      inFlightJson.add(info.rawJson);
+      lastExecAtByJson.set(info.rawJson, Date.now());
       var reqId = 'dh_' + Date.now() + '_' + (++reqSeq);
       var card = ensureCardHost(el);
       card.innerHTML = '';
       var span = document.createElement('span');
-      span.textContent = '💻 正在远程电脑执行：' + formatBatchSummary(info.items) + ' …';
+      span.textContent = (isDesktop ? '💻 正在本机执行：' : '💻 正在远程电脑执行：') + formatBatchSummary(info.items) + ' …';
       card.appendChild(span);
-      pendingRequests.set(reqId, {{ card: card, info: info }});
-      if (!postToNative(reqId, info.rawJson)) {{
+      pendingRequests.set(reqId, {{ el: el, card: card, info: info, fp: fp }});
+      if (!postToNative(reqId, info.rawJson, approved)) {{
         pendingRequests.delete(reqId);
+        inFlightJson.delete(info.rawJson);
         card.textContent = '❌ 无法连接叠号原生控制桥';
       }}
     }}
@@ -389,16 +571,16 @@ pub fn build_mobile_webview_desktop_bridge_js(remote_hosts: &[(String, String, S
       card.innerHTML = '';
       var label = document.createElement('div');
       label.style.cssText = 'font-weight:600;margin-bottom:6px;word-break:break-word;';
-      label.textContent = (isBaseline ? '💻 电脑操作指令：' : '⚠️ 需原生弹窗确认在电脑执行：') + formatBatchSummary(info.items);
+      label.textContent = (isBaseline ? '💻 电脑操作指令：' : '⚠️ 需确认在电脑执行：') + formatBatchSummary(info.items);
       card.appendChild(label);
       var row = document.createElement('div');
       row.style.cssText = 'display:flex;gap:8px;flex-wrap:wrap;';
       var btnOk = document.createElement('button');
       btnOk.type = 'button';
-      btnOk.textContent = isBaseline ? '在电脑上执行' : '请求执行';
+      btnOk.textContent = isBaseline ? '在电脑上执行' : '允许执行';
       btnOk.style.cssText = 'padding:5px 10px;border:none;border-radius:7px;background:#2563eb;color:#fff;font-size:12px;font-weight:600;cursor:pointer;';
       btnOk.onclick = function() {{
-        triggerExecute(el, info);
+        triggerExecute(el, info, true, true);
       }};
       var btnCancel = document.createElement('button');
       btnCancel.type = 'button';
@@ -413,31 +595,43 @@ pub fn build_mobile_webview_desktop_bridge_js(remote_hosts: &[(String, String, S
     }}
 
     function handleBlock(el, isInitialScan) {{
+      if (!window.__diehaoDesktopHosts || !window.__diehaoDesktopHosts.length) return;
+      syncRouteBaseline();
       if (processedEls.has(el)) return;
       var info = extractPayload(el);
       if (!info) return;
-      if (isInitialScan) {{
+      var fp = computeFingerprint(el, info.rawJson);
+      if (isInitialScan || baselineEls.has(el) || Date.now() < baselineUntil || hasBridgeResultAfter(el) || executedFingerprints.has(fp)) {{
         baselineEls.add(el);
         processedEls.add(el);
+        markFingerprintExecuted(fp);
         renderManualOrApproval(el, info, true);
         return;
       }}
-      if (baselineEls.has(el)) return;
       if (blockTimers.has(el)) {{
         clearTimeout(blockTimers.get(el));
       }}
       var timer = setTimeout(function() {{
         blockTimers.delete(el);
         if (processedEls.has(el) || !el.isConnected) return;
+        syncRouteBaseline();
         var latest = extractPayload(el);
         if (!latest) return;
+        var latestFp = computeFingerprint(el, latest.rawJson);
+        if (Date.now() < baselineUntil || hasBridgeResultAfter(el) || executedFingerprints.has(latestFp)) {{
+          baselineEls.add(el);
+          processedEls.add(el);
+          markFingerprintExecuted(latestFp);
+          renderManualOrApproval(el, latest, true);
+          return;
+        }}
         processedEls.add(el);
-        if (isReadOnlyBatch(latest.items)) {{
-          triggerExecute(el, latest);
+        if (isDesktop || isReadOnlyBatch(latest.items)) {{
+          triggerExecute(el, latest, isDesktop ? true : false, false);
         }} else {{
           renderManualOrApproval(el, latest, false);
         }}
-      }}, 1200);
+      }}, isDesktop ? 650 : 900);
       blockTimers.set(el, timer);
     }}
 
@@ -540,9 +734,17 @@ pub fn build_mobile_webview_desktop_bridge_js(remote_hosts: &[(String, String, S
     window.__diehaoOnDesktopResult = function(requestId, res) {{
       var entry = pendingRequests.get(requestId);
       pendingRequests.delete(requestId);
+      if (entry && entry.info && entry.info.rawJson) {{
+        inFlightJson.delete(entry.info.rawJson);
+        lastExecAtByJson.set(entry.info.rawJson, Date.now());
+      }}
+      if (res && res.needsApproval && entry && entry.el && entry.info) {{
+        renderManualOrApproval(entry.el, entry.info, false);
+        return;
+      }}
       var summary = (res && res.summaryText) ? String(res.summaryText) : '已执行完成';
       var ok = !!(res && res.ok);
-      var hostName = (res && res.hostName) ? String(res.hostName) : '远程电脑';
+      var hostName = (res && res.hostName) ? String(res.hostName) : (isDesktop ? '本机' : '远程电脑');
       if (entry && entry.card) {{
         var card = entry.card;
         card.innerHTML = '';
@@ -577,21 +779,24 @@ pub fn build_mobile_webview_desktop_bridge_js(remote_hosts: &[(String, String, S
       if (!document.body) return;
       var old = document.querySelector('[data-dh-pill]');
       if (old) old.remove();
+      if (!window.__diehaoDesktopHosts || !window.__diehaoDesktopHosts.length) return;
       var pill = document.createElement('div');
       pill.setAttribute('data-dh-pill', '1');
       pill.style.cssText = 'position:fixed;top:10px;right:10px;z-index:99999;font-family:-apple-system,BlinkMacSystemFont,sans-serif;';
       var btn = document.createElement('button');
       btn.type = 'button';
-      btn.textContent = '💻 ' + window.__diehaoDesktopHosts.length + '台电脑在线';
-      btn.style.cssText = 'padding:4px 9px;border-radius:999px;border:1px solid rgba(37,99,235,0.35);background:rgba(255,255,255,0.9);backdrop-filter:blur(8px);color:#1d4ed8;font-size:11px;font-weight:600;box-shadow:0 2px 8px rgba(0,0,0,0.08);cursor:pointer;';
+      btn.textContent = isDesktop && window.__diehaoDesktopHosts.length === 1
+        ? '💻 控电脑已开启'
+        : ('💻 ' + window.__diehaoDesktopHosts.length + '台电脑在线');
+      btn.style.cssText = 'padding:4px 9px;border-radius:999px;border:1px solid rgba(37,99,235,0.35);background:rgba(255,255,255,0.92);backdrop-filter:blur(8px);color:#1d4ed8;font-size:11px;font-weight:600;box-shadow:0 2px 8px rgba(0,0,0,0.08);cursor:pointer;';
       var pop = document.createElement('div');
-      pop.style.cssText = 'display:none;margin-top:6px;width:230px;padding:10px;border-radius:12px;border:1px solid #e2e8f0;background:#fff;box-shadow:0 8px 24px rgba(15,23,42,0.16);color:#0f172a;font-size:12px;';
+      pop.style.cssText = 'display:none;margin-top:6px;width:248px;padding:10px;border-radius:12px;border:1px solid #e2e8f0;background:#fff;box-shadow:0 8px 24px rgba(15,23,42,0.16);color:#0f172a;font-size:12px;';
       btn.onclick = function() {{
         pop.style.display = pop.style.display === 'none' ? 'block' : 'none';
       }};
       var popTitle = document.createElement('div');
       popTitle.style.cssText = 'font-weight:600;margin-bottom:4px;';
-      popTitle.textContent = '可远程操控的在线电脑';
+      popTitle.textContent = '可操控电脑设备';
       pop.appendChild(popTitle);
       window.__diehaoDesktopHosts.forEach(function(h) {{
         var row = document.createElement('div');
@@ -599,9 +804,13 @@ pub fn build_mobile_webview_desktop_bridge_js(remote_hosts: &[(String, String, S
         row.textContent = '• ' + String(h.name || '') + ' (' + String(h.platform || '') + ')';
         pop.appendChild(row);
       }});
+      var tipRow = document.createElement('div');
+      tipRow.style.cssText = 'margin-top:6px;font-size:11px;color:#64748b;line-height:1.4;';
+      tipRow.textContent = '网页 AI 输出 ```diehao-desktop 代码块后，叠号将自动截获执行并回传结果。';
+      pop.appendChild(tipRow);
       var injectBtn = document.createElement('button');
       injectBtn.type = 'button';
-      injectBtn.textContent = '插入控电脑指令到输入框';
+      injectBtn.textContent = '注入控电脑协议到当前输入框';
       injectBtn.style.cssText = 'margin-top:8px;width:100%;padding:6px;border:none;border-radius:8px;background:#2563eb;color:#fff;font-size:12px;font-weight:600;cursor:pointer;';
       injectBtn.onclick = function() {{
         var inp = findChatInput();
@@ -618,32 +827,50 @@ pub fn build_mobile_webview_desktop_bridge_js(remote_hosts: &[(String, String, S
 
     window.__diehaoUpdateHosts = function(newHosts, newHint) {{
       window.__diehaoDesktopHosts = newHosts || [];
-      if (newHint) window.__diehaoDesktopProtocolHint = newHint;
+      if (typeof newHint === 'string') window.__diehaoDesktopProtocolHint = newHint;
       ensureBadge();
-      scanAll(false);
+      scanAll(true);
     }};
 
     function start() {{
       ensureBadge();
       scanAll(true);
+      var pendingBlocks = new Set();
+      var flushTimer = null;
+      var scheduleBlock = function(el) {{
+        if (!el || !el.isConnected) return;
+        pendingBlocks.add(el);
+        if (flushTimer) return;
+        flushTimer = setTimeout(function() {{
+          flushTimer = null;
+          var list = Array.from(pendingBlocks);
+          pendingBlocks.clear();
+          for (var i = 0; i < list.length; i++) {{
+            if (list[i] && list[i].isConnected) {{
+              handleBlock(list[i], false);
+            }}
+          }}
+        }}, 150);
+      }};
       var observer = new MutationObserver(function(mutations) {{
+        if (!window.__diehaoDesktopHosts || !window.__diehaoDesktopHosts.length) return;
         for (var i = 0; i < mutations.length; i++) {{
           var m = mutations[i];
           if (m.type === 'characterData') {{
             var p = m.target && m.target.parentElement;
             var block = p && p.closest ? p.closest('pre, code') : null;
-            if (block) handleBlock(block.closest('pre') || block, false);
+            if (block) scheduleBlock(block.closest('pre') || block);
           }} else if (m.addedNodes && m.addedNodes.length) {{
             for (var j = 0; j < m.addedNodes.length; j++) {{
               var node = m.addedNodes[j];
               if (node.nodeType !== 1) continue;
               if (node.matches && node.matches('pre, code')) {{
-                handleBlock(node.closest('pre') || node, false);
+                scheduleBlock(node.closest('pre') || node);
               }}
               var inner = node.querySelectorAll ? node.querySelectorAll('pre, code') : [];
               for (var k = 0; k < inner.length; k++) {{
                 if (inner[k].tagName === 'CODE' && inner[k].closest('pre')) continue;
-                handleBlock(inner[k], false);
+                scheduleBlock(inner[k]);
               }}
             }}
           }}
@@ -663,6 +890,11 @@ pub fn build_mobile_webview_desktop_bridge_js(remote_hosts: &[(String, String, S
   }} catch (_) {{}}
 }})();"#,
   )
+}
+
+#[cfg_attr(desktop, allow(dead_code))]
+pub fn build_mobile_webview_desktop_bridge_js(remote_hosts: &[(String, String, String)]) -> String {
+  build_webview_desktop_bridge_js(None, remote_hosts, false)
 }
 
 fn is_known_desktop_tool(name: &str) -> bool {
@@ -697,11 +929,28 @@ fn push_parsed_desktop_value(val: Value, out: &mut Vec<ParsedDesktopAction>) {
     if tool.is_empty() {
       continue;
     }
-    let args = item
+    let args = match item
       .get("args")
       .or_else(|| item.get("arguments"))
+      .filter(|v| v.is_object())
       .cloned()
-      .unwrap_or_else(|| json!({}));
+    {
+      Some(obj) => obj,
+      None => {
+        let mut flat = serde_json::Map::new();
+        if let Some(obj) = item.as_object() {
+          for (k, v) in obj {
+            if !matches!(
+              k.as_str(),
+              "tool" | "name" | "target" | "device" | "host" | "args" | "arguments"
+            ) {
+              flat.insert(k.clone(), v.clone());
+            }
+          }
+        }
+        Value::Object(flat)
+      }
+    };
     let target = item
       .get("target")
       .or_else(|| item.get("device"))
@@ -1221,22 +1470,432 @@ mod desktop_impl {
   use std::time::Duration;
 
   #[cfg(target_os = "macos")]
-  #[link(name = "CoreGraphics", kind = "framework")]
-  extern "C" {
-    fn CGPreflightScreenCaptureAccess() -> bool;
-  }
+  mod macos_ax {
+    use objc2::rc::Retained;
+    use objc2::runtime::{AnyClass, AnyObject};
+    use objc2::{msg_send, sel};
+    use objc2_foundation::NSString;
+    use serde_json::{json, Value};
+    use std::ffi::{c_char, c_void, CString};
 
-  #[cfg(target_os = "macos")]
-  #[link(name = "ApplicationServices", kind = "framework")]
-  extern "C" {
-    fn AXIsProcessTrusted() -> bool;
+    pub type CFTypeRef = *const c_void;
+    pub type AXUIElementRef = *const c_void;
+    pub type AXValueRef = *const c_void;
+    pub type AXError = i32;
+    type CFIndex = isize;
+
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+    const K_AX_VALUE_TYPE_CGPOINT: u32 = 1;
+    const K_AX_VALUE_TYPE_CGSIZE: u32 = 2;
+    const K_AX_ERROR_API_DISABLED: AXError = -25211;
+    const K_AX_ERROR_CANNOT_COMPLETE: AXError = -25204;
+
+    #[repr(C)]
+    #[derive(Default, Clone, Copy)]
+    struct CGPoint {
+      x: f64,
+      y: f64,
+    }
+
+    #[repr(C)]
+    #[derive(Default, Clone, Copy)]
+    struct CGSize {
+      width: f64,
+      height: f64,
+    }
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+      pub fn CGPreflightScreenCaptureAccess() -> bool;
+      pub fn CGRequestScreenCaptureAccess() -> bool;
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+      static kCFBooleanTrue: *const c_void;
+      fn CFRelease(cf: CFTypeRef);
+      fn CFGetTypeID(cf: CFTypeRef) -> usize;
+      fn CFStringGetTypeID() -> usize;
+      fn CFStringCreateWithCString(
+        alloc: *const c_void,
+        c_str: *const c_char,
+        encoding: u32,
+      ) -> CFTypeRef;
+      fn CFStringGetLength(the_string: CFTypeRef) -> CFIndex;
+      fn CFStringGetMaximumSizeForEncoding(length: CFIndex, encoding: u32) -> CFIndex;
+      fn CFStringGetCString(
+        the_string: CFTypeRef,
+        buffer: *mut c_char,
+        buffer_size: CFIndex,
+        encoding: u32,
+      ) -> bool;
+      fn CFArrayGetTypeID() -> usize;
+      fn CFArrayGetCount(the_array: CFTypeRef) -> CFIndex;
+      fn CFArrayGetValueAtIndex(the_array: CFTypeRef, idx: CFIndex) -> CFTypeRef;
+      fn CFNumberGetTypeID() -> usize;
+      fn CFNumberGetValue(number: CFTypeRef, the_type: CFIndex, value_ptr: *mut c_void) -> bool;
+      fn CFBooleanGetTypeID() -> usize;
+      fn CFBooleanGetValue(boolean: CFTypeRef) -> bool;
+    }
+
+    #[link(name = "ApplicationServices", kind = "framework")]
+    extern "C" {
+      pub fn AXIsProcessTrusted() -> bool;
+      fn AXIsProcessTrustedWithOptions(options: CFTypeRef) -> bool;
+      fn AXUIElementCreateSystemWide() -> AXUIElementRef;
+      fn AXUIElementCreateApplication(pid: i32) -> AXUIElementRef;
+      fn AXUIElementCopyAttributeValue(
+        element: AXUIElementRef,
+        attribute: CFTypeRef,
+        value: *mut CFTypeRef,
+      ) -> AXError;
+      fn AXValueGetTypeID() -> usize;
+      fn AXValueGetValue(value: AXValueRef, value_type: u32, value_ptr: *mut c_void) -> bool;
+    }
+
+    struct CfOwned(CFTypeRef);
+
+    impl Drop for CfOwned {
+      fn drop(&mut self) {
+        if !self.0.is_null() {
+          unsafe { CFRelease(self.0) };
+        }
+      }
+    }
+
+    fn cf_str(s: &str) -> Option<CfOwned> {
+      let c = CString::new(s).ok()?;
+      let ptr = unsafe {
+        CFStringCreateWithCString(std::ptr::null(), c.as_ptr(), K_CF_STRING_ENCODING_UTF8)
+      };
+      if ptr.is_null() {
+        None
+      } else {
+        Some(CfOwned(ptr))
+      }
+    }
+
+    fn cf_to_string(cf: CFTypeRef) -> Option<String> {
+      if cf.is_null() || unsafe { CFGetTypeID(cf) != CFStringGetTypeID() } {
+        return None;
+      }
+      let len = unsafe { CFStringGetLength(cf) };
+      let max = unsafe { CFStringGetMaximumSizeForEncoding(len, K_CF_STRING_ENCODING_UTF8) };
+      if max < 0 || max > 65536 {
+        return None;
+      }
+      let mut buf = vec![0u8; (max as usize) + 1];
+      let ok = unsafe {
+        CFStringGetCString(
+          cf,
+          buf.as_mut_ptr().cast::<c_char>(),
+          buf.len() as CFIndex,
+          K_CF_STRING_ENCODING_UTF8,
+        )
+      };
+      if !ok {
+        return None;
+      }
+      let nul = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+      Some(String::from_utf8_lossy(&buf[..nul]).into_owned())
+    }
+
+    fn ax_copy_attr(el: AXUIElementRef, attr: &str) -> Result<CfOwned, AXError> {
+      let key = cf_str(attr).ok_or(-25200)?;
+      let mut out: CFTypeRef = std::ptr::null();
+      let err = unsafe { AXUIElementCopyAttributeValue(el, key.0, &mut out) };
+      if err == 0 && !out.is_null() {
+        Ok(CfOwned(out))
+      } else {
+        Err(if err != 0 { err } else { -25212 })
+      }
+    }
+
+    fn ax_attr_string(el: AXUIElementRef, attr: &str) -> Option<String> {
+      let val = ax_copy_attr(el, attr).ok()?;
+      let tid = unsafe { CFGetTypeID(val.0) };
+      if unsafe { tid == CFStringGetTypeID() } {
+        cf_to_string(val.0)
+      } else if unsafe { tid == CFBooleanGetTypeID() } {
+        Some(unsafe { CFBooleanGetValue(val.0) }.to_string())
+      } else if unsafe { tid == CFNumberGetTypeID() } {
+        let mut n: f64 = 0.0;
+        // kCFNumberFloat64Type = 13
+        if unsafe { CFNumberGetValue(val.0, 13, (&mut n as *mut f64).cast::<c_void>()) } {
+          if n.fract() == 0.0 {
+            Some(format!("{}", n as i64))
+          } else {
+            Some(format!("{n:.2}"))
+          }
+        } else {
+          None
+        }
+      } else {
+        None
+      }
+    }
+
+    fn ax_attr_point(el: AXUIElementRef, attr: &str) -> Option<CGPoint> {
+      let val = ax_copy_attr(el, attr).ok()?;
+      if unsafe { CFGetTypeID(val.0) != AXValueGetTypeID() } {
+        return None;
+      }
+      let mut pt = CGPoint::default();
+      if unsafe {
+        AXValueGetValue(
+          val.0,
+          K_AX_VALUE_TYPE_CGPOINT,
+          (&mut pt as *mut CGPoint).cast::<c_void>(),
+        )
+      } {
+        Some(pt)
+      } else {
+        None
+      }
+    }
+
+    fn ax_attr_size(el: AXUIElementRef, attr: &str) -> Option<CGSize> {
+      let val = ax_copy_attr(el, attr).ok()?;
+      if unsafe { CFGetTypeID(val.0) != AXValueGetTypeID() } {
+        return None;
+      }
+      let mut sz = CGSize::default();
+      if unsafe {
+        AXValueGetValue(
+          val.0,
+          K_AX_VALUE_TYPE_CGSIZE,
+          (&mut sz as *mut CGSize).cast::<c_void>(),
+        )
+      } {
+        Some(sz)
+      } else {
+        None
+      }
+    }
+
+    pub fn prompt_accessibility_trust() {
+      if let Some(dict_cls) = AnyClass::get(c"NSDictionary") {
+        let key = NSString::from_str("AXTrustedCheckOptionPrompt");
+        let k_true = unsafe { kCFBooleanTrue };
+        if !k_true.is_null() {
+          let true_obj = k_true as *const AnyObject;
+          let dict: Option<Retained<AnyObject>> = unsafe {
+            msg_send![dict_cls, dictionaryWithObject: true_obj, forKey: &*key]
+          };
+          if let Some(d) = dict {
+            let _ = unsafe { AXIsProcessTrustedWithOptions(Retained::as_ptr(&d).cast::<c_void>()) };
+            return;
+          }
+        }
+      }
+      let _ = unsafe { AXIsProcessTrusted() };
+    }
+
+    pub fn probe_accessibility_live() -> bool {
+      if unsafe { AXIsProcessTrusted() } {
+        return true;
+      }
+      let sys = unsafe { AXUIElementCreateSystemWide() };
+      if sys.is_null() {
+        return false;
+      }
+      let _sys_guard = CfOwned(sys);
+      match ax_copy_attr(sys, "AXFocusedApplication") {
+        Ok(_) => true,
+        Err(code) => code != K_AX_ERROR_API_DISABLED && code != K_AX_ERROR_CANNOT_COMPLETE,
+      }
+    }
+
+    pub fn get_frontmost_app() -> Option<(String, String, i32)> {
+      let ws_cls = AnyClass::get(c"NSWorkspace")?;
+      let ws: Option<Retained<AnyObject>> = unsafe { msg_send![ws_cls, sharedWorkspace] };
+      let ws = ws?;
+      let responds: bool = unsafe { msg_send![&*ws, respondsToSelector: sel!(frontmostApplication)] };
+      if !responds {
+        return None;
+      }
+      let app: Option<Retained<AnyObject>> = unsafe { msg_send![&*ws, frontmostApplication] };
+      let app = app?;
+      let name_ns: Option<Retained<NSString>> = unsafe { msg_send![&*app, localizedName] };
+      let bid_ns: Option<Retained<NSString>> = unsafe { msg_send![&*app, bundleIdentifier] };
+      let pid: i32 = unsafe { msg_send![&*app, processIdentifier] };
+      let name = name_ns.map(|s| s.to_string()).unwrap_or_default();
+      let bid = bid_ns.map(|s| s.to_string()).unwrap_or_default();
+      if pid <= 0 {
+        return None;
+      }
+      Some((name, bid, pid))
+    }
+
+    fn walk_ax_tree(
+      el: AXUIElementRef,
+      depth: usize,
+      limit: usize,
+      mx: f64,
+      my: f64,
+      mw: f64,
+      mh: f64,
+      nodes: &mut Vec<Value>,
+    ) {
+      if nodes.len() >= limit || depth > 6 {
+        return;
+      }
+      let role = ax_attr_string(el, "AXRole").unwrap_or_default();
+      let mut title = ax_attr_string(el, "AXTitle").unwrap_or_default();
+      if title.is_empty() {
+        title = ax_attr_string(el, "AXDescription").unwrap_or_default();
+      }
+      if title.is_empty() {
+        title = ax_attr_string(el, "AXHelp").unwrap_or_default();
+      }
+      let val = ax_attr_string(el, "AXValue")
+        .map(|s| s.chars().take(48).collect::<String>())
+        .unwrap_or_default();
+      let pos = ax_attr_point(el, "AXPosition");
+      let sz = ax_attr_size(el, "AXSize");
+      let keep_role = matches!(
+        role.as_str(),
+        "AXButton"
+          | "AXTextField"
+          | "AXTextArea"
+          | "AXPopUpButton"
+          | "AXCheckBox"
+          | "AXRadioButton"
+          | "AXTab"
+          | "AXMenuItem"
+          | "AXLink"
+          | "AXStaticText"
+          | "AXComboBox"
+          | "AXSlider"
+          | "AXRow"
+          | "AXCell"
+      );
+      if let (Some(p), Some(s)) = (pos, sz) {
+        if s.width > 2.0 && s.height > 2.0 && (keep_role || !title.is_empty() || !val.is_empty()) {
+          let cx = (((p.x + s.width / 2.0 - mx) / mw) * 1000.0).round() as i64;
+          let cy = (((p.y + s.height / 2.0 - my) / mh) * 1000.0).round() as i64;
+          if (0..=1000).contains(&cx) && (0..=1000).contains(&cy) {
+            let short_role = role.strip_prefix("AX").unwrap_or(&role);
+            let mut item = json!({
+              "r": short_role,
+              "x": cx,
+              "y": cy,
+              "w": ((s.width / mw) * 1000.0).round() as i64,
+              "h": ((s.height / mh) * 1000.0).round() as i64,
+            });
+            if !title.is_empty() {
+              item["t"] = Value::String(title.chars().take(60).collect());
+            }
+            if !val.is_empty() && val != title {
+              item["v"] = Value::String(val);
+            }
+            nodes.push(item);
+          }
+        }
+      }
+      if nodes.len() >= limit || depth >= 6 {
+        return;
+      }
+      let Ok(children) = ax_copy_attr(el, "AXChildren") else {
+        return;
+      };
+      if unsafe { CFGetTypeID(children.0) != CFArrayGetTypeID() } {
+        return;
+      }
+      let count = unsafe { CFArrayGetCount(children.0) };
+      for idx in 0..count {
+        if nodes.len() >= limit {
+          break;
+        }
+        let child = unsafe { CFArrayGetValueAtIndex(children.0, idx) };
+        if !child.is_null() {
+          walk_ax_tree(child, depth + 1, limit, mx, my, mw, mh, nodes);
+        }
+      }
+    }
+
+    pub fn capture_ui_tree(
+      limit: usize,
+      mx: f64,
+      my: f64,
+      mw: f64,
+      mh: f64,
+    ) -> Result<String, String> {
+      let trusted = probe_accessibility_live();
+      let (app_name, bundle_id, pid) = match get_frontmost_app() {
+        Some(info) => info,
+        None => {
+          return Ok(json!({ "error": "no frontmost app", "coordScale": 1000, "elements": [] }).to_string());
+        }
+      };
+      let app_el = unsafe { AXUIElementCreateApplication(pid) };
+      if app_el.is_null() {
+        return Err("创建 macOS 辅助功能应用句柄失败".to_string());
+      }
+      let _app_guard = CfOwned(app_el);
+
+      let win_owned = match ax_copy_attr(app_el, "AXFocusedWindow") {
+        Ok(w) => Some(w),
+        Err(code) if code == K_AX_ERROR_API_DISABLED || (!trusted && code == K_AX_ERROR_CANNOT_COMPLETE) => {
+          return Err(format!(
+            "读取控件树失败（辅助功能未生效，错误码 {code}）：请在系统设置 → 隐私与安全性 → 辅助功能中，先用「-」移除旧的「叠号」条目再重新添加并重启应用"
+          ));
+        }
+        Err(_) => {
+          if let Ok(wins) = ax_copy_attr(app_el, "AXWindows") {
+            if unsafe { CFGetTypeID(wins.0) == CFArrayGetTypeID() && CFArrayGetCount(wins.0) > 0 } {
+              // Note: win_ref lives inside `wins`, keep `wins` alive across traversal.
+              let win_ref = unsafe { CFArrayGetValueAtIndex(wins.0, 0) };
+              let win_title = ax_attr_string(win_ref, "AXTitle").unwrap_or_default();
+              let mut nodes = Vec::new();
+              walk_ax_tree(win_ref, 0, limit, mx, my, mw, mh, &mut nodes);
+              return Ok(
+                json!({
+                  "app": app_name,
+                  "bundleId": bundle_id,
+                  "window": win_title,
+                  "coordScale": 1000,
+                  "elements": nodes,
+                })
+                .to_string(),
+              );
+            }
+          }
+          None
+        }
+      };
+
+      if !trusted && win_owned.is_none() {
+        return Err(
+          "读取控件树失败（辅助功能未授权或系统授权缓存失效）：请在系统设置 → 隐私与安全性 → 辅助功能中，先用「-」移除旧的「叠号」条目再重新添加并重启应用"
+            .to_string(),
+        );
+      }
+
+      let mut win_title = String::new();
+      let mut nodes = Vec::new();
+      if let Some(ref w) = win_owned {
+        win_title = ax_attr_string(w.0, "AXTitle").unwrap_or_default();
+        walk_ax_tree(w.0, 0, limit, mx, my, mw, mh, &mut nodes);
+      }
+      Ok(
+        json!({
+          "app": app_name,
+          "bundleId": bundle_id,
+          "window": win_title,
+          "coordScale": 1000,
+          "elements": nodes,
+        })
+        .to_string(),
+      )
+    }
   }
 
   pub fn check_permissions() -> DesktopPermissionStatus {
     #[cfg(target_os = "macos")]
     {
-      let screen_recording = unsafe { CGPreflightScreenCaptureAccess() };
-      let accessibility = unsafe { AXIsProcessTrusted() };
+      let screen_recording = unsafe { macos_ax::CGPreflightScreenCaptureAccess() };
+      let accessibility = macos_ax::probe_accessibility_live();
       DesktopPermissionStatus {
         screen_recording,
         accessibility,
@@ -1258,9 +1917,13 @@ mod desktop_impl {
     {
       let url = match kind {
         "screen" | "screen_recording" => {
+          let _ = unsafe { macos_ax::CGRequestScreenCaptureAccess() };
           "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
         }
-        _ => "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
+        _ => {
+          macos_ax::prompt_accessibility_trust();
+          "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+        }
       };
       open::that(url).map_err(|e| format!("打开系统设置失败: {e}"))
     }
@@ -1274,31 +1937,7 @@ mod desktop_impl {
   pub fn get_foreground_app_info() -> Option<(String, String)> {
     #[cfg(target_os = "macos")]
     {
-      let script = r#"tell application "System Events"
-        set fp to first application process whose frontmost is true
-        set appName to name of fp
-        set bundleId to ""
-        try
-          set bundleId to bundle identifier of fp
-        end try
-        return appName & "\n" & bundleId
-      end tell"#;
-      let out = std::process::Command::new("osascript")
-        .args(["-e", script])
-        .output()
-        .ok()?;
-      if !out.status.success() {
-        return None;
-      }
-      let txt = String::from_utf8_lossy(&out.stdout);
-      let mut lines = txt.lines();
-      let name = lines.next().unwrap_or("").trim().to_string();
-      let bid = lines.next().unwrap_or("").trim().to_string();
-      if name.is_empty() && bid.is_empty() {
-        None
-      } else {
-        Some((name, bid))
-      }
+      macos_ax::get_frontmost_app().map(|(name, bid, _)| (name, bid))
     }
     #[cfg(windows)]
     {
@@ -1383,69 +2022,7 @@ mod desktop_impl {
 
     #[cfg(target_os = "macos")]
     {
-      let jxa = format!(
-        r#"const se = Application('System Events');
-const procs = se.applicationProcesses.whose({{ frontmost: true }})();
-if (!procs || procs.length === 0) {{ JSON.stringify({{ error: 'no frontmost app' }}); }} else {{
-  const p = procs[0];
-  let appName = ''; let bundleId = '';
-  try {{ appName = String(p.name() || ''); }} catch(e) {{}}
-  try {{ bundleId = String(p.bundleIdentifier() || ''); }} catch(e) {{}}
-  const wins = p.windows();
-  let winTitle = '';
-  const nodes = [];
-  const limit = {limit};
-  const mx = {mon_x}; const my = {mon_y}; const mw = {mon_w}; const mh = {mon_h};
-  function walk(el, depth) {{
-    if (nodes.length >= limit || depth > 6) return;
-    try {{
-      const role = String(el.role() || '');
-      let title = '';
-      try {{ title = String(el.title() || ''); }} catch(e) {{}}
-      if (!title) {{ try {{ title = String(el.description() || ''); }} catch(e) {{}} }}
-      let val = '';
-      try {{
-        const rv = el.value();
-        if (rv !== null && rv !== undefined) val = String(rv).slice(0, 48);
-      }} catch(e) {{}}
-      let pos = null; let sz = null;
-      try {{ pos = el.position(); sz = el.size(); }} catch(e) {{}}
-      const keepRole = /Button|TextField|TextArea|PopUpButton|CheckBox|RadioButton|Tab|MenuItem|Link|StaticText|ComboBox|Slider|Row|Cell/.test(role);
-      if (pos && sz && sz[0] > 2 && sz[1] > 2 && (keepRole || title || val)) {{
-        const cx = Math.round(((pos[0] + sz[0] / 2 - mx) / mw) * 1000);
-        const cy = Math.round(((pos[1] + sz[1] / 2 - my) / mh) * 1000);
-        if (cx >= 0 && cx <= 1000 && cy >= 0 && cy <= 1000) {{
-          const item = {{ r: role.replace(/^AX/, ''), x: cx, y: cy, w: Math.round((sz[0]/mw)*1000), h: Math.round((sz[1]/mh)*1000) }};
-          if (title) item.t = title.slice(0, 60);
-          if (val && val !== title) item.v = val;
-          nodes.push(item);
-        }}
-      }}
-      const ch = el.uiElements();
-      for (let i = 0; i < ch.length && nodes.length < limit; i++) {{
-        walk(ch[i], depth + 1);
-      }}
-    }} catch(e) {{}}
-  }}
-  if (wins && wins.length > 0) {{
-    try {{ winTitle = String(wins[0].title() || ''); }} catch(e) {{}}
-    walk(wins[0], 0);
-  }}
-  JSON.stringify({{ app: appName, bundleId, window: winTitle, coordScale: 1000, elements: nodes }});
-}}"#
-      );
-      let out = std::process::Command::new("osascript")
-        .args(["-l", "JavaScript", "-e", &jxa])
-        .output()
-        .map_err(|e| format!("读取 macOS 控件树失败: {e}"))?;
-      if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        return Err(format!(
-          "读取控件树失败（请确认已授予辅助功能权限）: {}",
-          err.trim()
-        ));
-      }
-      Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+      macos_ax::capture_ui_tree(limit, mon_x, mon_y, mon_w, mon_h)
     }
 
     #[cfg(windows)]
@@ -1844,11 +2421,12 @@ $title = if ($win) {{ [string]$win.Current.Name }} else {{ '' }}
         let action = args
           .get("action")
           .and_then(|v| v.as_str())
-          .unwrap_or("read");
-        let mut cb =
-          arboard::Clipboard::new().map_err(|e| format!("访问系统剪贴板失败: {e}"))?;
-        match action {
-          "read" => {
+          .unwrap_or("read")
+          .to_string();
+        match action.as_str() {
+          "read" => run_on_macos_main_thread(move || -> Result<DesktopToolOutput, String> {
+            let mut cb =
+              arboard::Clipboard::new().map_err(|e| format!("访问系统剪贴板失败: {e}"))?;
             let txt = cb.get_text().unwrap_or_default();
             let clipped: String = txt.chars().take(16_384).collect();
             Ok(DesktopToolOutput {
@@ -1856,16 +2434,21 @@ $title = if ($win) {{ [string]$win.Current.Name }} else {{ '' }}
               screenshot_jpeg_b64: None,
               outbound_file: None,
             })
-          }
+          })?,
           "write" => {
-            let text = args.get("text").and_then(|v| v.as_str()).unwrap_or("");
-            cb.set_text(text.to_string())
-              .map_err(|e| format!("写入剪贴板失败: {e}"))?;
-            Ok(DesktopToolOutput {
-              text: format!("ok: copied {} chars", text.chars().count()),
-              screenshot_jpeg_b64: None,
-              outbound_file: None,
-            })
+            let text = args.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let char_count = text.chars().count();
+            run_on_macos_main_thread(move || -> Result<DesktopToolOutput, String> {
+              let mut cb =
+                arboard::Clipboard::new().map_err(|e| format!("访问系统剪贴板失败: {e}"))?;
+              cb.set_text(text)
+                .map_err(|e| format!("写入剪贴板失败: {e}"))?;
+              Ok(DesktopToolOutput {
+                text: format!("ok: copied {} chars", char_count),
+                screenshot_jpeg_b64: None,
+                outbound_file: None,
+              })
+            })?
           }
           "write_image" => {
             let raw_path = args
@@ -1879,17 +2462,23 @@ $title = if ($win) {{ [string]$win.Current.Name }} else {{ '' }}
               .map_err(|e| format!("读取图片 {} 失败: {e}", path.display()))?;
             let rgba = dyn_img.to_rgba8();
             let (width, height) = (rgba.width() as usize, rgba.height() as usize);
-            cb.set_image(arboard::ImageData {
-              width,
-              height,
-              bytes: std::borrow::Cow::Owned(rgba.into_raw()),
-            })
-            .map_err(|e| format!("写入图片到剪贴板失败: {e}"))?;
-            Ok(DesktopToolOutput {
-              text: format!("ok: copied image {}x{} ({}) to clipboard", width, height, path.display()),
-              screenshot_jpeg_b64: None,
-              outbound_file: None,
-            })
+            let raw_bytes = rgba.into_raw();
+            let path_display = path.display().to_string();
+            run_on_macos_main_thread(move || -> Result<DesktopToolOutput, String> {
+              let mut cb =
+                arboard::Clipboard::new().map_err(|e| format!("访问系统剪贴板失败: {e}"))?;
+              cb.set_image(arboard::ImageData {
+                width,
+                height,
+                bytes: std::borrow::Cow::Owned(raw_bytes),
+              })
+              .map_err(|e| format!("写入图片到剪贴板失败: {e}"))?;
+              Ok(DesktopToolOutput {
+                text: format!("ok: copied image {}x{} ({}) to clipboard", width, height, path_display),
+                screenshot_jpeg_b64: None,
+                outbound_file: None,
+              })
+            })?
           }
           other => Err(format!("未知剪贴板动作: {other}")),
         }
@@ -2627,7 +3216,86 @@ $title = if ($win) {{ [string]$win.Current.Name }} else {{ '' }}
     }
   }
 
-  pub async fn execute_desktop_tool(
+  struct DesktopToolQueue {
+    mutex: tokio::sync::Mutex<()>,
+    waiting: AtomicUsize,
+    active: Mutex<Option<(String, String)>>,
+  }
+
+  static DESKTOP_TOOL_QUEUE: OnceLock<DesktopToolQueue> = OnceLock::new();
+
+  fn global_queue() -> &'static DesktopToolQueue {
+    DESKTOP_TOOL_QUEUE.get_or_init(|| DesktopToolQueue {
+      mutex: tokio::sync::Mutex::new(()),
+      waiting: AtomicUsize::new(0),
+      active: Mutex::new(None),
+    })
+  }
+
+  struct WaitingTicket(&'static DesktopToolQueue);
+
+  impl WaitingTicket {
+    fn enter(q: &'static DesktopToolQueue) -> Self {
+      q.waiting.fetch_add(1, Ordering::SeqCst);
+      Self(q)
+    }
+  }
+
+  impl Drop for WaitingTicket {
+    fn drop(&mut self) {
+      self.0.waiting.fetch_sub(1, Ordering::SeqCst);
+    }
+  }
+
+  struct ActiveSlotGuard(&'static DesktopToolQueue);
+
+  impl ActiveSlotGuard {
+    fn enter(q: &'static DesktopToolQueue, tool: &str, caller: Option<&str>) -> Self {
+      let who = caller
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("桌面助手")
+        .to_string();
+      if let Ok(mut guard) = q.active.lock() {
+        *guard = Some((tool.to_string(), who));
+      }
+      Self(q)
+    }
+  }
+
+  impl Drop for ActiveSlotGuard {
+    fn drop(&mut self) {
+      if let Ok(mut guard) = self.0.active.lock() {
+        *guard = None;
+      }
+    }
+  }
+
+  pub fn get_desktop_queue_status() -> DesktopQueueStatus {
+    let q = global_queue();
+    let waiting_count = q.waiting.load(Ordering::SeqCst);
+    let active = q
+      .active
+      .lock()
+      .ok()
+      .and_then(|g| g.clone());
+    match active {
+      Some((tool, caller)) => DesktopQueueStatus {
+        busy: true,
+        active_tool: Some(tool),
+        active_caller: Some(caller),
+        waiting_count,
+      },
+      None => DesktopQueueStatus {
+        busy: false,
+        active_tool: None,
+        active_caller: None,
+        waiting_count,
+      },
+    }
+  }
+
+  async fn run_desktop_tool_inner(
     name: &str,
     args: &Value,
     settings: &ComputerUseSettings,
@@ -2635,6 +3303,7 @@ $title = if ($win) {{ [string]$win.Current.Name }} else {{ '' }}
     if is_emergency_stopped() {
       return Err("已触发急停，中止执行".to_string());
     }
+    crate::observability::record_feature("desktop_tool.exec");
     if name == "desktop_browser" {
       return execute_browser_tool(args).await;
     }
@@ -2650,10 +3319,74 @@ $title = if ($win) {{ [string]$win.Current.Name }} else {{ '' }}
     .await
     .map_err(|e| format!("桌面工具执行异常: {e}"))?
   }
+
+  pub async fn execute_desktop_tool_with_caller(
+    name: &str,
+    args: &Value,
+    settings: &ComputerUseSettings,
+    caller: Option<&str>,
+  ) -> Result<DesktopToolOutput, String> {
+    if is_emergency_stopped() {
+      return Err("已触发急停，中止执行".to_string());
+    }
+    if !needs_global_queue(name, settings) {
+      return run_desktop_tool_inner(name, args, settings).await;
+    }
+    let q = global_queue();
+    let ticket = WaitingTicket::enter(q);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+    let _lock_guard = loop {
+      if is_emergency_stopped() {
+        return Err("已触发急停，中止执行".to_string());
+      }
+      let now = tokio::time::Instant::now();
+      if now >= deadline {
+        return Err(
+          "桌面控制队列等待超时（45秒），当前有其他成员正在操作电脑，请稍后重试或改派云端任务"
+            .to_string(),
+        );
+      }
+      let step = (deadline - now).min(Duration::from_millis(250));
+      match tokio::time::timeout(step, q.mutex.lock()).await {
+        Ok(guard) => break guard,
+        Err(_) => continue,
+      }
+    };
+    drop(ticket);
+    let _active_guard = ActiveSlotGuard::enter(q, name, caller);
+    run_desktop_tool_inner(name, args, settings).await
+  }
+
+  pub async fn execute_desktop_tool(
+    name: &str,
+    args: &Value,
+    settings: &ComputerUseSettings,
+  ) -> Result<DesktopToolOutput, String> {
+    execute_desktop_tool_with_caller(name, args, settings, None).await
+  }
 }
 
 #[cfg(desktop)]
-pub use desktop_impl::{check_permissions, execute_desktop_tool, open_permission_settings};
+pub use desktop_impl::{
+  check_permissions, execute_desktop_tool, execute_desktop_tool_with_caller,
+  get_desktop_queue_status, open_permission_settings,
+};
+
+#[cfg(not(desktop))]
+pub fn get_desktop_queue_status() -> DesktopQueueStatus {
+  DesktopQueueStatus::default()
+}
+
+#[cfg(not(desktop))]
+#[allow(dead_code)]
+pub async fn execute_desktop_tool_with_caller(
+  _name: &str,
+  _args: &Value,
+  _settings: &ComputerUseSettings,
+  _caller: Option<&str>,
+) -> Result<DesktopToolOutput, String> {
+  Err("移动端不支持控制电脑".to_string())
+}
 
 #[cfg(not(desktop))]
 #[allow(dead_code)]
@@ -2784,6 +3517,15 @@ mod tests {
     assert_eq!(parsed[1].args["target"], "Calculator");
     assert_eq!(parsed[2].tool, "desktop_shell");
     assert_eq!(parsed[2].args["command"], "ls ~/Desktop");
+
+    let flat_text = r#"```diehao-desktop
+{"tool": "desktop_shell", "command": "ls -1 ~/Desktop", "timeout": 15}
+```"#;
+    let flat_parsed = parse_desktop_action_blocks(flat_text);
+    assert_eq!(flat_parsed.len(), 1);
+    assert_eq!(flat_parsed[0].tool, "desktop_shell");
+    assert_eq!(flat_parsed[0].args["command"], "ls -1 ~/Desktop");
+    assert_eq!(flat_parsed[0].args["timeout"], 15);
   }
 
   #[test]
@@ -2797,5 +3539,44 @@ mod tests {
     assert_eq!(next_chat_desktop_step(key, 0), Some(1));
     assert_eq!(next_chat_desktop_step(key, 0), Some(2));
     assert_eq!(next_chat_desktop_step(key, 0), Some(3));
+  }
+
+  #[test]
+  fn webview_desktop_bridge_contains_rerender_and_history_dedup_guards() {
+    let js = build_webview_desktop_bridge_js(Some("macOS"), &[], true);
+    assert!(js.contains("hasBridgeResultAfter"));
+    assert!(js.contains("executedFingerprints"));
+    assert!(js.contains("__dh_desktop_exec_v1:"));
+    assert!(js.contains("baselineUntil"));
+    assert!(js.contains("inFlightJson"));
+    assert!(js.contains("pendingBlocks"));
+    assert!(js.contains("flushTimer"));
+    assert!(js.contains("scanAll(true);"));
+    assert!(!js.contains("scanAll(false)"));
+  }
+
+  #[test]
+  fn global_queue_policy_and_serialization_work() {
+    let mut settings = ComputerUseSettings::default();
+    assert!(needs_global_queue("desktop_mouse", &settings));
+    assert!(needs_global_queue("desktop_keyboard", &settings));
+    assert!(needs_global_queue("desktop_screenshot", &settings));
+    assert!(needs_global_queue("desktop_ui_tree", &settings));
+    assert!(needs_global_queue("desktop_clipboard", &settings));
+    assert!(!needs_global_queue("desktop_shell", &settings));
+    assert!(!needs_global_queue("desktop_file", &settings));
+    assert!(!needs_global_queue("desktop_browser", &settings));
+
+    settings.serialize_shell_and_file = true;
+    assert!(needs_global_queue("desktop_shell", &settings));
+    assert!(needs_global_queue("desktop_file", &settings));
+    assert!(!needs_global_queue("desktop_browser", &settings));
+
+    #[cfg(desktop)]
+    {
+      let st = get_desktop_queue_status();
+      assert!(!st.busy);
+      assert_eq!(st.waiting_count, 0);
+    }
   }
 }

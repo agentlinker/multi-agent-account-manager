@@ -5,14 +5,33 @@ export interface DesktopExtensionHost {
   syncOverlay(): void;
 }
 
+export interface ExtensionUnreadTargetAccount {
+  kind: "account";
+  providerId: string;
+  uuid: string;
+}
+
+export interface ExtensionUnreadTargetGroup {
+  kind: "group";
+  groupId: string;
+}
+
+export type ExtensionUnreadTarget = ExtensionUnreadTargetAccount | ExtensionUnreadTargetGroup;
+
 export interface DesktopExtensionContext {
   snapshot: ManagerSnapshot;
   activeTab: string;
   searchQuery: string;
+  splitLeftVisible?: boolean;
+  splitRightVisible?: boolean;
+  hasOverlayModal?: boolean;
+  ensureSplitRightVisible?(): void;
   setActiveTab(tab: string): void;
   rerender(): void;
   syncOverlay(): void;
   closeHostModal(): Promise<void>;
+  clearUnread?(target: ExtensionUnreadTarget): boolean;
+  getUnreadCount?(target: ExtensionUnreadTarget): number;
   t(text: string, ...args: Array<string | number>): string;
   tHtml(text: string, ...args: Array<string | number>): string;
   escapeHtml(value: string): string;
@@ -35,9 +54,13 @@ export interface DesktopExtensionTab {
   searchPlaceholder(ctx: DesktopExtensionContext): string;
   plusTitle(ctx: DesktopExtensionContext): string;
   hidesNativeWebview?: boolean;
+  fullWidthStage?: boolean;
   onSelect?(ctx: DesktopExtensionContext): void;
+  onDeselect?(ctx: DesktopExtensionContext): void;
   renderList(ctx: DesktopExtensionContext): string;
   renderStage(ctx: DesktopExtensionContext): string;
+  renderSplitStage?(ctx: DesktopExtensionContext): string;
+  onSplitActivate?(ctx: DesktopExtensionContext): void;
   onPlusClick(ctx: DesktopExtensionContext): void;
 }
 
@@ -58,6 +81,9 @@ export interface DesktopExtension {
   renderModal?(ctx: DesktopExtensionContext): string;
   renderSettingsSection?(ctx: DesktopExtensionContext): string;
   bindEvents?(ctx: DesktopExtensionContext): void;
+  patchOnSnapshot?(prev: ManagerSnapshot, ctx: DesktopExtensionContext): boolean;
+  isSourceFocused?(target: ExtensionUnreadTarget): boolean;
+  refreshUnreadIndicators?(ctx: DesktopExtensionContext): void;
   commandPaletteItems?(
     ctx: DesktopExtensionContext,
     query: string
@@ -92,6 +118,10 @@ for (const mod of Object.values(localModules)) {
 
 export function getDesktopExtensions(): readonly DesktopExtension[] {
   return loadedExtensions;
+}
+
+export function hasProExtensions(): boolean {
+  return loadedExtensions.length > 0;
 }
 
 export function getDesktopExtensionTabs(): DesktopExtensionTab[] {

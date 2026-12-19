@@ -301,5 +301,23 @@ async fn login_dedups_same_device_id_and_stale_offline_same_platform() {
     .unwrap();
   assert_eq!(devs["devices"].as_array().unwrap().len(), 3);
 
+  let blocked_remote_resp = http
+    .post(format!("{base}/v1/events"))
+    .bearer_auth(&mac_tok_2)
+    .json(&json!({
+      "events": [{
+        "eventId": "ev_remote_block_1",
+        "kind": "remote_tool_call",
+        "entityId": "c1",
+        "ciphertext": "cipher"
+      }]
+    }))
+    .send()
+    .await
+    .unwrap();
+  assert_eq!(blocked_remote_resp.status(), reqwest::StatusCode::FORBIDDEN);
+  let blocked_body: Value = blocked_remote_resp.json().await.unwrap();
+  assert_eq!(blocked_body["error"], json!("remote_control_unsupported"));
+
   let _ = std::fs::remove_dir_all(&dir);
 }

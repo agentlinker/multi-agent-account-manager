@@ -139,6 +139,7 @@ export interface WebDavConfig {
   autoPullOnResume?: boolean;
   autoPushIntervalMins?: number;
   autoIncludeProxy?: boolean;
+  autoIncludeFullConfig?: boolean;
   syncDeviceId?: string;
   syncEventsCursor?: number;
   syncRealtimeEnabled?: boolean;
@@ -198,7 +199,16 @@ export interface ComputerUseSettings {
   appBlocklist: string[];
   appAllowlist: string[];
   allowRemoteControl?: boolean;
+  serializeShellAndFile?: boolean;
   localBrainAgentId?: string | null;
+  localBrainAgentKeys?: string[];
+}
+
+export interface DesktopQueueStatus {
+  busy: boolean;
+  activeTool: string | null;
+  activeCaller: string | null;
+  waitingCount: number;
 }
 
 export interface RemoteHostPresence {
@@ -264,8 +274,51 @@ export interface McpToolTestResult {
   error?: string | null;
 }
 
+export type GatewayRoutingStrategy = "round_robin" | "failover";
+
+export interface LocalGatewayPool {
+  id: string;
+  name: string;
+  modelAlias: string;
+  enabled: boolean;
+  strategy: GatewayRoutingStrategy;
+  accountKeys: string[];
+}
+
+export interface LocalGatewayConfig {
+  enabled: boolean;
+  port: number;
+  allowLan: boolean;
+  apiKey: string;
+  pools: LocalGatewayPool[];
+}
+
+export interface LocalGatewayStatus {
+  supported: boolean;
+  enabled: boolean;
+  running: boolean;
+  port: number;
+  allowLan: boolean;
+  apiKey: string;
+  baseUrl: string;
+  lanUrls: string[];
+  activePools: number;
+  totalRequests: number;
+  lastError?: string | null;
+}
+
+export interface LocalGatewayPoolTestResult {
+  ok: boolean;
+  accountLabel?: string | null;
+  replyPreview?: string | null;
+  latencyMs: number;
+  error?: string | null;
+}
+
 export interface AppSettings {
   minimizeToTray: boolean;
+  preventSleep?: boolean;
+  telemetryEnabled?: boolean;
   globalShortcut: string;
   autoApprove: boolean;
   isolateSameProxyKeepAlive: boolean;
@@ -290,7 +343,12 @@ export interface AppSettings {
   imChannels?: ImChannelConfig[];
   mcpServers?: McpServerConfig[];
   localMcp?: LocalMcpServerConfig;
+  localGateway?: LocalGatewayConfig;
   providerOrder?: string[];
+  translationEngine?: string;
+  translationTargetLang?: string;
+  translationSecondaryLang?: string;
+  translationMuseUuids?: string[];
 }
 
 export type AppearanceDensity = "comfortable" | "compact";
@@ -424,6 +482,68 @@ export interface GroupMemberRole {
   member: AccountKey;
   role: string;
   cueAgentUid?: string | null;
+  workNote?: string;
+  workNoteUpdatedAtMs?: number;
+}
+
+export type GroupTaskCardStatus = "todo" | "in_progress" | "blocked" | "done";
+
+export interface TaskDeliverable {
+  id: string;
+  kind: "file" | "image" | "url" | "text" | string;
+  label: string;
+  pathOrUrl: string;
+  fromMember?: AccountKey | null;
+  fromName: string;
+  createdAtMs: number;
+}
+
+export interface GroupTaskCard {
+  id: string;
+  title: string;
+  status: GroupTaskCardStatus;
+  rootUserMsgId?: string | null;
+  currentOwner?: AccountKey | null;
+  currentOwnerName: string;
+  stepLabel: string;
+  hopCount: number;
+  templateId?: string | null;
+  templateStepIndex?: number | null;
+  deliverables?: TaskDeliverable[];
+  lastError?: string | null;
+  createdAtMs: number;
+  updatedAtMs: number;
+  lastNudgedAtMs?: number | null;
+  escalatedAtMs?: number | null;
+}
+
+export interface GroupRelayTemplateStep {
+  member: AccountKey;
+  stagePrompt: string;
+  expectedDeliverable: string;
+}
+
+export interface GroupRelayTemplate {
+  id: string;
+  name: string;
+  description: string;
+  steps: GroupRelayTemplateStep[];
+  createdAtMs: number;
+  updatedAtMs: number;
+}
+
+export interface GroupAutomationConfig {
+  stallRemindEnabled: boolean;
+  stallRemindMins: number;
+  stallEscalateMins: number;
+  dndEnabled: boolean;
+  dndStart: string;
+  dndEnd: string;
+  dailyReportEnabled: boolean;
+  dailyReportTime: string;
+  dailyReportUseBrain: boolean;
+  dailyReportPushIm: boolean;
+  lastDailyReportDate?: string | null;
 }
 
 export type GroupWorkflowMode = "parallel" | "review" | "a2a_relay" | "commander";
@@ -523,6 +643,7 @@ export interface DirectUploadAttachment {
   dataBase64: string;
   size: number;
   localPath?: string;
+  extractedText?: string;
 }
 
 export interface PickedLocalAttachment {
@@ -599,6 +720,11 @@ export interface GroupChatRecord {
   commander?: AccountKey | null;
   threadBindings?: GroupThreadBinding[];
   crossMemberContext?: boolean;
+  allowRelayReturn?: boolean;
+  maxRevisitsPerMember?: number;
+  taskCards?: GroupTaskCard[];
+  relayTemplates?: GroupRelayTemplate[];
+  automation?: GroupAutomationConfig;
 }
 
 export interface NoteRecord {
@@ -622,6 +748,40 @@ export interface CueDirectChatRecord {
   messages: GroupChatMessage[];
 }
 
+export interface CloudAccountSnapshot {
+  loggedIn: boolean;
+  serverUrl: string;
+  userId: string;
+  username: string;
+  deviceId: string;
+  plan: string;
+  planExpiresAtMs: number;
+  maxDevices: number;
+  loggedInAtMs: number;
+  isOfficial: boolean;
+}
+
+export interface CloudAccountDevicesResponse {
+  username: string;
+  plan: string;
+  planExpiresAtMs: number;
+  maxDevices: number;
+  devices: SelfHostedDeviceInfo[];
+}
+
+export interface ProLicenseStatusSnapshot {
+  enforced: boolean;
+  active: boolean;
+  mode: "licensed" | "preview" | "locked" | string;
+  deviceId: string;
+  plan?: string | null;
+  subject?: string | null;
+  expiresAtMs?: number | null;
+  features: string[];
+  error?: string | null;
+  policyNotice?: string | null;
+}
+
 export interface AccountPageError {
   providerId: ProviderId;
   uuid: string;
@@ -629,6 +789,7 @@ export interface AccountPageError {
 }
 
 export interface ManagerSnapshot {
+  stateVersion?: number;
   platform: string;
   providers: ProviderInfo[];
   accounts: AccountRecord[];
@@ -655,7 +816,9 @@ export interface ManagerSnapshot {
   harkBrowserWaitingUuid?: string | null;
   dotBrowserWaitingUuid?: string | null;
   dotOauthAuthorizeUrl?: string | null;
+  geminiBrowserWaitingUuid?: string | null;
   officialRelayUrl?: string | null;
+  officialServerUrl?: string | null;
   protocolCaptureEnabled?: boolean;
   customProviders?: CustomProviderRecord[];
   promptTemplates?: PromptTemplate[];
@@ -664,6 +827,8 @@ export interface ManagerSnapshot {
   localDeviceId?: string;
   localDeviceName?: string;
   remoteHosts?: RemoteHostPresence[];
+  remoteControlSyncAllowed?: boolean;
+  cloudAccount?: CloudAccountSnapshot;
 }
 
 export interface UpdateCheckResult {
@@ -716,6 +881,26 @@ export interface SyncImportSummary {
   mergedGroups: number;
   mergedExternalAgents: number;
   mergedProxyPools?: number;
+  mergedMcpServers?: number;
+  restoredAppConfig?: boolean;
+}
+
+export interface SpecialThanksItem {
+  name: string;
+  avatarDataUrl?: string | null;
+  note?: string | null;
+}
+
+export interface SpecialThanksInfo {
+  title: string;
+  subtitle: string;
+  footerTip: string;
+  updatedAt?: string | null;
+  qq: SpecialThanksItem[];
+  wechat: SpecialThanksItem[];
+  alipay: SpecialThanksItem[];
+  binance: SpecialThanksItem[];
+  source: string;
 }
 
 export interface ImportSyncBundleResponse {
@@ -781,10 +966,33 @@ export interface CommunityQrInfo {
   subtitle: string;
   qrDataUrl: string | null;
   wechatQrDataUrl: string | null;
+  qr2DataUrl?: string | null;
+  wechatQr2DataUrl?: string | null;
   wechatId: string;
+  qqGroup2?: string;
   telegramUrl: string;
   groupTip: string;
   githubUrl: string;
   updatedAt: string | null;
   source: string;
+}
+
+export interface DiagnosticPreview {
+  reportServerConfigured: boolean;
+  platform: string;
+  appVersion: string;
+  osInfo: string;
+  logLines: number;
+  byteSize: number;
+  meta: Record<string, unknown>;
+  logsPreview: string;
+}
+
+export interface DiagnosticSubmitResult {
+  reportId: string | null;
+  uploaded: boolean;
+  savedLocalPath: string | null;
+  logLines: number;
+  byteSize: number;
+  message: string;
 }

@@ -36,6 +36,8 @@
     "allow-cancel-dot-browser-login",
     "allow-complete-dot-oauth-callback",
     "allow-logout-dot-account",
+    "allow-start-gemini-browser-login",
+    "allow-cancel-gemini-browser-login",
     "allow-send-xiaodou-sms-code",
     "allow-login-xiaodou-sms-code",
     "allow-open-xiaodou-sso-login",
@@ -76,6 +78,7 @@
     "allow-dismiss-notice",
     "allow-trigger-quota-sync",
     "allow-update-app-settings",
+    "allow-translate-text",
     "allow-test-reply-notification",
     "allow-switch-direct-chat-topic",
     "allow-delete-direct-chat-topic",
@@ -118,6 +121,7 @@
     "allow-check-for-updates",
     "allow-download-and-install-update",
     "allow-get-community-qr",
+    "allow-get-special-thanks",
     "allow-window-control",
     "allow-open-external-url",
     "allow-export-sync-bundle",
@@ -138,6 +142,11 @@
     "allow-self-hosted-sync-revoke-device",
     "allow-self-hosted-sync-logout",
     "allow-self-hosted-sync-pull-events-now",
+    "allow-account-auth",
+    "allow-account-refresh-profile",
+    "allow-account-list-devices",
+    "allow-account-revoke-device",
+    "allow-account-logout",
     "allow-get-browser-bridge-status",
     "allow-update-browser-bridge-config",
     "allow-open-browser-extension-dir",
@@ -157,6 +166,7 @@
     "allow-upsert-mcp-server",
     "allow-delete-mcp-server",
     "allow-test-mcp-server",
-    "allow-pick-local-attachment-files"
+    "allow-pick-local-attachment-files",
+    "allow-stop-group-relay"
   ]
 }

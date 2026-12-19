@@ -496,7 +496,7 @@ pub fn build_wechat_send_payload(to_user_id: &str, context_token: &str, text: &s
 
 pub async fn start_wechat_qr_login(raw_base_url: &str) -> Result<ImWechatQrStartResult, String> {
   let base_url = validate_wechat_base_url(raw_base_url)?;
-  let client = reqwest::Client::builder()
+  let client = crate::platform::new_reqwest_client_builder()
     .timeout(Duration::from_secs(15))
     .build()
     .map_err(|e| format!("初始化 HTTP 客户端失败: {e}"))?;
@@ -546,7 +546,7 @@ pub async fn poll_wechat_qr_login(
   if trimmed_qr.is_empty() {
     return Err("缺少二维码标识".to_string());
   }
-  let client = reqwest::Client::builder()
+  let client = crate::platform::new_reqwest_client_builder()
     .timeout(Duration::from_secs(38))
     .build()
     .map_err(|e| format!("初始化 HTTP 客户端失败: {e}"))?;
@@ -989,6 +989,7 @@ pub fn is_im_admin(cfg: &ImChannelConfig, sender_id: &str) -> bool {
 pub struct ImChannelRuntime {
   statuses: StdMutex<HashMap<String, ImChannelRuntimeStatus>>,
   workers: StdMutex<HashMap<String, watch::Sender<bool>>>,
+  last_sinks: StdMutex<HashMap<String, OutboundSink>>,
   generation: AtomicU64,
   inbound_sem: Arc<Semaphore>,
 }
@@ -998,6 +999,7 @@ impl ImChannelRuntime {
     Arc::new(Self {
       statuses: StdMutex::new(HashMap::new()),
       workers: StdMutex::new(HashMap::new()),
+      last_sinks: StdMutex::new(HashMap::new()),
       generation: AtomicU64::new(0),
       inbound_sem: Arc::new(Semaphore::new(8)),
     })
@@ -1056,6 +1058,36 @@ impl ImChannelRuntime {
         st.running = false;
         st.connected = false;
         st.state_label = "已停止".to_string();
+      }
+    }
+    if let Ok(mut sinks) = self.last_sinks.lock() {
+      sinks.clear();
+    }
+  }
+
+  pub async fn push_to_bound_group_channels(
+    &self,
+    configs: &[ImChannelConfig],
+    group_id: &str,
+    text: &str,
+  ) {
+    let sinks: Vec<OutboundSink> = {
+      let Ok(map) = self.last_sinks.lock() else {
+        return;
+      };
+      configs
+        .iter()
+        .filter(|cfg| {
+          cfg.enabled
+            && cfg.target_kind == ImChannelTargetKind::Group
+            && cfg.target_group_id.as_deref() == Some(group_id)
+        })
+        .filter_map(|cfg| map.get(&cfg.id).cloned())
+        .collect()
+    };
+    for sink in sinks {
+      if let Err(err) = sink.send_text(text).await {
+        eprintln!("[im_channel] 群汇报推送 IM 失败 ({group_id}): {err}");
       }
     }
   }
@@ -1159,6 +1191,10 @@ async fn handle_inbound_message(
     );
     let _ = sink.send_text(&reject).await;
     return;
+  }
+
+  if let Ok(mut map) = runtime.last_sinks.lock() {
+    map.insert(channel_id.clone(), sink.clone());
   }
 
   if let Some(cmd) = parse_im_command(&msg.text) {
@@ -1526,7 +1562,7 @@ async fn run_wechat_ilink_worker(
     }
   };
   let updates_url = format!("{base_url}/ilink/bot/getupdates");
-  let client = match reqwest::Client::builder()
+  let client = match crate::platform::new_reqwest_client_builder()
     .timeout(Duration::from_secs(48))
     .build()
   {
@@ -1753,7 +1789,7 @@ async fn run_qq_bot_worker(
     QQ_API_PROD
   }
   .to_string();
-  let client = match reqwest::Client::builder()
+  let client = match crate::platform::new_reqwest_client_builder()
     .timeout(Duration::from_secs(20))
     .build()
   {

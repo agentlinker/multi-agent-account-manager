@@ -162,19 +162,43 @@ pub fn build_openai_models_endpoint(base_url: &str) -> Result<String, String> {
 
 pub async fn fetch_openai_models(base_url: &str, api_key: &str) -> Result<Vec<String>, String> {
   let endpoint = build_openai_models_endpoint(base_url)?;
-  let client = crate::platform::new_reqwest_client_builder()
+  let client = crate::platform::new_reqwest_client_builder_with_alpn(true)
+    .http1_only()
+    .tcp_nodelay(true)
     .connect_timeout(Duration::from_secs(10))
     .timeout(Duration::from_secs(15))
     .build()
     .map_err(|e| format!("初始化 HTTP 客户端失败: {e}"))?;
-  let mut req = client.get(&endpoint);
-  if !api_key.trim().is_empty() {
-    req = req.bearer_auth(api_key.trim());
-  }
-  let resp = req
-    .send()
-    .await
-    .map_err(|e| format!("拉取模型列表失败: {e}"))?;
+  let build_req = |cli: &reqwest::Client| {
+    let mut req = cli.get(&endpoint);
+    if !api_key.trim().is_empty() {
+      req = req.bearer_auth(api_key.trim());
+    }
+    req
+  };
+  let resp = match build_req(&client).send().await {
+    Ok(r) => r,
+    Err(first_err) if crate::protocol_client::is_retryable_transport_or_tls_error(&first_err) => {
+      let fresh = crate::platform::new_reqwest_client_builder_with_alpn(true)
+        .http1_only()
+        .tcp_nodelay(true)
+        .pool_max_idle_per_host(0)
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(15))
+        .build()
+        .map_err(|e| format!("初始化 HTTP/1.1 客户端失败: {e}"))?;
+      build_req(&fresh)
+        .send()
+        .await
+        .map_err(|e| format!("拉取模型列表失败: {}", crate::protocol_client::format_reqwest_error(&e)))?
+    }
+    Err(e) => {
+      return Err(format!(
+        "拉取模型列表失败: {}",
+        crate::protocol_client::format_reqwest_error(&e)
+      ));
+    }
+  };
   let status = resp.status();
   let raw = resp
     .text()
@@ -323,6 +347,7 @@ fn build_openai_user_content(
   user_prompt: &str,
   attachments: &[crate::protocol_client::DirectUploadAttachment],
 ) -> Value {
+  use base64::Engine as _;
   let mut parts: Vec<Value> = Vec::new();
   if !user_prompt.trim().is_empty() {
     parts.push(serde_json::json!({
@@ -331,6 +356,40 @@ fn build_openai_user_content(
     }));
   }
   for att in attachments {
+    let mime = infer_attachment_mime(att);
+    let low_mime = mime.to_ascii_lowercase();
+    if low_mime.starts_with("image/") {
+      let b64_owned: String = if !att.data_base64.trim().is_empty() {
+        att.data_base64.trim().to_string()
+      } else if let Some(lp) = att.local_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        match std::fs::metadata(lp) {
+          Ok(meta) if meta.is_file() && meta.len() <= 20 * 1024 * 1024 => {
+            std::fs::read(lp)
+              .map(|bytes| base64::engine::general_purpose::STANDARD.encode(&bytes))
+              .unwrap_or_default()
+          }
+          _ => String::new(),
+        }
+      } else {
+        String::new()
+      };
+      if !b64_owned.is_empty() {
+        parts.push(serde_json::json!({
+          "type": "image_url",
+          "image_url": { "url": format!("data:{mime};base64,{b64_owned}") }
+        }));
+      }
+      continue;
+    }
+
+    if let Some(doc_text) = crate::doc_extract::extract_attachment_text(att) {
+      parts.push(serde_json::json!({
+        "type": "text",
+        "text": format!("[附件文档内容: {}]\n{}", att.name, doc_text)
+      }));
+      continue;
+    }
+
     let b64 = att.data_base64.trim();
     if b64.is_empty() {
       if let Some(lp) = att
@@ -346,11 +405,10 @@ fn build_openai_user_content(
       }
       continue;
     }
-    let mime = infer_attachment_mime(att);
-    if mime.to_ascii_lowercase().starts_with("image/") {
+    if low_mime == "application/pdf" || att.name.to_ascii_lowercase().ends_with(".pdf") {
       parts.push(serde_json::json!({
-        "type": "image_url",
-        "image_url": { "url": format!("data:{mime};base64,{b64}") }
+        "type": "text",
+        "text": format!("[附件文档: {}]\n（未能提取到可选中文本，可能为扫描图片版 PDF 或受密码保护）", att.name)
       }));
     } else {
       parts.push(serde_json::json!({
@@ -385,7 +443,9 @@ where
   F: FnMut(String),
 {
   let endpoint = build_openai_endpoint(&agent.base_url);
-  let client = crate::platform::new_reqwest_client_builder()
+  let client = crate::platform::new_reqwest_client_builder_with_alpn(true)
+    .http1_only()
+    .tcp_nodelay(true)
     .connect_timeout(Duration::from_secs(15))
     .timeout(Duration::from_secs(120))
     .build()
@@ -410,18 +470,40 @@ where
   });
 
   let body_bytes = serde_json::to_vec(&body).map_err(|e| format!("序列化 API 请求失败: {e}"))?;
-  let mut req = client
-    .post(&endpoint)
-    .header(reqwest::header::CONTENT_TYPE, "application/json")
-    .body(body_bytes);
-  if !agent.api_key.trim().is_empty() {
-    req = req.bearer_auth(agent.api_key.trim());
-  }
+  let build_req = |cli: &reqwest::Client| {
+    let mut req = cli
+      .post(&endpoint)
+      .header(reqwest::header::CONTENT_TYPE, "application/json")
+      .body(body_bytes.clone());
+    if !agent.api_key.trim().is_empty() {
+      req = req.bearer_auth(agent.api_key.trim());
+    }
+    req
+  };
 
-  let mut resp = req
-    .send()
-    .await
-    .map_err(|e| format!("请求模型 API 失败: {e}"))?;
+  let mut resp = match build_req(&client).send().await {
+    Ok(r) => r,
+    Err(first_err) if crate::protocol_client::is_pre_send_connect_or_tls_error(&first_err) => {
+      let fresh_cli = crate::platform::new_reqwest_client_builder_with_alpn(true)
+        .http1_only()
+        .tcp_nodelay(true)
+        .pool_max_idle_per_host(0)
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(120))
+        .build()
+        .map_err(|e| format!("初始化 HTTP/1.1 API 客户端失败: {e}"))?;
+      build_req(&fresh_cli)
+        .send()
+        .await
+        .map_err(|e| format!("请求模型 API 失败: {}", crate::protocol_client::format_reqwest_error(&e)))?
+    }
+    Err(e) => {
+      return Err(format!(
+        "请求模型 API 失败: {}",
+        crate::protocol_client::format_reqwest_error(&e)
+      ));
+    }
+  };
 
   let status = resp.status();
   if !status.is_success() {
@@ -560,6 +642,7 @@ pub async fn execute_openai_computer_use_loop<FP, FA>(
   attachments: &[crate::protocol_client::DirectUploadAttachment],
   settings: &ComputerUseSettings,
   mcp_servers: &[crate::storage::McpServerConfig],
+  include_desktop_tools: bool,
   mut on_progress: FP,
   mut on_request_approval: FA,
 ) -> Result<String, String>
@@ -568,13 +651,15 @@ where
   FA: FnMut(DirectApprovalRequest) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send>>,
 {
   use crate::desktop_tools::{
-    classify_tool_risk, desktop_tool_schemas, execute_desktop_tool, is_emergency_stopped,
+    classify_tool_risk, desktop_tool_schemas, is_emergency_stopped,
     reset_emergency_stop, summarize_tool_call, DesktopToolRisk,
   };
 
   reset_emergency_stop();
   let endpoint = build_openai_endpoint(&agent.base_url);
-  let client = crate::platform::new_reqwest_client_builder()
+  let mut client = crate::platform::new_reqwest_client_builder_with_alpn(true)
+    .http1_only()
+    .tcp_nodelay(true)
     .connect_timeout(Duration::from_secs(15))
     .timeout(Duration::from_secs(120))
     .build()
@@ -587,22 +672,79 @@ where
   } else {
     "Linux"
   };
+  let mcp_pool = crate::mcp_bridge::McpClientPool::new();
+  let mut current_limit: u32 = u32::from(settings.max_steps.min(100));
+  let has_enabled_mcp = mcp_servers.iter().any(|s| s.enabled);
+  if has_enabled_mcp {
+    on_progress(
+      0,
+      current_limit.min(255) as u8,
+      "正在连接外部 MCP 工具…".to_string(),
+      "正在连接外部 MCP 工具…".to_string(),
+    );
+  }
+  let (mcp_schemas, mcp_bindings, mcp_warnings) = mcp_pool.discover_enabled_tools(mcp_servers).await;
+  let tools = if include_desktop_tools {
+    crate::mcp_bridge::build_openai_tool_schemas_with_mcp(&desktop_tool_schemas(), &mcp_schemas)
+  } else {
+    mcp_schemas.clone()
+  };
+
+  let mut mcp_server_summary_map: std::collections::BTreeMap<String, usize> =
+    std::collections::BTreeMap::new();
+  for binding in mcp_bindings.values() {
+    *mcp_server_summary_map
+      .entry(binding.server.name.clone())
+      .or_insert(0) += 1;
+  }
+  let mcp_summary_note = if mcp_server_summary_map.is_empty() && mcp_warnings.is_empty() {
+    String::new()
+  } else {
+    let mut parts = Vec::new();
+    if !mcp_server_summary_map.is_empty() {
+      let connected = mcp_server_summary_map
+        .into_iter()
+        .map(|(name, cnt)| format!("{name}（{cnt} 个工具）"))
+        .collect::<Vec<_>>()
+        .join("、");
+      parts.push(format!("当前已挂载外部 MCP 服务：{connected}。请直接调用对应 function tool（名称前缀 `mcp__...`）完成任务。"));
+    }
+    if !mcp_warnings.is_empty() {
+      parts.push(format!(
+        "注意：以下已启用的 MCP 服务启动或发现失败，如用户要求使用对应能力请如实告知失败原因：\n- {}",
+        mcp_warnings.join("\n- ")
+      ));
+    }
+    format!("\n\n{}", parts.join("\n"))
+  };
+
   let base_sys = if system_prompt.trim().is_empty() {
-    "你是运行在「叠号」中的桌面智能控制助手。"
+    if include_desktop_tools {
+      "你是运行在「叠号」中的桌面智能控制助手。"
+    } else {
+      "你是运行在「叠号」中的智能助手，可直接调用已挂载的外部 MCP 工具协助用户完成任务。"
+    }
   } else {
     system_prompt.trim()
   };
-  let full_sys = format!(
-    "{base_sys}\n\n当前操作系统：{os_label}。\n\
-    你可以使用桌面控制工具操作当前电脑。关键规范：\n\
-    1. 所有屏幕坐标均使用 0..1000 归一化坐标（左上角 0,0；右下角 1000,1000）。\n\
-    2. 非侵入优先：凡是能通过后台工具（desktop_browser、desktop_file、desktop_shell / CLI / AppleScript、desktop_clipboard 或已挂载的 MCP 扩展工具）完成的任务，优先后台完成，避免抢占用户当前鼠标、键盘与窗口焦点；仅在目标应用没有后台/CLI 接口时再使用 desktop_open / desktop_mouse / desktop_keyboard，并尽量用快捷键以最少步骤完成。\n\
-    3. 定位窗口按钮/输入框前，优先调用 desktop_ui_tree 获取原生控件树与精确坐标；需要视觉确认或控件树不足时再调用 desktop_screenshot。\n\
-    4. 查找网页文档、下载链接或搜索信息优先调用 desktop_browser（完全后台不弹窗）；目录浏览与文件读写优先使用 desktop_file，仅在必要时使用与 {os_label} 匹配的 desktop_shell 命令。\n\
-    5. 严禁通过截屏、鼠标或键盘去操作「叠号」自身聊天窗口！当用户（包含手机端远程对话）要求把电脑上的本地文件、压缩包或图片发回给用户时，直接调用 desktop_send_file(path=\"...\") 原生工具即可，系统会自动把该文件/图片作为消息附件回传到当前对话（并自动加密同步至手机端）。\n\
-    6. 用户在当前聊天消息中发出的指令和附带的 [本地附件文件路径] 均已获得明确授权；不要仅因截图中看到叠号自身窗口而向用户重复确认。仅当要把文件发送到**微信等第三方软件**时，才使用 desktop_clipboard / desktop_open / 快捷键粘贴发送。\n\
-    7. 每次仅执行必要动作，完成后直接给出最终结果，不要复述工具调用轨迹。"
-  );
+  let full_sys = if include_desktop_tools {
+    format!(
+      "{base_sys}\n\n当前操作系统：{os_label}。\n\
+      你可以使用桌面控制工具操作当前电脑。关键规范：\n\
+      1. 所有屏幕坐标均使用 0..1000 归一化坐标（左上角 0,0；右下角 1000,1000）。\n\
+      2. 非侵入优先：凡是能通过后台工具（desktop_browser、desktop_file、desktop_shell / CLI / AppleScript、desktop_clipboard 或已挂载的 MCP 扩展工具）完成的任务，优先后台完成，避免抢占用户当前鼠标、键盘与窗口焦点；仅在目标应用没有后台/CLI 接口时再使用 desktop_open / desktop_mouse / desktop_keyboard，并尽量用快捷键以最少步骤完成。\n\
+      3. 定位窗口按钮/输入框前，优先调用 desktop_ui_tree 获取原生控件树与精确坐标；需要视觉确认或控件树不足时再调用 desktop_screenshot。\n\
+      4. 查找网页文档、下载链接或搜索信息优先调用 desktop_browser（完全后台不弹窗）；目录浏览与文件读写优先使用 desktop_file，仅在必要时使用与 {os_label} 匹配的 desktop_shell 命令。\n\
+      5. 严禁通过截屏、鼠标或键盘去操作「叠号」自身聊天窗口！当用户（包含手机端远程对话）要求把电脑上的本地文件、压缩包或图片发回给用户时，直接调用 desktop_send_file(path=\"...\") 原生工具即可，系统会自动把该文件/图片作为消息附件回传到当前对话（并自动加密同步至手机端）。\n\
+      6. 用户在当前聊天消息中发出的指令和附带的 [本地附件文件路径] 均已获得明确授权；不要仅因截图中看到叠号自身窗口而向用户重复确认。仅当要把文件发送到**微信等第三方软件**时，才使用 desktop_clipboard / desktop_open / 快捷键粘贴发送。\n\
+      7. 每次仅执行必要动作，完成后直接给出最终结果，不要复述工具调用轨迹。{mcp_summary_note}"
+    )
+  } else {
+    format!(
+      "{base_sys}\n\n当前操作系统：{os_label}。{mcp_summary_note}\n\
+      每次仅执行必要的 MCP 工具调用，完成后直接给出清晰结果，不要复述多余调用轨迹。"
+    )
+  };
 
   let mut messages: Vec<Value> = vec![
     serde_json::json!({
@@ -615,11 +757,6 @@ where
     }),
   ];
 
-  let (mcp_schemas, mcp_bindings) = crate::mcp_bridge::discover_enabled_mcp_tools(mcp_servers).await;
-  let tools = crate::mcp_bridge::build_openai_tool_schemas_with_mcp(
-    &desktop_tool_schemas(),
-    &mcp_schemas,
-  );
   let format_step_label = |s: u32, lim: u32| -> String {
     if lim == 0 {
       format!("第 {s} 步")
@@ -627,7 +764,6 @@ where
       format!("第 {s}/{lim} 步")
     }
   };
-  let mut current_limit: u32 = u32::from(settings.max_steps.min(100));
   let mut step: u32 = 0;
   let mut session_allow_gui = false;
   let mut session_allow_high_risk = false;
@@ -674,35 +810,67 @@ where
     if is_emergency_stopped() {
       return Ok("已触发急停，桌面控制任务已中止。".to_string());
     }
+    let loop_action_prefix = if include_desktop_tools {
+      "正在控制电脑"
+    } else {
+      "正在调用工具"
+    };
     if step > 1 {
       let step_lbl = format_step_label(step, current_limit);
       on_progress(
         step_u8,
         lim_u8,
         "规划下一步操作…".to_string(),
-        format!("正在控制电脑（{step_lbl}）：规划下一步操作…"),
+        format!("{loop_action_prefix}（{step_lbl}）：规划下一步操作…"),
       );
     }
 
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
       "model": agent.model,
       "stream": false,
-      "messages": messages,
-      "tools": tools,
-      "tool_choice": "auto"
+      "messages": messages
     });
-    let body_bytes = serde_json::to_vec(&body).map_err(|e| format!("序列化请求失败: {e}"))?;
-    let mut req = client
-      .post(&endpoint)
-      .header(reqwest::header::CONTENT_TYPE, "application/json")
-      .body(body_bytes);
-    if !agent.api_key.trim().is_empty() {
-      req = req.bearer_auth(agent.api_key.trim());
+    if !tools.is_empty() {
+      if let Some(obj) = body.as_object_mut() {
+        obj.insert("tools".to_string(), Value::Array(tools.clone()));
+        obj.insert("tool_choice".to_string(), serde_json::json!("auto"));
+      }
     }
-    let resp = req
-      .send()
-      .await
-      .map_err(|e| format!("请求模型 API 失败: {e}"))?;
+    let body_bytes = serde_json::to_vec(&body).map_err(|e| format!("序列化请求失败: {e}"))?;
+    let build_step_req = |cli: &reqwest::Client| {
+      let mut req = cli
+        .post(&endpoint)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(body_bytes.clone());
+      if !agent.api_key.trim().is_empty() {
+        req = req.bearer_auth(agent.api_key.trim());
+      }
+      req
+    };
+    let resp = match build_step_req(&client).send().await {
+      Ok(r) => r,
+      Err(first_err) if crate::protocol_client::is_pre_send_connect_or_tls_error(&first_err) => {
+        let fresh_cli = crate::platform::new_reqwest_client_builder_with_alpn(true)
+          .http1_only()
+          .tcp_nodelay(true)
+          .pool_max_idle_per_host(0)
+          .connect_timeout(Duration::from_secs(15))
+          .timeout(Duration::from_secs(120))
+          .build()
+          .map_err(|e| format!("初始化 HTTP/1.1 API 客户端失败: {e}"))?;
+        client = fresh_cli;
+        build_step_req(&client)
+          .send()
+          .await
+          .map_err(|e| format!("请求模型 API 失败: {}", crate::protocol_client::format_reqwest_error(&e)))?
+      }
+      Err(e) => {
+        return Err(format!(
+          "请求模型 API 失败: {}",
+          crate::protocol_client::format_reqwest_error(&e)
+        ));
+      }
+    };
     let status = resp.status();
     let raw_json = resp
       .text()
@@ -882,7 +1050,7 @@ where
           step_u8,
           lim_u8,
           format!("已拒绝：{compact_summary}"),
-          format!("正在控制电脑（{step_lbl}）：已拒绝 {compact_summary}"),
+          format!("{loop_action_prefix}（{step_lbl}）：已拒绝 {compact_summary}"),
         );
         messages.push(serde_json::json!({
           "role": "tool",
@@ -914,18 +1082,27 @@ where
         step_u8,
         lim_u8,
         compact_summary.clone(),
-        format!("正在控制电脑（{step_lbl}）：{compact_summary}"),
+        format!("{loop_action_prefix}（{step_lbl}）：{compact_summary}"),
       );
       let exec_res = if let Some(ref b) = mcp_binding {
-        crate::mcp_bridge::call_server_tool(&b.server, &b.remote_name, args_val.clone())
+        mcp_pool
+          .call_tool(b, args_val.clone())
           .await
           .map(|text| crate::desktop_tools::DesktopToolOutput {
             text,
             screenshot_jpeg_b64: None,
             outbound_file: None,
           })
+      } else if include_desktop_tools {
+        crate::desktop_tools::execute_desktop_tool_with_caller(
+          &tool_name,
+          &args_val,
+          settings,
+          Some("群聊成员"),
+        )
+        .await
       } else {
-        execute_desktop_tool(&tool_name, &args_val, settings).await
+        Err("当前未开启桌面控制，仅允许调用已接入的 MCP 扩展工具。".to_string())
       };
       match exec_res {
         Ok(out) => {
@@ -981,7 +1158,7 @@ where
         step_u8,
         lim_u8,
         compact_summary.clone(),
-        format!("正在控制电脑（{step_lbl}）：{compact_summary}"),
+        format!("{loop_action_prefix}（{step_lbl}）：{compact_summary}"),
       );
     }
     if !pending_screenshots.is_empty() {

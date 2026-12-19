@@ -1,4 +1,54 @@
 use super::*;
+use crate::storage::TranslateTextResult;
+use serde_json::Value;
+
+enum TranslateCandidate {
+  ProtocolAccount {
+    key: AccountKey,
+    alias: String,
+    provider_label: &'static str,
+    proxy: Option<Url>,
+    timezone: Option<String>,
+  },
+  ExternalAgent(crate::storage::ExternalAgentRecord),
+}
+
+fn supports_protocol_translation(pid: &ProviderId) -> bool {
+  pid.is_muse() || pid.is_hark() || pid.is_cue() || pid.is_xiaodou() || pid.is_dot() || pid.is_gemini()
+}
+
+fn provider_short_label(pid: &ProviderId) -> &'static str {
+  if pid.is_muse() {
+    "Muse"
+  } else if pid.is_hark() {
+    "Hark"
+  } else if pid.is_cue() {
+    "Cue"
+  } else if pid.is_xiaodou() {
+    "小豆"
+  } else if pid.is_dot() {
+    "Dot"
+  } else if pid.is_gemini() {
+    "Gemini"
+  } else {
+    "Agent"
+  }
+}
+
+fn translate_thread_urls_map() -> &'static std::sync::Mutex<std::collections::HashMap<String, String>> {
+  static TRANSLATE_THREAD_URLS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, String>>,
+  > = std::sync::OnceLock::new();
+  TRANSLATE_THREAD_URLS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn translate_thread_cache_key(provider_id: &ProviderId, uuid: &str) -> String {
+  format!(
+    "{}:{}",
+    provider_id.as_str().to_ascii_lowercase(),
+    uuid.trim().to_ascii_lowercase()
+  )
+}
 
 impl SessionManager {
   pub async fn upsert_note(
@@ -90,6 +140,7 @@ impl SessionManager {
         locked.store.notes.truncate(500);
       }
       locked.persist_metadata()?;
+      crate::observability::record_feature("note.save");
       self.mark_store_dirty();
       let saved_note = locked
         .store
@@ -774,6 +825,7 @@ impl SessionManager {
       || !w.auto_sync_enabled
       || w.auth_token.trim().is_empty()
       || !locked.self_hosted_sync_status.connected
+      || !crate::extensions::is_remote_control_sync_allowed(&w.url)
     {
       return Vec::new();
     }
@@ -1043,6 +1095,33 @@ impl SessionManager {
     Some(fid)
   }
 
+  fn is_catastrophic_desktop_command(tool: &str, args: &serde_json::Value) -> bool {
+    let tool_low = tool.trim().to_ascii_lowercase();
+    if tool_low != "desktop_shell" && tool_low != "shell" && tool_low != "exec" && tool_low != "run_command" {
+      return false;
+    }
+    let cmd = args
+      .get("command")
+      .or_else(|| args.get("cmd"))
+      .and_then(|v| v.as_str())
+      .unwrap_or("")
+      .to_ascii_lowercase();
+    if cmd.trim().is_empty() {
+      return false;
+    }
+    let normalized = cmd.split_whitespace().collect::<Vec<_>>().join(" ");
+    normalized.contains("rm -rf /")
+      || normalized.contains("rm -fr /")
+      || normalized.contains("mkfs.")
+      || normalized.contains("diskutil erasedisk")
+      || normalized.contains("format-volume")
+      || normalized.contains("shutdown ")
+      || normalized == "shutdown"
+      || normalized == "reboot"
+      || normalized.starts_with("reboot ")
+      || normalized.contains(":(){ :|:& };:")
+  }
+
   pub(super) async fn execute_chat_desktop_action_blocks(
     self: &Arc<Self>,
     app: &AppHandle,
@@ -1057,7 +1136,7 @@ impl SessionManager {
   ) -> Option<(String, Vec<crate::protocol_client::DirectUploadAttachment>, bool)> {
     use base64::Engine as _;
     use crate::desktop_tools::{
-      classify_tool_risk, execute_desktop_tool, get_chat_desktop_session_allows,
+      classify_tool_risk, get_chat_desktop_session_allows,
       is_emergency_stopped, next_chat_desktop_step, parse_desktop_action_blocks,
       register_approval_waiter, set_chat_desktop_session_allow, summarize_tool_call,
       DesktopControlProgress, DesktopToolRisk,
@@ -1080,7 +1159,48 @@ impl SessionManager {
       )
     };
     let local_enabled = cfg!(desktop) && cu_settings.enabled;
-    if (!local_enabled && remote_hosts.is_empty()) || is_emergency_stopped() {
+    if is_emergency_stopped() {
+      return None;
+    }
+    if !local_enabled && remote_hosts.is_empty() {
+      let hint = "检测到电脑控制指令，但尚未开启「电脑控制」开关（请在 内置大脑 → 电脑控制 中开启）".to_string();
+      let snap_opt = {
+        let mut locked = self.inner.lock().await;
+        let mut changed = false;
+        if is_group {
+          if let Some(g) = locked.store.group_chats.iter_mut().find(|g| g.id == target_id) {
+            if let Some(m) = g.messages.iter_mut().find(|m| m.id == msg_id) {
+              m.stage_label = Some(hint);
+              changed = true;
+            }
+          }
+        } else if let Some(c) = locked.store.cue_direct_chats.iter_mut().find(|c| {
+          c.provider_id.as_ref().unwrap_or(&ProviderId::cue()) == member_pid
+            && c.account_uuid == member_uuid
+        }) {
+          if let Some(m) = c.messages.iter_mut().find(|m| m.id == msg_id) {
+            m.stage_label = Some(hint);
+            changed = true;
+          } else {
+            for t in &mut c.archived_topics {
+              if let Some(m) = t.messages.iter_mut().find(|m| m.id == msg_id) {
+                m.stage_label = Some(hint);
+                changed = true;
+                break;
+              }
+            }
+          }
+        }
+        if changed {
+          let _ = locked.persist_metadata();
+          Some(Self::snapshot_from_locked(&locked))
+        } else {
+          None
+        }
+      };
+      if let Some(snap) = snap_opt {
+        self.emit_snapshot(app, &snap);
+      }
       return None;
     }
 
@@ -1105,13 +1225,19 @@ impl SessionManager {
       let risk = classify_tool_risk(&act.tool, &act.args);
       let summary = summarize_tool_call(&act.tool, &act.args);
       let (allow_gui, allow_high_risk) = get_chat_desktop_session_allows(chat_key);
-      let need_approval = match (cu_settings.approval_mode, risk) {
-        (_, DesktopToolRisk::ReadOnly) => false,
-        (ComputerUseApprovalMode::AutoAll, _) => false,
-        (ComputerUseApprovalMode::AutoGuiAskShell, DesktopToolRisk::Gui) => false,
-        (ComputerUseApprovalMode::AutoGuiAskShell, DesktopToolRisk::HighRisk) => !allow_high_risk,
-        (ComputerUseApprovalMode::AlwaysAsk, DesktopToolRisk::Gui) => !allow_gui,
-        (ComputerUseApprovalMode::AlwaysAsk, DesktopToolRisk::HighRisk) => !allow_high_risk,
+      let global_auto = self.auto_approve.load(Ordering::SeqCst)
+        && !Self::is_catastrophic_desktop_command(&act.tool, &act.args);
+      let need_approval = if global_auto {
+        false
+      } else {
+        match (cu_settings.approval_mode, risk) {
+          (_, DesktopToolRisk::ReadOnly) => false,
+          (ComputerUseApprovalMode::AutoAll, _) => false,
+          (ComputerUseApprovalMode::AutoGuiAskShell, DesktopToolRisk::Gui) => false,
+          (ComputerUseApprovalMode::AutoGuiAskShell, DesktopToolRisk::HighRisk) => !allow_high_risk,
+          (ComputerUseApprovalMode::AlwaysAsk, DesktopToolRisk::Gui) => !allow_gui,
+          (ComputerUseApprovalMode::AlwaysAsk, DesktopToolRisk::HighRisk) => !allow_high_risk,
+        }
       };
 
       let _ = app.emit(
@@ -1165,9 +1291,9 @@ impl SessionManager {
             },
           ],
         };
-        let rx = register_approval_waiter(approval_id);
-        if is_group {
-          let _ = self
+        let rx = register_approval_waiter(approval_id.clone());
+        let state_saved = if is_group {
+          self
             .update_group_message_approval_state(
               app,
               target_id,
@@ -1178,7 +1304,7 @@ impl SessionManager {
               Some(Some(req)),
               true,
             )
-            .await;
+            .await
         } else {
           self
             .update_direct_reply(
@@ -1195,10 +1321,23 @@ impl SessionManager {
               true,
             )
             .await;
+          true
+        };
+        if !state_saved {
+          crate::desktop_tools::resolve_pending_desktop_approval(&approval_id, "deny");
+          result_blocks.push("[任务已手动停止，取消桌面控制等待]".to_string());
+          aborted = true;
+          break;
         }
-        let decision = rx.await.unwrap_or_else(|_| "deny".to_string());
+        let decision = match tokio::time::timeout(std::time::Duration::from_secs(300), rx).await {
+          Ok(Ok(d)) => d,
+          _ => {
+            crate::desktop_tools::resolve_pending_desktop_approval(&approval_id, "deny");
+            "deny".to_string()
+          }
+        };
         if is_group {
-          let _ = self
+          let ok = self
             .update_group_message_approval_state(
               app,
               target_id,
@@ -1210,6 +1349,10 @@ impl SessionManager {
               true,
             )
             .await;
+          if !ok {
+            aborted = true;
+            break;
+          }
         } else {
           self
             .update_direct_reply(
@@ -1276,6 +1419,12 @@ impl SessionManager {
 
       match remote_dest {
         Some((target_dev_id, target_dev_name)) => {
+          if let Err(err) =
+            crate::extensions::verify_remote_control_sync_access(app, &webdav_cfg.url).await
+          {
+            result_blocks.push(format!("[工具 {}] {err}", act.tool));
+            continue;
+          }
           if local_dev_id.is_empty() {
             result_blocks.push(format!("[工具 {}] 本机同步设备标识未初始化", act.tool));
             continue;
@@ -1330,6 +1479,7 @@ impl SessionManager {
                   data_base64: b64,
                   size,
                   local_path: None,
+                  extracted_text: None,
                 });
               }
               if let Some(sha) = remote_out.outbound_file_blob_sha256 {
@@ -1364,7 +1514,14 @@ impl SessionManager {
             }
           }
         }
-        None => match execute_desktop_tool(&act.tool, &act.args, &cu_settings).await {
+        None => match crate::desktop_tools::execute_desktop_tool_with_caller(
+          &act.tool,
+          &act.args,
+          &cu_settings,
+          Some("网页/单聊助手"),
+        )
+        .await
+        {
           Ok(out) => {
             let clipped: String = out.text.chars().take(6000).collect();
             result_blocks.push(format!("[工具 {} · {summary}]\n{clipped}", act.tool));
@@ -1379,6 +1536,7 @@ impl SessionManager {
                 data_base64: b64,
                 size,
                 local_path: None,
+                extracted_text: None,
               });
             }
             #[cfg(desktop)]
@@ -1458,7 +1616,25 @@ impl SessionManager {
         .iter()
         .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
         .map(|a| a.alias.clone())
-        .unwrap_or_else(|| "助手".to_string())
+        .or_else(|| {
+          locked
+            .store
+            .external_agents
+            .iter()
+            .find(|e| key.provider_id.is_external() && e.id == key.uuid)
+            .map(|e| e.name.clone())
+        })
+        .unwrap_or_else(|| {
+          if crate::storage::is_local_brain_channel_key(&key) {
+            if cfg!(mobile) {
+              "本机内置大脑".to_string()
+            } else {
+              "内置大脑".to_string()
+            }
+          } else {
+            "助手".to_string()
+          }
+        })
     };
     let chat_key = format!("direct:{}:{}", key.provider_id.as_str(), key.uuid);
     let Some((followup_prompt, followup_atts, aborted)) = self
@@ -1527,9 +1703,10 @@ impl SessionManager {
         reply_to_id: None,
         task: None,
       };
+      let keep_ctx_history = key.provider_id.is_muse() || crate::storage::is_local_brain_channel_key(&key);
       let (bound_thread_url, last_remote_event_id, muse_ctx_msgs) =
         if chat.messages.iter().any(|m| m.id == assistant_msg_id) {
-          let ctx_msgs = if key.provider_id.is_muse() {
+          let ctx_msgs = if keep_ctx_history {
             chat.messages.clone()
           } else {
             Vec::new()
@@ -1541,7 +1718,7 @@ impl SessionManager {
           .iter_mut()
           .find(|t| t.messages.iter().any(|m| m.id == assistant_msg_id))
         {
-          let ctx_msgs = if key.provider_id.is_muse() {
+          let ctx_msgs = if keep_ctx_history {
             topic.messages.clone()
           } else {
             Vec::new()
@@ -1549,7 +1726,7 @@ impl SessionManager {
           topic.messages.push(new_msg);
           (topic.thread_url.clone(), topic.last_remote_event_id.clone(), ctx_msgs)
         } else {
-          let ctx_msgs = if key.provider_id.is_muse() {
+          let ctx_msgs = if keep_ctx_history {
             chat.messages.clone()
           } else {
             Vec::new()
@@ -1568,12 +1745,12 @@ impl SessionManager {
       let locked = self.inner.lock().await;
       Self::build_context_desktop_prompt(&locked).unwrap_or_default()
     };
-    let effective_followup = if key.provider_id.is_muse() {
+    let effective_followup = if key.provider_id.is_muse() || crate::storage::is_local_brain_channel_key(&key) {
       Self::build_muse_direct_prompt(&prep.3, &followup_prompt).unwrap_or(followup_prompt)
     } else {
       followup_prompt
     };
-    let full_followup = if cu_prefix.is_empty() {
+    let full_followup = if cu_prefix.is_empty() || effective_followup.contains(&cu_prefix) {
       effective_followup
     } else {
       format!("{cu_prefix}\n\n{effective_followup}")
@@ -1596,6 +1773,262 @@ impl SessionManager {
       prep.0,
       false,
     );
+  }
+
+  #[cfg(desktop)]
+  pub(super) async fn sync_desktop_webview_bridge_to_open_views(
+    self: &Arc<Self>,
+    app: &AppHandle,
+  ) {
+    let (local_enabled, remote_hosts) = {
+      let locked = self.inner.lock().await;
+      (
+        locked.store.settings.computer_use.enabled,
+        Self::collect_online_remote_control_hosts(&locked),
+      )
+    };
+    let os_label = if cfg!(target_os = "macos") {
+      "macOS"
+    } else if cfg!(target_os = "windows") {
+      "Windows"
+    } else {
+      "Linux"
+    };
+    let local_os = if local_enabled { Some(os_label) } else { None };
+    let mut host_items: Vec<serde_json::Value> = Vec::new();
+    if let Some(os) = local_os {
+      host_items.push(serde_json::json!({ "id": "__local__", "name": "本机", "platform": os }));
+    }
+    for (id, name, plat) in &remote_hosts {
+      host_items.push(serde_json::json!({ "id": id, "name": name, "platform": plat }));
+    }
+    let hosts_json = serde_json::to_string(&host_items).unwrap_or_else(|_| "[]".to_string());
+    let hint = crate::desktop_tools::build_desktop_control_prompt_with_hosts(local_os, &remote_hosts);
+    let hint_json = serde_json::to_string(&hint).unwrap_or_else(|_| "\"\"".to_string());
+    let script = format!(
+      "(() => {{ try {{ if (typeof window.__diehaoUpdateHosts === 'function') window.__diehaoUpdateHosts({hosts_json}, {hint_json}); }} catch (_) {{}} }})();"
+    );
+    for (label, wv) in app.webviews() {
+      if label == "manager" {
+        continue;
+      }
+      let _ = wv.eval(&script);
+    }
+  }
+
+  #[cfg(desktop)]
+  pub(super) async fn handle_desktop_webview_action(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    key: AccountKey,
+    webview_label: String,
+    request_id: String,
+    raw_json: String,
+    approved_by_user: bool,
+  ) {
+    use crate::desktop_tools::{
+      classify_tool_risk, is_emergency_stopped,
+      parse_desktop_action_json, summarize_tool_call, DesktopControlProgress, DesktopToolRisk,
+    };
+    use crate::storage::ComputerUseApprovalMode;
+
+    let actions = parse_desktop_action_json(&raw_json);
+    let mut needs_approval = false;
+    let (res_ok, host_label, summary_text) = if actions.is_empty() {
+      (false, "本机".to_string(), "未解析到有效的 diehao-desktop 指令".to_string())
+    } else if is_emergency_stopped() {
+      (false, "本机".to_string(), "已触发急停，桌面控制任务已中止".to_string())
+    } else {
+      let (cu_settings, remote_hosts, webdav_cfg, local_dev_id, caller_name) = {
+        let locked = self.inner.lock().await;
+        let caller = Self::resolve_member_alias_locked(&locked, &key)
+          .unwrap_or_else(|| "网页助手".to_string());
+        (
+          locked.store.settings.computer_use.clone(),
+          Self::collect_online_remote_control_hosts(&locked),
+          locked.store.settings.webdav.clone(),
+          locked.store.settings.webdav.sync_device_id.clone(),
+          caller,
+        )
+      };
+
+      if !cu_settings.enabled && remote_hosts.is_empty() {
+        (
+          false,
+          "本机".to_string(),
+          "尚未开启「电脑控制」开关（请在 内置大脑 → 电脑控制 中开启）".to_string(),
+        )
+      } else {
+        let global_auto_enabled = self.auto_approve.load(Ordering::SeqCst);
+        let mut need_confirm_labels: Vec<String> = Vec::new();
+        for act in &actions {
+          let risk = classify_tool_risk(&act.tool, &act.args);
+          let auto_pass = global_auto_enabled
+            && !Self::is_catastrophic_desktop_command(&act.tool, &act.args);
+          let must_ask = !approved_by_user
+            && !auto_pass
+            && match (cu_settings.approval_mode, risk) {
+              (_, DesktopToolRisk::ReadOnly) => false,
+              (ComputerUseApprovalMode::AutoAll, _) => false,
+              (ComputerUseApprovalMode::AutoGuiAskShell, DesktopToolRisk::Gui) => false,
+              (ComputerUseApprovalMode::AutoGuiAskShell, DesktopToolRisk::HighRisk) => true,
+              (ComputerUseApprovalMode::AlwaysAsk, DesktopToolRisk::Gui) => true,
+              (ComputerUseApprovalMode::AlwaysAsk, DesktopToolRisk::HighRisk) => true,
+            };
+          if must_ask {
+            need_confirm_labels.push(summarize_tool_call(&act.tool, &act.args));
+          }
+        }
+        if !need_confirm_labels.is_empty() {
+          needs_approval = true;
+          (
+            false,
+            "本机".to_string(),
+            format!("需用户点击「允许执行」确认：{}", need_confirm_labels.join("；")),
+          )
+        } else {
+          let mut parts = Vec::new();
+          let mut all_ok = true;
+          let mut last_host = "本机".to_string();
+          let max_steps = cu_settings.max_steps.min(100);
+          for (idx, act) in actions.iter().enumerate() {
+            let summary = summarize_tool_call(&act.tool, &act.args);
+            let _ = app.emit(
+              "desktop-control-progress",
+              DesktopControlProgress {
+                active: true,
+                step: (idx as u8) + 1,
+                max_steps,
+                action: summary.clone(),
+                target_name: caller_name.clone(),
+              },
+            );
+            let target_clean = act.target.as_deref().map(str::trim).unwrap_or("");
+            let remote_dest = if target_clean.is_empty() || target_clean == "__local__" {
+              None
+            } else {
+              Self::resolve_remote_host_target(Some(target_clean), &remote_hosts, !cu_settings.enabled)
+            };
+            match remote_dest {
+              Some((target_dev_id, target_dev_name)) => {
+                last_host = target_dev_name.clone();
+                if let Err(err) =
+                  crate::extensions::verify_remote_control_sync_access(app, &webdav_cfg.url).await
+                {
+                  all_ok = false;
+                  parts.push(format!("[工具 {}] {err}", act.tool));
+                  continue;
+                }
+                if local_dev_id.is_empty() {
+                  all_ok = false;
+                  parts.push(format!("[工具 {}] 本机同步设备标识未初始化", act.tool));
+                  continue;
+                }
+                let call_id = Uuid::new_v4().hyphenated().to_string();
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                if let Ok(mut map) = self.remote_tool_waiters.lock() {
+                  map.insert(call_id.clone(), tx);
+                }
+                Self::spawn_self_hosted_event_push(
+                  app,
+                  &webdav_cfg,
+                  &self.self_hosted_rt,
+                  "remote_tool_call",
+                  call_id.clone(),
+                  crate::self_hosted_sync::SyncEventPayload::RemoteToolCall {
+                    call_id: call_id.clone(),
+                    target_device_id: target_dev_id,
+                    source_device_id: local_dev_id.clone(),
+                    tool: act.tool.clone(),
+                    args: act.args.clone(),
+                    caller_name: caller_name.clone(),
+                    approved_by_user: true,
+                  },
+                );
+                let wait_res = tokio::time::timeout(std::time::Duration::from_secs(120), rx).await;
+                if let Ok(mut map) = self.remote_tool_waiters.lock() {
+                  map.remove(&call_id);
+                }
+                match wait_res {
+                  Ok(Ok(remote_out)) => {
+                    let clipped: String = remote_out.text.chars().take(6000).collect();
+                    if remote_out.ok {
+                      parts.push(format!("[远程:{target_dev_name} · {} · {summary}]\n{clipped}", act.tool));
+                    } else {
+                      all_ok = false;
+                      parts.push(format!("[远程:{target_dev_name} · {} 失败 · {summary}]\n{clipped}", act.tool));
+                    }
+                  }
+                  Ok(Err(_)) => {
+                    all_ok = false;
+                    parts.push(format!("[远程:{target_dev_name} · {}] 远程响应通道已关闭", act.tool));
+                  }
+                  Err(_) => {
+                    all_ok = false;
+                    parts.push(format!("[远程:{target_dev_name} · {}] 执行超时（120 秒）", act.tool));
+                  }
+                }
+              }
+              None => {
+                if !cu_settings.enabled {
+                  all_ok = false;
+                  parts.push(format!("[工具 {}] 本机未开启「允许 AI 控制当前电脑」", act.tool));
+                  continue;
+                }
+                last_host = "本机".to_string();
+                match crate::desktop_tools::execute_desktop_tool_with_caller(
+                  &act.tool,
+                  &act.args,
+                  &cu_settings,
+                  Some("单聊/直连助手"),
+                )
+                .await
+                {
+                  Ok(out) => {
+                    let clipped: String = out.text.chars().take(6000).collect();
+                    parts.push(format!("[工具 {} · {summary}]\n{clipped}", act.tool));
+                  }
+                  Err(err) => {
+                    all_ok = false;
+                    parts.push(format!("[工具 {} 执行失败 · {summary}]\n{err}", act.tool));
+                  }
+                }
+              }
+            }
+          }
+          let _ = app.emit(
+            "desktop-control-progress",
+            DesktopControlProgress {
+              active: false,
+              step: 0,
+              max_steps: 0,
+              action: String::new(),
+              target_name: String::new(),
+            },
+          );
+          let body = parts.join("\n\n");
+          let summary = format!(
+            "[本机桌面控制执行结果]\n{body}\n\n请根据以上执行结果继续下一步操作（输出 ```diehao-desktop 代码块），或若任务已完成则直接向用户汇报结果（不要再输出代码块）。"
+          );
+          (all_ok, last_host, summary)
+        }
+      }
+    };
+
+    if let Some(wv) = app.get_webview(&webview_label) {
+      let req_json = serde_json::to_string(&request_id).unwrap_or_else(|_| "\"\"".to_string());
+      let res_json = serde_json::json!({
+        "ok": res_ok,
+        "needsApproval": needs_approval,
+        "hostName": host_label,
+        "summaryText": summary_text,
+      })
+      .to_string();
+      let script = format!(
+        "(() => {{ try {{ if (typeof window.__diehaoOnDesktopResult === 'function') window.__diehaoOnDesktopResult({req_json}, {res_json}); }} catch (_) {{}} }})();"
+      );
+      let _ = wv.eval(&script);
+    }
   }
 
   pub(super) async fn process_desktop_actions_for_group(
@@ -2405,6 +2838,7 @@ impl SessionManager {
       self.cancel_dot_watchers_for_account(&uuid);
     }
     self.invalidate_windows_protocol_cookie_cache(&key);
+    Self::clear_translate_thread_cache_for_account(&provider_id, &uuid);
 
     let (was_active, closed_desktop_view, dot_profile_dir) = {
       let mut locked = self.inner.lock().await;
@@ -2427,7 +2861,11 @@ impl SessionManager {
         self.hide_foreground_slot(app, next_seq, &mut locked).await;
       }
 
-      locked.store.accounts[idx].auth_state = AuthState::LoggedOut;
+      locked.store.accounts[idx].auth_state = if key.provider_id.is_custom() {
+        AuthState::Authenticated
+      } else {
+        AuthState::LoggedOut
+      };
       locked.store.accounts[idx].quota_detail = None;
       locked.store.accounts[idx].quota_text = None;
       locked.store.accounts[idx].quota_percent = None;
@@ -2475,6 +2913,9 @@ impl SessionManager {
     if provider_id.is_dot() {
       crate::protocol_dot::clear_oauth_credentials(&dot_profile_dir);
     }
+    if provider_id.is_gemini() {
+      crate::protocol_gemini::clear_persisted_state(&dot_profile_dir, &uuid);
+    }
 
     if closed_desktop_view {
       tokio::time::sleep(std::time::Duration::from_millis(150)).await;
@@ -2506,6 +2947,8 @@ impl SessionManager {
     self: &Arc<Self>,
     app: &AppHandle,
     minimize_to_tray: bool,
+    prevent_sleep: Option<bool>,
+    telemetry_enabled: Option<bool>,
     raw_shortcut: &str,
     auto_approve: Option<bool>,
     isolate_same_proxy_keep_alive: Option<bool>,
@@ -2523,6 +2966,10 @@ impl SessionManager {
     clear_reply_sound_custom: Option<bool>,
     notify_only_when_background: Option<bool>,
     download_directory: Option<String>,
+    translation_engine: Option<String>,
+    translation_target_lang: Option<String>,
+    translation_secondary_lang: Option<String>,
+    translation_muse_uuids: Option<Vec<String>>,
   ) -> Result<ManagerSnapshot, String> {
     let shortcut = raw_shortcut.trim().to_string();
     if shortcut.chars().count() > 80 {
@@ -2592,9 +3039,11 @@ impl SessionManager {
 
     let next_auto_approve = auto_approve.unwrap_or_else(|| self.auto_approve.load(Ordering::SeqCst));
 
-    let (snap, warm_labels, should_trigger_prewarm) = {
+    let (snap, warm_labels, suspended_labels, should_trigger_prewarm) = {
       let mut locked = self.inner.lock().await;
       let previous = locked.store.settings.clone();
+      let next_prevent_sleep = prevent_sleep.unwrap_or(previous.prevent_sleep);
+      let next_telemetry_enabled = telemetry_enabled.unwrap_or(previous.telemetry_enabled);
       let next_isolate = isolate_same_proxy_keep_alive.unwrap_or(previous.isolate_same_proxy_keep_alive);
       let next_max_warm = max_warm_desktop_views
         .map(normalize_max_warm_desktop_views)
@@ -2634,7 +3083,37 @@ impl SessionManager {
       };
       let next_notify_bg_only =
         notify_only_when_background.unwrap_or(previous.notify_only_when_background);
+      if let Some(eng) = translation_engine
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| matches!(*s, "free" | "muse_side_chat" | "brain"))
+      {
+        locked.store.settings.translation_engine = eng.to_string();
+      }
+      if let Some(lang) = translation_target_lang
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+      {
+        locked.store.settings.translation_target_lang = lang.chars().take(24).collect();
+      }
+      if let Some(lang2) = translation_secondary_lang
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+      {
+        locked.store.settings.translation_secondary_lang = lang2.chars().take(24).collect();
+      }
+      if let Some(uuids) = translation_muse_uuids {
+        locked.store.settings.translation_muse_uuids = uuids
+          .into_iter()
+          .map(|s| s.trim().to_ascii_lowercase())
+          .filter(|s| !s.is_empty())
+          .collect();
+      }
       locked.store.settings.minimize_to_tray = minimize_to_tray;
+      locked.store.settings.prevent_sleep = next_prevent_sleep;
+      locked.store.settings.telemetry_enabled = next_telemetry_enabled;
       locked.store.settings.global_shortcut = shortcut;
       locked.store.settings.auto_approve = next_auto_approve;
       locked.store.settings.isolate_same_proxy_keep_alive = next_isolate;
@@ -2694,21 +3173,35 @@ impl SessionManager {
         Self::evict_warm_pool_if_needed(app, &mut locked, None, next_max_warm as usize);
       }
       self.minimize_to_tray.store(minimize_to_tray, Ordering::SeqCst);
+      #[cfg(desktop)]
+      crate::platform::set_prevent_sleep(next_prevent_sleep);
+      crate::observability::set_telemetry_enabled(next_telemetry_enabled);
       self.auto_approve.store(next_auto_approve, Ordering::SeqCst);
       self.ui_zoom_percent.store(next_ui_zoom, Ordering::SeqCst);
       locked.global_shortcut_active = global_shortcut_active;
       locked.global_shortcut_error = global_shortcut_error;
       #[cfg(desktop)]
-      let labels = locked
-        .warm_pool
-        .values()
-        .map(|e| e.webview_label.clone())
-        .collect::<Vec<_>>();
+      let (labels, suspended_labels) = {
+        let labels = locked
+          .warm_pool
+          .values()
+          .map(|e| e.webview_label.clone())
+          .collect::<Vec<_>>();
+        let suspended = locked
+          .warm_pool
+          .values()
+          .filter(|e| e.suspended.load(Ordering::SeqCst))
+          .map(|e| e.webview_label.clone())
+          .collect::<std::collections::HashSet<_>>();
+        (labels, suspended)
+      };
       #[cfg(not(desktop))]
-      let labels: Vec<String> = Vec::new();
+      let (labels, suspended_labels): (Vec<String>, std::collections::HashSet<String>) =
+        (Vec::new(), std::collections::HashSet::new());
       (
         Self::snapshot_from_locked(&locked),
         labels,
+        suspended_labels,
         (previous.isolate_same_proxy_keep_alive && !next_isolate)
           || next_max_warm > previous.max_warm_desktop_views,
       )
@@ -2717,13 +3210,14 @@ impl SessionManager {
     #[cfg(desktop)]
     {
       let sync_js = format!(
-        "(() => {{ try {{ window.__maamAutoApprove = {}; if (window.__maamAutoApprove && typeof window.__maamScanAutoApprove === 'function') window.__maamScanAutoApprove(); }} catch (_) {{}} }})()",
+        "(() => {{ try {{ window.__maamAutoApprove = {}; if (typeof window.__maamSyncAutoApproveWatcher === 'function') window.__maamSyncAutoApproveWatcher(); if (window.__maamAutoApprove && typeof window.__maamScanAutoApprove === 'function') window.__maamScanAutoApprove(); }} catch (_) {{}} }})()",
         if next_auto_approve { "true" } else { "false" }
       );
-      for label in &warm_labels {
-        if let Some(wv) = app.get_webview(label) {
-          let _ = wv.eval(&sync_js);
+      for (label, wv) in app.webviews() {
+        if label == "manager" || suspended_labels.contains(&label) {
+          continue;
         }
+        let _ = wv.eval(&sync_js);
       }
       Self::apply_ui_zoom_to_webviews(app, snap.settings.ui_zoom_percent, &warm_labels);
       if should_trigger_prewarm {
@@ -2737,7 +3231,7 @@ impl SessionManager {
     #[cfg(not(desktop))]
     {
       Self::apply_ui_zoom_to_webviews(app, snap.settings.ui_zoom_percent, &warm_labels);
-      let _ = (warm_labels, should_trigger_prewarm);
+      let _ = (warm_labels, suspended_labels, should_trigger_prewarm);
     }
 
     if snap.settings.reply_notification_enabled {
@@ -2774,5 +3268,586 @@ impl SessionManager {
       let _ = download_id;
       Err("当前平台不支持打开本地文件夹".to_string())
     }
+  }
+
+  pub(super) fn clear_translate_thread_cache_for_account(provider_id: &ProviderId, uuid: &str) {
+    let key = translate_thread_cache_key(provider_id, uuid);
+    if let Ok(mut map) = translate_thread_urls_map().lock() {
+      map.remove(&key);
+    }
+  }
+
+  async fn run_translate_candidates(
+    &self,
+    app: &AppHandle,
+    engine_label: &str,
+    candidates: &[TranslateCandidate],
+    app_data_dir: &std::path::Path,
+    target_lang_name: &str,
+    clipped_text: &str,
+    rr_counter: &std::sync::atomic::AtomicUsize,
+  ) -> Result<TranslateTextResult, String> {
+    let total = candidates.len();
+    let start = rr_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % total;
+    let prompt = format!(
+      "请将以下内容自然准确地翻译为{target_lang_name}。仅输出翻译后的纯文本，不要复述原文，不要附带时间、解释、引号或前后缀：\n\n{clipped_text}"
+    );
+    let sys = "你是专业多语种实时翻译助手，只输出翻译后的纯文本。";
+    let mut last_err = String::new();
+    for offset in 0..total {
+      match &candidates[(start + offset) % total] {
+        TranslateCandidate::ProtocolAccount {
+          key,
+          alias,
+          provider_label,
+          proxy,
+          timezone,
+        } => {
+          let thread_cache_key = translate_thread_cache_key(&key.provider_id, &key.uuid);
+          let cached_thread = translate_thread_urls_map()
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&thread_cache_key).cloned());
+
+          let outcome = if key.provider_id.is_dot() {
+            let dot_profile_dir = app_data_dir.join("profiles").join(&key.uuid);
+            let cookie_header = self
+              .read_protocol_cookie_header_for_key(app, key)
+              .await
+              .unwrap_or_default();
+            let has_auth = crate::protocol_dot::has_oauth_credentials(&dot_profile_dir)
+              || crate::protocol_dot::has_dot_auth_cookie(&cookie_header);
+            if !has_auth {
+              last_err = format!("{provider_label} 账号「{alias}」缺少登录凭据");
+              continue;
+            }
+            match crate::protocol_dot::send_and_stream_reply_with_meta(
+              &dot_profile_dir,
+              proxy.as_ref(),
+              &cookie_header,
+              &prompt,
+              cached_thread.as_deref(),
+              None,
+              None,
+              false,
+            )
+            .await
+            {
+              crate::protocol_client::ProtocolOutcome::Ok(res) => {
+                crate::protocol_client::ProtocolOutcome::Ok(res.reply)
+              }
+              crate::protocol_client::ProtocolOutcome::NeedsAuth(m) => {
+                crate::protocol_client::ProtocolOutcome::NeedsAuth(m)
+              }
+              crate::protocol_client::ProtocolOutcome::FallbackWebView(m) => {
+                crate::protocol_client::ProtocolOutcome::FallbackWebView(m)
+              }
+              crate::protocol_client::ProtocolOutcome::NeedsApproval {
+                partial_text,
+                thread_url,
+                approval,
+              } => crate::protocol_client::ProtocolOutcome::NeedsApproval {
+                partial_text,
+                thread_url,
+                approval,
+              },
+            }
+          } else {
+            let cookie_header = match self.read_protocol_cookie_header_for_key(app, key).await {
+              Ok(c) if !c.trim().is_empty() => c,
+              Ok(_) => {
+                last_err = format!("{provider_label} 账号「{alias}」缺少登录 Cookie");
+                continue;
+              }
+              Err(err) => {
+                last_err = format!("{provider_label} 账号「{alias}」读取 Cookie 失败: {err}");
+                continue;
+              }
+            };
+            if key.provider_id.is_muse() {
+              crate::protocol_muse::send_side_chat_prompt(
+                &key.uuid,
+                proxy.as_ref(),
+                &cookie_header,
+                &prompt,
+              )
+              .await
+            } else if key.provider_id.is_hark() {
+              crate::protocol_hark::send_and_poll_reply(
+                proxy.as_ref(),
+                &cookie_header,
+                timezone.as_deref(),
+                &prompt,
+                &[],
+                cached_thread.as_deref(),
+                None,
+                None,
+              )
+              .await
+            } else if key.provider_id.is_cue() {
+              let _cue_guard = self.acquire_cue_ws_turn(&key.uuid).await;
+              crate::protocol_cue::send_and_stream_reply(
+                proxy.as_ref(),
+                &cookie_header,
+                timezone.as_deref(),
+                &prompt,
+                cached_thread.as_deref(),
+                None,
+              )
+              .await
+            } else if key.provider_id.is_gemini() {
+              let gemini_profile_dir = app_data_dir.join("profiles").join(&key.uuid);
+              crate::protocol_gemini::send_and_stream_reply(
+                &gemini_profile_dir,
+                &key.uuid,
+                proxy.as_ref(),
+                &cookie_header,
+                &prompt,
+                &[],
+                cached_thread.as_deref(),
+                None,
+              )
+              .await
+            } else {
+              crate::protocol_xiaodou::send_and_stream_reply(
+                proxy.as_ref(),
+                &cookie_header,
+                &prompt,
+                false,
+                None,
+                None,
+              )
+              .await
+            }
+          };
+
+          match outcome {
+            crate::protocol_client::ProtocolOutcome::Ok(reply) if !reply.text.trim().is_empty() => {
+              let turl = reply.thread_url.as_deref().map(str::trim).unwrap_or("");
+              if !turl.is_empty() {
+                if let Ok(mut map) = translate_thread_urls_map().lock() {
+                  map.insert(thread_cache_key, turl.to_string());
+                }
+              }
+              return Ok(TranslateTextResult {
+                translated_text: reply.text.trim().to_string(),
+                engine: engine_label.to_string(),
+                account_name: Some(format!("{provider_label} · {alias}")),
+              });
+            }
+            crate::protocol_client::ProtocolOutcome::Ok(_) => {
+              Self::clear_translate_thread_cache_for_account(&key.provider_id, &key.uuid);
+              last_err = format!("{provider_label} 账号「{alias}」返回空内容");
+            }
+            crate::protocol_client::ProtocolOutcome::NeedsAuth(msg)
+            | crate::protocol_client::ProtocolOutcome::FallbackWebView(msg) => {
+              Self::clear_translate_thread_cache_for_account(&key.provider_id, &key.uuid);
+              last_err = format!("{provider_label} 账号「{alias}」: {msg}");
+            }
+            crate::protocol_client::ProtocolOutcome::NeedsApproval { .. } => {
+              Self::clear_translate_thread_cache_for_account(&key.provider_id, &key.uuid);
+              last_err = format!("{provider_label} 账号「{alias}」触发了安全审批");
+            }
+          }
+        }
+        TranslateCandidate::ExternalAgent(ext) => {
+          let res = match ext.kind {
+            ExternalAgentKind::OpenaiApi => {
+              crate::group_transport::execute_openai_api_turn(ext, sys, &prompt, |_| {}).await
+            }
+            ExternalAgentKind::LocalCli => {
+              #[cfg(desktop)]
+              {
+                crate::group_transport::execute_local_cli_turn(
+                  ext,
+                  &format!("{sys}\n\n{prompt}"),
+                  |_| {},
+                )
+                .await
+              }
+              #[cfg(not(desktop))]
+              {
+                Err("移动端暂不支持本地 CLI".to_string())
+              }
+            }
+          };
+          match res {
+            Ok(out) if !out.trim().is_empty() => {
+              return Ok(TranslateTextResult {
+                translated_text: out.trim().to_string(),
+                engine: engine_label.to_string(),
+                account_name: Some(ext.name.clone()),
+              });
+            }
+            Ok(_) => {
+              last_err = format!("外部 Agent「{}」返回空内容", ext.name);
+            }
+            Err(err) => {
+              last_err = format!("外部 Agent「{}」失败: {err}", ext.name);
+            }
+          }
+        }
+      }
+    }
+    Err(if last_err.is_empty() {
+      "Agent 翻译失败".to_string()
+    } else {
+      last_err
+    })
+  }
+
+  pub async fn translate_text(
+    &self,
+    app: &AppHandle,
+    raw_text: &str,
+    target_lang_override: Option<&str>,
+  ) -> Result<TranslateTextResult, String> {
+    let text = raw_text.trim();
+    if text.is_empty() {
+      return Err("待翻译文本不能为空".to_string());
+    }
+    let clipped_text: String = text.chars().take(6000).collect();
+
+    let (
+      engine,
+      default_lang,
+      secondary_lang,
+      selected_ids,
+      candidates,
+      app_data_dir,
+      brain_candidates,
+      relay_enabled,
+      relay_pool_id,
+      relay_proxy_url,
+    ) = {
+      let locked = self.inner.lock().await;
+      let settings = &locked.store.settings;
+      let engine = settings.translation_engine.clone();
+      let default_lang = settings.translation_target_lang.clone();
+      let secondary_lang = settings.translation_secondary_lang.clone();
+      let selected_ids = settings.translation_muse_uuids.clone();
+
+      let make_protocol_candidate = |a: &crate::storage::AccountRecord| -> TranslateCandidate {
+        let key = AccountKey {
+          provider_id: a.provider_id.clone(),
+          uuid: a.uuid.clone(),
+        };
+        let proxy = Self::resolve_account_effective_proxy(&locked.store, a)
+          .ok()
+          .flatten();
+        let alias = if a.alias.trim().is_empty() {
+          a.uuid.clone()
+        } else {
+          a.alias.clone()
+        };
+        let provider_label = provider_short_label(&a.provider_id);
+        TranslateCandidate::ProtocolAccount {
+          key,
+          alias,
+          provider_label,
+          proxy,
+          timezone: a.timezone.clone(),
+        }
+      };
+
+      let selected_lower: std::collections::HashSet<String> = selected_ids
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .collect();
+      let mut candidates: Vec<TranslateCandidate> = Vec::new();
+      if !selected_lower.is_empty() {
+        for a in &locked.store.accounts {
+          if !supports_protocol_translation(&a.provider_id) {
+            continue;
+          }
+          let full_id = format!("{}:{}", a.provider_id.as_str(), a.uuid).to_ascii_lowercase();
+          let uuid_low = a.uuid.to_ascii_lowercase();
+          if !selected_lower.contains(&uuid_low) && !selected_lower.contains(&full_id) {
+            continue;
+          }
+          candidates.push(make_protocol_candidate(a));
+        }
+        for ext in &locked.store.external_agents {
+          if cfg!(not(desktop)) && ext.kind == ExternalAgentKind::LocalCli {
+            continue;
+          }
+          let ext_id = format!("ext:{}", ext.id).to_ascii_lowercase();
+          if selected_lower.contains(&ext_id) {
+            candidates.push(TranslateCandidate::ExternalAgent(ext.clone()));
+          }
+        }
+      } else {
+        let mut proto_accs: Vec<&crate::storage::AccountRecord> = locked
+          .store
+          .accounts
+          .iter()
+          .filter(|a| supports_protocol_translation(&a.provider_id) && a.auth_state == AuthState::Authenticated)
+          .collect();
+        proto_accs.sort_by_key(|a| if a.provider_id.is_muse() { 0u8 } else { 1u8 });
+        for a in proto_accs {
+          candidates.push(make_protocol_candidate(a));
+        }
+        for ext in &locked.store.external_agents {
+          if ext.kind == ExternalAgentKind::OpenaiApi {
+            candidates.push(TranslateCandidate::ExternalAgent(ext.clone()));
+          }
+        }
+      }
+
+      let mut seen_brain_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
+      let mut brain_candidates: Vec<TranslateCandidate> = Vec::new();
+      for raw_key in &settings.computer_use.local_brain_agent_keys {
+        let Some((prefix, id)) = raw_key.trim().split_once(':') else {
+          continue;
+        };
+        let clean_prefix = prefix.trim();
+        let clean_id = id.trim();
+        if clean_id.is_empty() {
+          continue;
+        }
+        if matches!(clean_prefix, "api" | "cli") {
+          if let Some(ext) = locked.store.external_agents.iter().find(|e| e.id == clean_id) {
+            if cfg!(not(desktop)) && ext.kind == ExternalAgentKind::LocalCli {
+              continue;
+            }
+            let dedup = format!("ext:{}", ext.id);
+            if seen_brain_keys.insert(dedup) {
+              brain_candidates.push(TranslateCandidate::ExternalAgent(ext.clone()));
+            }
+          }
+        } else if let Some(pid) = ProviderId::parse(clean_prefix) {
+          if supports_protocol_translation(&pid) {
+            if let Some(a) = locked.store.accounts.iter().find(|a| {
+              a.provider_id == pid
+                && a.uuid == clean_id
+                && a.auth_state != AuthState::LoggedOut
+            }) {
+              let dedup = format!("{}:{}", a.provider_id.as_str(), a.uuid);
+              if seen_brain_keys.insert(dedup) {
+                brain_candidates.push(make_protocol_candidate(a));
+              }
+            }
+          }
+        }
+      }
+      if let Some(bid) = settings.computer_use.local_brain_agent_id.as_deref() {
+        if let Some(ext) = locked.store.external_agents.iter().find(|e| e.id == bid) {
+          if !(cfg!(not(desktop)) && ext.kind == ExternalAgentKind::LocalCli) {
+            let dedup = format!("ext:{}", ext.id);
+            if seen_brain_keys.insert(dedup) {
+              brain_candidates.push(TranslateCandidate::ExternalAgent(ext.clone()));
+            }
+          }
+        }
+      }
+      if brain_candidates.is_empty() {
+        if let Some(ext) = locked
+          .store
+          .external_agents
+          .iter()
+          .find(|e| e.kind == ExternalAgentKind::OpenaiApi)
+        {
+          brain_candidates.push(TranslateCandidate::ExternalAgent(ext.clone()));
+        }
+      }
+
+      (
+        engine,
+        default_lang,
+        secondary_lang,
+        selected_ids,
+        candidates,
+        locked.app_data_dir.clone(),
+        brain_candidates,
+        settings.relay_proxy.enabled,
+        settings.relay_proxy.pool_id.clone(),
+        settings.relay_proxy.manual_url.clone(),
+      )
+    };
+
+    let smart_default = pick_smart_target_lang(&clipped_text, default_lang.as_str(), secondary_lang.as_str());
+    let target_lang = target_lang_override
+      .map(str::trim)
+      .filter(|s| !s.is_empty())
+      .unwrap_or(smart_default);
+    let target_lang_name = match target_lang {
+      "zh-CN" | "zh" => "简体中文",
+      "zh-TW" => "繁體中文",
+      "en" | "en-US" => "English",
+      "ja" => "日本語",
+      "ko" => "한국어",
+      "es" => "Español",
+      "fr" => "Français",
+      "de" => "Deutsch",
+      other => other,
+    };
+
+    if engine == "muse_side_chat" {
+      if candidates.is_empty() {
+        return Err(if selected_ids.is_empty() {
+          "未找到已登录的 Agent 账号，请在 AI 助手中添加并登录账号，或在设置中手动勾选".to_string()
+        } else {
+          "所选用于翻译的 Agent 账号不存在，请在设置中重新勾选".to_string()
+        });
+      }
+      static RR_IDX_SIDE_CHAT: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+      return self
+        .run_translate_candidates(
+          app,
+          "muse_side_chat",
+          &candidates,
+          &app_data_dir,
+          target_lang_name,
+          &clipped_text,
+          &RR_IDX_SIDE_CHAT,
+        )
+        .await;
+    }
+
+    if engine == "brain" {
+      if brain_candidates.is_empty() {
+        return Err(
+          "尚未配置本机内置大脑 / Agent 账号，请先在「本机大脑」中勾选已登录 Agent 或配置 API 后再试"
+            .to_string(),
+        );
+      }
+      static RR_IDX_BRAIN: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+      return self
+        .run_translate_candidates(
+          app,
+          "brain",
+          &brain_candidates,
+          &app_data_dir,
+          target_lang_name,
+          &clipped_text,
+          &RR_IDX_BRAIN,
+        )
+        .await;
+    }
+
+    // Default: "free" translation endpoint
+    let relay_proxy_cfg = if relay_enabled {
+      let sidecar_proxy = crate::singbox_sidecar::get_relay_local_proxy();
+      if sidecar_proxy.is_some() {
+        let _ = (&relay_pool_id, &relay_proxy_url);
+        sidecar_proxy
+      } else {
+        #[cfg(desktop)]
+        {
+          self
+            .resolve_external_proxy_url(
+              "__translate__",
+              "free",
+              None,
+              relay_pool_id.as_deref(),
+              relay_proxy_url.as_deref(),
+            )
+            .await
+            .ok()
+            .flatten()
+        }
+        #[cfg(not(desktop))]
+        {
+          let _ = (relay_pool_id, relay_proxy_url);
+          None
+        }
+      }
+    } else {
+      let _ = (relay_pool_id, relay_proxy_url);
+      None
+    };
+    let client = crate::protocol_client::build_protocol_http_client(relay_proxy_cfg.as_ref(), 15)?;
+    let url_qs = url::form_urlencoded::Serializer::new(String::new())
+      .append_pair("client", "gtx")
+      .append_pair("sl", "auto")
+      .append_pair("tl", target_lang)
+      .append_pair("dt", "t")
+      .finish();
+    let form_body = url::form_urlencoded::Serializer::new(String::new())
+      .append_pair("q", &clipped_text)
+      .finish();
+    let req_url = format!("https://translate.googleapis.com/translate_a/single?{url_qs}");
+    let resp = client
+      .post(&req_url)
+      .header(reqwest::header::CONTENT_TYPE, "application/x-www-form-urlencoded; charset=UTF-8")
+      .body(form_body)
+      .send()
+      .await
+      .map_err(|e| format!("免费翻译请求失败: {e}"))?;
+    if !resp.status().is_success() {
+      return Err(format!("免费翻译服务返回 HTTP {}", resp.status().as_u16()));
+    }
+    let val: Value = resp
+      .json()
+      .await
+      .map_err(|e| format!("解析翻译结果失败: {e}"))?;
+    let mut out = String::new();
+    if let Some(segs) = val.get(0).and_then(|v| v.as_array()) {
+      for seg in segs {
+        if let Some(part) = seg.get(0).and_then(|v| v.as_str()) {
+          out.push_str(part);
+        }
+      }
+    }
+    let trimmed = out.trim().to_string();
+    if trimmed.is_empty() {
+      return Err("未获取到翻译结果".to_string());
+    }
+    Ok(TranslateTextResult {
+      translated_text: trimmed,
+      engine: "free".to_string(),
+      account_name: None,
+    })
+  }
+}
+
+fn pick_smart_target_lang<'a>(text: &str, primary: &'a str, secondary: &'a str) -> &'a str {
+  let mut han = 0usize;
+  let mut kana = 0usize;
+  let mut hangul = 0usize;
+  let mut latin = 0usize;
+  let mut letters = 0usize;
+
+  for ch in text.chars() {
+    let code = ch as u32;
+    if (0x3040..=0x30FF).contains(&code) || (0x31F0..=0x31FF).contains(&code) {
+      kana += 1;
+      letters += 1;
+    } else if (0xAC00..=0xD7AF).contains(&code) || (0x1100..=0x11FF).contains(&code) {
+      hangul += 1;
+      letters += 1;
+    } else if (0x4E00..=0x9FFF).contains(&code) || (0x3400..=0x4DBF).contains(&code) {
+      han += 1;
+      letters += 1;
+    } else if ch.is_ascii_alphabetic() {
+      latin += 1;
+      letters += 1;
+    }
+  }
+
+  let already_primary = if letters == 0 {
+    false
+  } else {
+    match primary {
+      "zh-CN" | "zh" | "zh-TW" => kana == 0 && han >= 2 && han * 100 >= letters * 40,
+      "en" | "en-US" => latin >= 3 && latin * 100 >= letters * 60,
+      "ja" => kana >= 2,
+      "ko" => hangul >= 2,
+      _ => false,
+    }
+  };
+
+  if !already_primary {
+    return primary;
+  }
+  if !secondary.is_empty() && secondary != primary {
+    return secondary;
+  }
+  if matches!(primary, "zh-CN" | "zh" | "zh-TW") {
+    "en"
+  } else {
+    "zh-CN"
   }
 }

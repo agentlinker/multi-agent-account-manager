@@ -997,6 +997,13 @@ async fn post_events_handler(
     );
   }
   for ev in &req.events {
+    if ev.kind.trim().to_ascii_lowercase().starts_with("remote_") {
+      return json_error(
+        StatusCode::FORBIDDEN,
+        "remote_control_unsupported",
+        "自建同步服务仅支持同步账号、Cookie、代理池与聊天记录，不支持远程指令控制电脑",
+      );
+    }
     if ev.event_id.trim().is_empty()
       || ev.event_id.len() > 128
       || ev.kind.trim().is_empty()
@@ -1106,7 +1113,7 @@ async fn get_events_handler(
     )
     .unwrap_or(0);
   let mut stmt = match conn.prepare(
-    "SELECT seq, event_id, device_id, kind, entity_id, ciphertext, created_at_ms FROM events WHERE user_id = ?1 AND seq > ?2 ORDER BY seq ASC LIMIT ?3",
+    "SELECT seq, event_id, device_id, kind, entity_id, ciphertext, created_at_ms FROM events WHERE user_id = ?1 AND seq > ?2 AND LOWER(TRIM(kind)) NOT LIKE 'remote_%' ORDER BY seq ASC LIMIT ?3",
   ) {
     Ok(s) => s,
     Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_query", "查询失败"),

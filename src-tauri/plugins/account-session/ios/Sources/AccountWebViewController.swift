@@ -116,8 +116,10 @@ final class LegacyCookieVault {
         props[HTTPCookiePropertyKey("HttpOnly")] = "TRUE"
       }
       if let ss = item.sameSite?.lowercased() {
-        if ss == "lax" || ss == "strict" || ss == "none" {
-          props[.sameSitePolicy] = HTTPCookieStringPolicy(rawValue: ss)
+        if ss == "lax" {
+          props[.sameSitePolicy] = HTTPCookieStringPolicy.sameSiteLax
+        } else if ss == "strict" {
+          props[.sameSitePolicy] = HTTPCookieStringPolicy.sameSiteStrict
         }
       }
       if let cookie = HTTPCookie(properties: props) {
@@ -128,9 +130,21 @@ final class LegacyCookieVault {
   }
 
   func saveCookies(uuid: String, cookies: [HTTPCookie]) {
+    guard !cookies.isEmpty else {
+      return
+    }
     lock.lock()
     defer { lock.unlock() }
-    try? saveCookiesLocked(uuid: uuid, cookies: cookies)
+    var merged = loadCookiesLocked(uuid: uuid).filter { old in
+      let oldDom = old.domain.lowercased()
+      return !cookies.contains { inc in
+        inc.name == old.name
+          && inc.domain.lowercased() == oldDom
+          && inc.path == old.path
+      }
+    }
+    merged.append(contentsOf: cookies)
+    try? saveCookiesLocked(uuid: uuid, cookies: merged)
   }
 
   private func saveCookiesLocked(uuid: String, cookies: [HTTPCookie]) throws {
@@ -159,12 +173,24 @@ final class LegacyCookieVault {
     try data.write(to: fileUrl(for: uuid), options: .atomic)
   }
 
-  func mergeAndSaveCookies(uuid: String, incoming: [HTTPCookie], replaceConflicts: [(String, String, String)]) throws {
+  func mergeAndSaveCookies(
+    uuid: String,
+    incoming: [HTTPCookie],
+    replaceConflicts: [(String, String, String)],
+    clearHosts: [String] = []
+  ) throws {
     lock.lock()
     defer { lock.unlock() }
     var merged = loadCookiesLocked(uuid: uuid).filter { old in
       let oldName = old.name
       let oldDom = old.domain.lowercased()
+      let cleanDom = oldDom.trimmingCharacters(in: CharacterSet(charactersIn: " ."))
+      if !clearHosts.isEmpty && clearHosts.contains(where: {
+        let ch = $0.trimmingCharacters(in: CharacterSet(charactersIn: " .")).lowercased()
+        return !ch.isEmpty && (cleanDom == ch || cleanDom.hasSuffix("." + ch))
+      }) {
+        return false
+      }
       if replaceConflicts.contains(where: { $0.0 == oldName && $0.1 == oldDom && $0.2 == old.path }) {
         return false
       }
@@ -381,6 +407,15 @@ final class AccountSessionCoordinator {
       "viewInstanceId": spec.viewInstanceId,
       "reason": reason,
     ])
+  }
+
+  func emitAppForegrounded() {
+    lock.lock()
+    let ch = eventChannel
+    lock.unlock()
+    ch?.send(.dictionary([
+      "kind": "appForegrounded",
+    ]))
   }
 
   func emitExternalAuthUnavailable(spec: MobileAccountSessionSpec, reason: String, url: String? = nil) {
@@ -731,7 +766,32 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     if let entryUrl = URL(string: spec.entryUrl) {
       spinner.startAnimating()
       if #available(iOS 17.0, *) {
-        wv.load(URLRequest(url: entryUrl))
+        let uuid = spec.uuid
+        let switchSeq = spec.switchSeq
+        let viewInstanceId = spec.viewInstanceId
+        dataStore.httpCookieStore.getAllCookies { [weak self, weak wv] existing in
+          DispatchQueue.main.async {
+            guard let self = self, let wv = wv, self.mainWebView === wv else { return }
+            guard AccountSessionCoordinator.shared.isCurrent(switchSeq, viewInstanceId) else { return }
+            let savedCookies = existing.isEmpty ? LegacyCookieVault.shared.loadCookies(uuid: uuid) : []
+            if savedCookies.isEmpty {
+              wv.load(URLRequest(url: entryUrl))
+            } else {
+              let group = DispatchGroup()
+              for cookie in savedCookies {
+                group.enter()
+                dataStore.httpCookieStore.setCookie(cookie) {
+                  group.leave()
+                }
+              }
+              group.notify(queue: .main) { [weak self, weak wv] in
+                guard let self = self, let wv = wv, self.mainWebView === wv else { return }
+                guard AccountSessionCoordinator.shared.isCurrent(switchSeq, viewInstanceId) else { return }
+                wv.load(URLRequest(url: entryUrl))
+              }
+            }
+          }
+        }
       } else {
         let savedCookies = LegacyCookieVault.shared.loadCookies(uuid: spec.uuid)
         if savedCookies.isEmpty {
@@ -759,15 +819,14 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
   }
 
   private func persistLegacyCookiesIfNeeded() {
-    if #available(iOS 17.0, *) {
-      return
-    }
     guard let cookieStore = mainWebView?.configuration.websiteDataStore.httpCookieStore else {
       return
     }
     let uuid = currentSpec.uuid
     cookieStore.getAllCookies { cookies in
-      LegacyCookieVault.shared.saveCookies(uuid: uuid, cookies: cookies)
+      if !cookies.isEmpty {
+        LegacyCookieVault.shared.saveCookies(uuid: uuid, cookies: cookies)
+      }
     }
   }
 

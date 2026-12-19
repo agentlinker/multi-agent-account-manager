@@ -1,5 +1,9 @@
-use super::{build_singbox_config_full, collect_active_pool_nodes, PoolLocalNode};
-use crate::storage::{ProxyPool, SubscriptionNode};
+use super::{
+  apply_probe_route_info, build_manual_proxy_outbound, build_singbox_config_full,
+  collect_active_pool_nodes_for_accounts, resolve_relay_outbound, ChainedAccountSpec,
+  PoolLocalNode, RelayOutboundSpec,
+};
+use crate::storage::{AccountRecord, ProxyPool, RelayProxyConfig, SubscriptionNode};
 use futures_util::{stream, StreamExt};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -51,7 +55,14 @@ struct Engine {
 }
 
 impl Engine {
-  fn start(ports: &[u16], nodes: &[&SubscriptionNode], enable_ipv6: bool) -> Result<Self, String> {
+  fn start(
+    ports: &[u16],
+    nodes: &[&SubscriptionNode],
+    relay: Option<&RelayOutboundSpec>,
+    relay_port: Option<u16>,
+    chained: &[(u16, &ChainedAccountSpec)],
+    enable_ipv6: bool,
+  ) -> Result<Self, String> {
     let entries: Vec<_> = ports
       .iter()
       .zip(nodes)
@@ -59,9 +70,9 @@ impl Engine {
       .collect();
     Self::start_config(build_singbox_config_full(
       &entries,
-      None,
-      None,
-      &[],
+      relay,
+      relay_port,
+      chained,
       None,
       enable_ipv6,
     ))
@@ -90,6 +101,8 @@ struct Runtime {
   _engine: Engine,
   signature: [u8; 32],
   pools: HashMap<String, Vec<PoolLocalNode>>,
+  chained: HashMap<String, Url>,
+  relay_url: Option<Url>,
 }
 
 struct RuntimeState {
@@ -109,6 +122,37 @@ impl RuntimeState {
 }
 
 static RUNTIME: Mutex<RuntimeState> = Mutex::new(RuntimeState::new());
+static MOBILE_POOL_SKIPPED_NODES: Mutex<Option<HashMap<(String, String), String>>> =
+  Mutex::new(None);
+static LAST_SYNC_ERROR: Mutex<Option<String>> = Mutex::new(None);
+
+pub fn last_sync_error() -> Option<String> {
+  LAST_SYNC_ERROR.lock().ok().and_then(|g| g.clone())
+}
+
+fn set_last_sync_error(err: Option<String>) {
+  if let Ok(mut guard) = LAST_SYNC_ERROR.lock() {
+    *guard = err;
+  }
+}
+
+fn is_runtime_listening(runtime: &Runtime) -> bool {
+  let probe_url = runtime
+    .pools
+    .values()
+    .flat_map(|nodes| nodes.iter().map(|n| &n.url))
+    .chain(runtime.relay_url.as_ref())
+    .chain(runtime.chained.values())
+    .next();
+  let Some(url) = probe_url else {
+    return true;
+  };
+  let Some(port) = url.port() else {
+    return false;
+  };
+  let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+  std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(120)).is_ok()
+}
 
 fn allocate_ports(count: usize) -> Result<Vec<u16>, String> {
   let listeners = (0..count)
@@ -206,11 +250,37 @@ pub fn get_pool_local_nodes(pool_id: &str) -> Vec<PoolLocalNode> {
     .unwrap_or_default()
 }
 
+pub fn get_skipped_pool_node_reason(pool_id: &str, node_id: &str) -> Option<String> {
+  MOBILE_POOL_SKIPPED_NODES
+    .lock()
+    .ok()
+    .and_then(|guard| {
+      guard
+        .as_ref()
+        .and_then(|map| map.get(&(pool_id.to_string(), node_id.to_string())).cloned())
+    })
+}
+
 pub fn get_pool_local_proxies(pool_id: &str) -> Vec<Url> {
   get_pool_local_nodes(pool_id)
     .into_iter()
     .map(|node| node.url)
     .collect()
+}
+
+pub fn get_chained_account_proxy(account_uuid: &str) -> Option<Url> {
+  RUNTIME
+    .lock()
+    .ok()
+    .and_then(|state| state.current.as_ref()?.chained.get(account_uuid).cloned())
+}
+
+#[allow(dead_code)]
+pub fn get_relay_local_proxy() -> Option<Url> {
+  RUNTIME
+    .lock()
+    .ok()
+    .and_then(|state| state.current.as_ref()?.relay_url.clone())
 }
 
 pub fn shutdown_all() {
@@ -229,7 +299,6 @@ pub async fn validate_subscription_nodes(
   let nodes: Vec<_> = nodes
     .iter()
     .filter(|node| node.enabled)
-    .take(super::MAX_ACTIVE_NODES_PER_POOL)
     .map(standalone_node)
     .collect();
   if nodes.is_empty() {
@@ -246,20 +315,66 @@ pub async fn validate_subscription_nodes(
   .map_err(|error| format!("校验订阅节点失败: {error}"))?
 }
 
-pub async fn sync_runtime(pools: &[ProxyPool], enable_ipv6: bool) -> Result<(), String> {
+pub async fn sync_runtime(
+  pools: &[ProxyPool],
+  relay: &RelayProxyConfig,
+  accounts: &[AccountRecord],
+) -> Result<(), String> {
+  let enable_ipv6 = relay.enable_ipv6;
   let entries: Vec<_> = pools
     .iter()
     .flat_map(|pool| {
-      collect_active_pool_nodes(pool)
+      collect_active_pool_nodes_for_accounts(pool, accounts)
         .into_iter()
         .map(|node| (&pool.id, node))
     })
     .collect();
+  let relay_spec = resolve_relay_outbound(relay, pools);
+  let chained_specs: Vec<ChainedAccountSpec> = if relay_spec.is_some() {
+    accounts
+      .iter()
+      .filter(|a| a.proxy_pool_id.is_none() && a.proxy_via_relay)
+      .filter_map(|a| {
+        let raw = a.proxy_url.as_deref()?.trim();
+        if raw.is_empty() {
+          return None;
+        }
+        let resolved = crate::platform::resolve_proxy_url_template_with_session(
+          raw,
+          a.provider_id.as_str(),
+          &a.uuid,
+          Some(&a.alias),
+          a.proxy_session_nonce.as_deref(),
+          false,
+        );
+        if build_manual_proxy_outbound(&resolved, "check", Some("out_relay"), None).is_err() {
+          return None;
+        }
+        Some(ChainedAccountSpec {
+          account_uuid: a.uuid.clone(),
+          landing_url: resolved,
+        })
+      })
+      .collect()
+  } else {
+    Vec::new()
+  };
+
   let mut hasher = Sha256::new();
   hasher.update(if enable_ipv6 { b"v6:1" } else { b"v6:0" });
   hasher.update(if super::has_ipv4_route() { b"v4:1" } else { b"v4:0" });
   for (pool_id, node) in &entries {
     hasher.update(serde_json::to_vec(&(pool_id, node)).map_err(|error| error.to_string())?);
+  }
+  if let Some(ref rs) = relay_spec {
+    hasher.update(b"RELAY|");
+    hasher.update(rs.outbound.to_string().as_bytes());
+    for cs in &chained_specs {
+      hasher.update(b"|CHAIN|");
+      hasher.update(cs.account_uuid.as_bytes());
+      hasher.update(b"|");
+      hasher.update(cs.landing_url.as_bytes());
+    }
   }
   let signature: [u8; 32] = hasher.finalize().into();
   let gen = {
@@ -269,10 +384,13 @@ pub async fn sync_runtime(pools: &[ProxyPool], enable_ipv6: bool) -> Result<(), 
     if state.closed {
       return Ok(());
     }
-    if entries.is_empty() && state.current.is_none() {
+    if entries.is_empty() && relay_spec.is_none() && state.current.is_none() {
       return Ok(());
     }
-    if state.current.as_ref().map(|runtime| runtime.signature) == Some(signature) {
+    if state.current.as_ref().map(|runtime| runtime.signature) == Some(signature)
+      && state.current.as_ref().is_some_and(is_runtime_listening)
+    {
+      set_last_sync_error(None);
       return Ok(());
     }
     state.generation = state.generation.wrapping_add(1);
@@ -283,7 +401,7 @@ pub async fn sync_runtime(pools: &[ProxyPool], enable_ipv6: bool) -> Result<(), 
     .map(|(pool_id, node)| (pool_id.clone(), standalone_node(node)))
     .collect();
   tokio::task::spawn_blocking(move || {
-    if entries.is_empty() {
+    if entries.is_empty() && relay_spec.is_none() {
       let mut state = RUNTIME
         .lock()
         .map_err(|_| "移动端 sing-box 状态锁异常".to_string())?;
@@ -293,41 +411,81 @@ pub async fn sync_runtime(pools: &[ProxyPool], enable_ipv6: bool) -> Result<(), 
       let previous = state.current.take();
       drop(state);
       drop(previous);
+      if let Ok(mut guard) = MOBILE_POOL_SKIPPED_NODES.lock() {
+        if let Some(ref mut map) = *guard {
+          map.clear();
+        }
+      }
       return Ok(());
     }
     let next = (|| {
       engine_api()?;
       let mut active_entries = entries;
-      let node_refs: Vec<_> = active_entries.iter().map(|(_, node)| node).collect();
-      if check_nodes_subset_mobile(&node_refs, enable_ipv6).is_err() {
-        let (valid_idx, invalid_idx) = partition_valid_nodes_mobile(&node_refs, enable_ipv6);
-        for (idx, reason) in &invalid_idx {
-          let (_, n) = &active_entries[*idx];
-          eprintln!(
-            "[sing-box-mobile] skipped invalid node {} ({}): {}",
-            n.name, n.protocol, reason
-          );
-        }
-        active_entries = valid_idx
-          .into_iter()
-          .map(|i| active_entries[i].clone())
-          .collect();
-        if active_entries.is_empty() {
-          let first_reason = invalid_idx
-            .first()
-            .map(|(_, r)| r.as_str())
-            .unwrap_or("节点配置无效");
-          return Err(format!("订阅节点均未通过移动端 sing-box 校验: {first_reason}"));
+      let mut next_skipped: HashMap<(String, String), String> = HashMap::new();
+      if !active_entries.is_empty() {
+        let node_refs: Vec<_> = active_entries.iter().map(|(_, node)| node).collect();
+        if check_nodes_subset_mobile(&node_refs, enable_ipv6).is_err() {
+          let (valid_idx, invalid_idx) = partition_valid_nodes_mobile(&node_refs, enable_ipv6);
+          for (idx, reason) in &invalid_idx {
+            let (pid, n) = &active_entries[*idx];
+            eprintln!(
+              "[sing-box-mobile] skipped invalid node {} ({}): {}",
+              n.name, n.protocol, reason
+            );
+            next_skipped.insert((pid.clone(), n.id.clone()), reason.clone());
+          }
+          active_entries = valid_idx
+            .into_iter()
+            .map(|i| active_entries[i].clone())
+            .collect();
+          if let Ok(mut guard) = MOBILE_POOL_SKIPPED_NODES.lock() {
+            *guard = Some(next_skipped.clone());
+          }
+          if active_entries.is_empty() && relay_spec.is_none() {
+            let first_reason = invalid_idx
+              .first()
+              .map(|(_, r)| r.as_str())
+              .unwrap_or("节点配置无效");
+            return Err(format!("订阅节点均未通过移动端 sing-box 校验: {first_reason}"));
+          }
         }
       }
+      if let Ok(mut guard) = MOBILE_POOL_SKIPPED_NODES.lock() {
+        *guard = Some(next_skipped);
+      }
+      let total_ports = active_entries.len()
+        + if relay_spec.is_some() { 1 } else { 0 }
+        + chained_specs.len();
       let mut last_err = None;
       let mut started = None;
       for _ in 0..3 {
-        let ports = allocate_ports(active_entries.len())?;
+        let ports = allocate_ports(total_ports)?;
+        let pool_ports = ports[..active_entries.len()].to_vec();
+        let mut cursor = active_entries.len();
+        let relay_port = if relay_spec.is_some() {
+          let p = ports[cursor];
+          cursor += 1;
+          Some(p)
+        } else {
+          None
+        };
+        let chain_ports = ports[cursor..].to_vec();
         let nodes: Vec<_> = active_entries.iter().map(|(_, node)| node).collect();
-        match Engine::start(&ports, &nodes, enable_ipv6) {
+        let chained_entries: Vec<(u16, &ChainedAccountSpec)> = chain_ports
+          .iter()
+          .zip(chained_specs.iter())
+          .map(|(p, s)| (*p, s))
+          .collect();
+        match Engine::start(
+          &pool_ports,
+          &nodes,
+          relay_spec.as_ref(),
+          relay_port,
+          &chained_entries,
+          enable_ipv6,
+        ) {
           Ok(engine) => {
-            started = Some((ports, engine));
+            started = Some((pool_ports, relay_port, chain_ports, engine));
             break;
           }
           Err(err) => {
@@ -335,22 +493,29 @@ pub async fn sync_runtime(pools: &[ProxyPool], enable_ipv6: bool) -> Result<(), 
           }
         }
       }
-      let (ports, engine) = match started {
-        Some(pair) => pair,
+      let (pool_ports, relay_port, chain_ports, engine) = match started {
+        Some(quad) => quad,
         None => return Err(last_err.unwrap_or_else(|| "启动移动端 sing-box 失败".to_string())),
       };
       let mut pools = HashMap::<String, Vec<PoolLocalNode>>::new();
-      for ((pool_id, node), port) in active_entries.into_iter().zip(ports) {
+      for ((pool_id, node), port) in active_entries.into_iter().zip(pool_ports) {
         pools.entry(pool_id).or_default().push(PoolLocalNode {
           node_id: node.id,
           name: node.name,
           url: loopback_url(port),
         });
       }
+      let relay_url = relay_port.map(loopback_url);
+      let mut chained = HashMap::<String, Url>::new();
+      for (spec, port) in chained_specs.into_iter().zip(chain_ports) {
+        chained.insert(spec.account_uuid, loopback_url(port));
+      }
       Ok(Runtime {
         _engine: engine,
         signature,
         pools,
+        chained,
+        relay_url,
       })
     })();
     match next {
@@ -366,13 +531,21 @@ pub async fn sync_runtime(pools: &[ProxyPool], enable_ipv6: bool) -> Result<(), 
         let previous = state.current.replace(next);
         drop(state);
         drop(previous);
+        set_last_sync_error(None);
         Ok(())
       }
-      Err(error) => Err(error),
+      Err(error) => {
+        set_last_sync_error(Some(error.clone()));
+        Err(error)
+      }
     }
   })
   .await
-  .map_err(|error| format!("移动端 sing-box 任务失败: {error}"))?
+  .map_err(|error| {
+    let msg = format!("移动端 sing-box 任务失败: {error}");
+    set_last_sync_error(Some(msg.clone()));
+    msg
+  })?
 }
 
 pub async fn test_subscription_nodes_temp(
@@ -388,8 +561,9 @@ pub async fn test_subscription_nodes_temp(
     .filter(|node| node.enabled)
     .map(standalone_node)
     .collect();
+  const MOBILE_TEST_BATCH_SIZE: usize = 40;
   let mut results = Vec::new();
-  for batch in nodes.chunks(super::MAX_ACTIVE_NODES_PER_POOL) {
+  for batch in nodes.chunks(MOBILE_TEST_BATCH_SIZE) {
     let batch = batch.to_vec();
     let (engine_opt, endpoints, invalid_probes) = tokio::task::spawn_blocking(move || {
       let node_refs: Vec<_> = batch.iter().collect();
@@ -414,7 +588,7 @@ pub async fn test_subscription_nodes_temp(
       }
       let ports = allocate_ports(valid_batch.len())?;
       let valid_refs: Vec<_> = valid_batch.iter().collect();
-      let engine = Engine::start(&ports, &valid_refs, enable_ipv6)?;
+      let engine = Engine::start(&ports, &valid_refs, None, None, &[], enable_ipv6)?;
       let endpoints: Vec<_> = valid_batch.into_iter().zip(ports).collect();
       Ok::<_, String>((Some(engine), endpoints, invalid_probes))
     })
@@ -446,4 +620,82 @@ pub async fn test_subscription_nodes_temp(
     }
   }
   Ok(results)
+}
+
+pub async fn probe_chained_proxy_temp(
+  _app: &AppHandle,
+  relay_spec: &RelayOutboundSpec,
+  landing_url: &str,
+  entry_url: &str,
+  enable_ipv6: bool,
+) -> Result<crate::platform::ProxyTestResult, String> {
+  let _ = build_manual_proxy_outbound(landing_url, "out_chain_0", Some("out_relay"), None)?;
+  let relay_cloned = relay_spec.clone();
+  let landing_owned = landing_url.to_string();
+  let (port, engine) = tokio::task::spawn_blocking(move || {
+    engine_api()?;
+    let port = *allocate_ports(1)?
+      .first()
+      .ok_or_else(|| "分配本地链式测速端口失败".to_string())?;
+    let chain_spec = ChainedAccountSpec {
+      account_uuid: "probe".to_string(),
+      landing_url: landing_owned,
+    };
+    let chained = [(port, &chain_spec)];
+    let cfg = build_singbox_config_full(
+      &[],
+      Some(&relay_cloned),
+      None,
+      &chained,
+      None,
+      enable_ipv6,
+    );
+    let engine = Engine::start_config(cfg)?;
+    Ok::<_, String>((port, engine))
+  })
+  .await
+  .map_err(|e| format!("链式代理测速任务失败: {e}"))??;
+
+  let local_proxy = loopback_url(port).to_string();
+  let (res, exit_info) = tokio::join!(
+    crate::platform::test_account_proxy(entry_url, &local_proxy),
+    crate::platform::probe_proxy_exit_ip(&local_proxy)
+  );
+  let _ = tokio::task::spawn_blocking(move || drop(engine)).await;
+
+  let result = res?;
+  let route_tag = format!("中转({}) → 落地代理", relay_spec.label);
+  Ok(apply_probe_route_info(result, &route_tag, exit_info))
+}
+
+pub async fn probe_subscription_node_temp(
+  _app: &AppHandle,
+  node: &SubscriptionNode,
+  entry_url: &str,
+  _bypass_tun: bool,
+  enable_ipv6: bool,
+  route_tag: &str,
+) -> Result<crate::platform::ProxyTestResult, String> {
+  let node_owned = standalone_node(node);
+  let (port, engine) = tokio::task::spawn_blocking(move || {
+    engine_api()?;
+    let port = *allocate_ports(1)?
+      .first()
+      .ok_or_else(|| "分配本地测速端口失败".to_string())?;
+    let cfg = build_singbox_config_full(&[(port, &node_owned, false)], None, None, &[], None, enable_ipv6);
+    let engine = Engine::start_config(cfg)?;
+    Ok::<_, String>((port, engine))
+  })
+  .await
+  .map_err(|e| format!("节点测速任务失败: {e}"))??;
+
+  let local_proxy = loopback_url(port).to_string();
+  let (res, exit_info) = tokio::join!(
+    crate::platform::test_account_proxy(entry_url, &local_proxy),
+    crate::platform::probe_proxy_exit_ip(&local_proxy)
+  );
+  let _ = tokio::task::spawn_blocking(move || drop(engine)).await;
+
+  let result = res?;
+  Ok(apply_probe_route_info(result, route_tag, exit_info))
 }

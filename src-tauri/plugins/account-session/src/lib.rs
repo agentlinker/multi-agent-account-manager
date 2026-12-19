@@ -98,6 +98,8 @@ pub enum MobileSessionEvent {
     previous_switch_seq: u64,
   },
   #[serde(rename_all = "camelCase")]
+  AppForegrounded {},
+  #[serde(rename_all = "camelCase")]
   UpdateProgress {
     stage: String,
     downloaded: u64,
@@ -314,6 +316,7 @@ pub async fn import_profile_cookies(
   url: &str,
   cookies: Vec<String>,
   cookie_specs: Vec<MobileImportedCookie>,
+  clear_hosts: Vec<String>,
 ) -> Result<(), String> {
   let bridge = app.state::<MobileSessionBridge<tauri::Wry>>();
   bridge
@@ -325,6 +328,7 @@ pub async fn import_profile_cookies(
         "url": url,
         "cookies": cookies,
         "cookieSpecs": cookie_specs,
+        "clearHosts": clear_hosts,
       }),
     )
     .await
@@ -477,11 +481,55 @@ pub async fn http_request(
 }
 
 #[cfg(mobile)]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MobileDeviceIdentity {
+  pub device_id: String,
+  pub device_name: String,
+}
+
+#[cfg(mobile)]
+pub async fn get_device_identity(app: &AppHandle) -> Result<MobileDeviceIdentity, String> {
+  let bridge = app.state::<MobileSessionBridge<tauri::Wry>>();
+  bridge
+    .0
+    .run_mobile_plugin_async("getDeviceIdentity", serde_json::json!({}))
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[cfg(mobile)]
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MobileScanQrResponse {
   pub content: String,
   pub cancelled: bool,
+}
+
+#[cfg(target_os = "android")]
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LocalNetworkPermissionResponse {
+  granted: bool,
+}
+
+#[cfg(mobile)]
+pub async fn ensure_local_network_permission(app: &AppHandle) -> Result<bool, String> {
+  #[cfg(target_os = "android")]
+  {
+    let bridge = app.state::<MobileSessionBridge<tauri::Wry>>();
+    let resp: LocalNetworkPermissionResponse = bridge
+      .0
+      .run_mobile_plugin_async("ensureLocalNetworkPermission", serde_json::json!({}))
+      .await
+      .map_err(|e| e.to_string())?;
+    Ok(resp.granted)
+  }
+  #[cfg(target_os = "ios")]
+  {
+    let _ = app;
+    Ok(true)
+  }
 }
 
 #[cfg(mobile)]

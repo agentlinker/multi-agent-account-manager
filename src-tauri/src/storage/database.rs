@@ -193,6 +193,7 @@ impl Writer<'_> {
   fn write(mut self, store: &AccountsStoreFile) -> DbResult<Index> {
     self.put("state", "", "settings", 0, &store.settings)?;
     self.put("state", "", "session", 1, &(store.version, &store.last_committed, &store.pending_cleanup))?;
+    self.put("state", "", "cloud_account", 2, &store.cloud_account)?;
     self.collection("accounts", "", &store.accounts, |account| account_id(&account.provider_id, &account.uuid))?;
     self.collection("external_agents", "", &store.external_agents, |agent| agent.id.clone())?;
     self.collection("custom_providers", "", &store.custom_providers, |provider| provider.id.clone())?;
@@ -211,6 +212,11 @@ impl Writer<'_> {
         member_roles: group.member_roles.clone(), workflow_mode: group.workflow_mode,
         max_relay_hops: group.max_relay_hops, commander: group.commander.clone(),
         thread_bindings: group.thread_bindings.clone(), cross_member_context: group.cross_member_context,
+        allow_relay_return: group.allow_relay_return,
+        max_revisits_per_member: group.max_revisits_per_member,
+        task_cards: group.task_cards.clone(),
+        relay_templates: group.relay_templates.clone(),
+        automation: group.automation.clone(),
         members: Vec::new(), messages: Vec::new(),
       };
       self.put("groups", "", &group.id, position, &head)?;
@@ -322,9 +328,14 @@ impl Reader<'_> {
     reader.index.starts = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
       .collect::<rusqlite::Result<_>>()?;
     let mut state: Vec<Value> = reader.collection("state", "")?;
-    if state.len() != 2 {
+    if state.len() < 2 || state.len() > 3 {
       return Err("数据库缺少应用配置".into());
     }
+    let cloud_account: CloudAccountSession = if state.len() == 3 {
+      serde_json::from_value(state.remove(2))?
+    } else {
+      CloudAccountSession::default()
+    };
     let (version, last_committed, pending_cleanup) = serde_json::from_value(state.remove(1))?;
     if version != STORE_VERSION {
       return Err("不支持此账号数据版本".into());
@@ -339,6 +350,7 @@ impl Reader<'_> {
       custom_providers: reader.collection("custom_providers", "")?,
       prompt_templates: reader.collection("prompt_templates", "")?,
       notes: reader.collection("notes", "")?,
+      cloud_account,
     };
     for pool in &mut store.proxy_pools {
       pool.subscription_nodes = reader.collection("proxy_nodes", &pool.id)?;
@@ -410,10 +422,22 @@ fn recover_interrupted(store: &mut AccountsStoreFile) -> bool {
       } else {
         message.status = GroupReplyStatus::Done;
       }
-    } else if message.status == GroupReplyStatus::WaitingApproval && message.pending_approval.is_none() {
-      changed = true;
-      message.status = GroupReplyStatus::Error;
-      message.error.get_or_insert_with(|| "上次授权请求状态不完整".to_string());
+    } else if message.status == GroupReplyStatus::WaitingApproval {
+      let in_mem_only = message.pending_approval.as_ref().is_none_or(|ap| {
+        matches!(ap.provider.as_str(), "desktop" | "webview_input" | "webview_click")
+      });
+      if in_mem_only {
+        changed = true;
+        let had_req = message.pending_approval.take().is_some();
+        message.status = GroupReplyStatus::Error;
+        message.error.get_or_insert_with(|| {
+          if had_req {
+            "上次应用退出导致待确认操作已中断，请重试".to_string()
+          } else {
+            "上次授权请求状态不完整".to_string()
+          }
+        });
+      }
     }
   }
   changed
@@ -450,7 +474,7 @@ impl Database {
     let backup = directory.join("accounts.json.bak");
     let mut connection = Connection::open(path)?;
     connection.busy_timeout(std::time::Duration::from_secs(5))?;
-    connection.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;")?;
+    connection.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL;")?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: i64 = transaction.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     let mut migrated = false;
@@ -718,6 +742,11 @@ mod tests {
       commander: None,
       thread_bindings: Vec::new(),
       cross_member_context: true,
+      allow_relay_return: true,
+      max_revisits_per_member: 3,
+      task_cards: Vec::new(),
+      relay_templates: Vec::new(),
+      automation: Default::default(),
     }
   }
 

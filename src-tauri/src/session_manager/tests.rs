@@ -109,6 +109,7 @@
       custom_providers: Vec::new(),
       prompt_templates: Vec::new(),
       notes: Vec::new(),
+      cloud_account: crate::storage::CloudAccountSession::default(),
       settings: AppSettings::default(),
     };
     save_store_atomic(&store_path, &initial).unwrap();
@@ -239,6 +240,7 @@
       custom_providers: Vec::new(),
       prompt_templates: Vec::new(),
       notes: Vec::new(),
+      cloud_account: crate::storage::CloudAccountSession::default(),
       settings: AppSettings::default(),
     };
     save_store_atomic(&store_path, &initial).unwrap();
@@ -360,6 +362,8 @@
         &same_provider_members,
         &[],
         2,
+        false,
+        3,
       ),
       vec![m2]
     );
@@ -421,12 +425,19 @@
         member: k2.clone(),
         role: "审查并发与边界条件".to_string(),
         cue_agent_uid: None,
+        work_note: "个人长期工作笔记：优先核对锁顺序".to_string(),
+        work_note_updated_at_ms: 100,
       }],
       workflow_mode: GroupWorkflowMode::Parallel,
       max_relay_hops: 2,
       commander: None,
       thread_bindings: Vec::new(),
       cross_member_context: true,
+      allow_relay_return: true,
+      max_revisits_per_member: 3,
+      task_cards: Vec::new(),
+      relay_templates: Vec::new(),
+      automation: Default::default(),
       messages: vec![
         GroupChatMessage {
           id: "msg-old-removed".to_string(),
@@ -523,6 +534,7 @@
       custom_providers: Vec::new(),
       prompt_templates: Vec::new(),
       notes: Vec::new(),
+      cloud_account: crate::storage::CloudAccountSession::default(),
       settings: AppSettings::default(),
     };
     save_store_atomic(&store_path, &initial).unwrap();
@@ -600,6 +612,8 @@
       member: k2.clone(),
       role: "审查并发与边界条件".to_string(),
       cue_agent_uid: None,
+      work_note: String::new(),
+      work_note_updated_at_ms: 0,
     }];
     mgr
       .update_group_knowledge(
@@ -719,6 +733,8 @@
       &members,
       &[api_key.clone()],
       2,
+      false,
+      3,
     );
     assert_eq!(picked, vec![cli_key.clone(), k3.clone()]);
 
@@ -728,8 +744,32 @@
       &members,
       &[api_key.clone(), cli_key.clone(), k3.clone()],
       2,
+      false,
+      3,
     );
     assert!(visited_blocked.is_empty());
+
+    let visited_returned = SessionManager::select_a2a_relay_targets(
+      "退回给 @DeepSeek-API 修改",
+      &k3,
+      &members,
+      &[api_key.clone(), cli_key.clone(), k3.clone()],
+      2,
+      true,
+      2,
+    );
+    assert_eq!(visited_returned, vec![api_key.clone()]);
+
+    let return_capped = SessionManager::select_a2a_relay_targets(
+      "再次退回 @DeepSeek-API",
+      &k3,
+      &members,
+      &[api_key.clone(), api_key.clone(), cli_key.clone(), k3.clone()],
+      2,
+      true,
+      2,
+    );
+    assert!(return_capped.is_empty());
 
     let mut acc = make_test_account(ProviderId::muse(), &k3.uuid, "Muse-C");
     acc.auth_state = AuthState::Authenticated;
@@ -754,6 +794,11 @@
           updated_at_ms: 1,
         }],
         cross_member_context: true,
+        allow_relay_return: true,
+        max_revisits_per_member: 3,
+        task_cards: Vec::new(),
+        relay_templates: Vec::new(),
+        automation: Default::default(),
       });
     }
 
@@ -766,7 +811,7 @@
     assert!(full.contains("ClaudeCLI"));
 
     let wf_snap = mgr
-      .update_group_workflow("g-hybrid-1".to_string(), GroupWorkflowMode::Review, 3, None, None)
+      .update_group_workflow("g-hybrid-1".to_string(), GroupWorkflowMode::Review, 3, None, None, None, None)
       .await
       .unwrap();
     assert_eq!(wf_snap.group_chats[0].workflow_mode, GroupWorkflowMode::Review);
@@ -912,6 +957,11 @@
       commander: None,
       thread_bindings: Vec::new(),
       cross_member_context: true,
+      allow_relay_return: true,
+      max_revisits_per_member: 3,
+      task_cards: Vec::new(),
+      relay_templates: Vec::new(),
+      automation: Default::default(),
     });
     let eligible = SessionManager::collect_group_eligible_members_locked(&locked, 0);
 
@@ -1039,6 +1089,11 @@
       commander: None,
       thread_bindings: Vec::new(),
       cross_member_context: true,
+      allow_relay_return: true,
+      max_revisits_per_member: 3,
+      task_cards: Vec::new(),
+      relay_templates: Vec::new(),
+      automation: Default::default(),
     });
     let eligible = SessionManager::collect_group_eligible_members_locked(&locked, 0);
 
@@ -1168,6 +1223,11 @@
         commander: None,
         thread_bindings: vec![],
         cross_member_context: true,
+        allow_relay_return: true,
+        max_revisits_per_member: 3,
+        task_cards: Vec::new(),
+        relay_templates: Vec::new(),
+        automation: Default::default(),
       }],
       external_agents: Vec::new(),
       cue_direct_chats: Vec::new(),
@@ -1175,6 +1235,7 @@
       custom_providers: Vec::new(),
       prompt_templates: Vec::new(),
       notes: Vec::new(),
+      cloud_account: crate::storage::CloudAccountSession::default(),
       settings: AppSettings::default(),
     };
     save_store_atomic(&store_path, &initial).unwrap();
@@ -1202,6 +1263,7 @@
         probe_notify: Arc::new(tokio::sync::Notify::new()),
         last_used_ms: 1,
         alive_flag: Arc::new(AtomicBool::new(true)),
+        suspended: Arc::new(AtomicBool::new(false)),
       },
     );
     #[cfg(not(desktop))]
@@ -1317,6 +1379,7 @@
       custom_providers: Vec::new(),
       prompt_templates: Vec::new(),
       notes: Vec::new(),
+      cloud_account: crate::storage::CloudAccountSession::default(),
       settings: AppSettings::default(),
     };
     save_store_atomic(&store_path, &initial).unwrap();
@@ -1344,6 +1407,7 @@
         probe_notify: Arc::new(tokio::sync::Notify::new()),
         last_used_ms: 1,
         alive_flag: Arc::new(AtomicBool::new(true)),
+        suspended: Arc::new(AtomicBool::new(false)),
       },
     );
     #[cfg(not(desktop))]
@@ -1528,6 +1592,7 @@
       custom_providers: Vec::new(),
       prompt_templates: Vec::new(),
       notes: Vec::new(),
+      cloud_account: crate::storage::CloudAccountSession::default(),
       settings: AppSettings::default(),
     };
     save_store_atomic(&store_path, &initial).unwrap();
@@ -1555,6 +1620,7 @@
         probe_notify: Arc::new(tokio::sync::Notify::new()),
         last_used_ms: 1,
         alive_flag: Arc::new(AtomicBool::new(true)),
+        suspended: Arc::new(AtomicBool::new(false)),
       },
     );
     #[cfg(not(desktop))]
@@ -1650,6 +1716,11 @@
       commander: Some(k_arch.clone()),
       thread_bindings: Vec::new(),
       cross_member_context: true,
+      allow_relay_return: true,
+      max_revisits_per_member: 3,
+      task_cards: Vec::new(),
+      relay_templates: Vec::new(),
+      automation: Default::default(),
     });
 
     let eligible = SessionManager::collect_group_eligible_members_locked(&locked, 0);
@@ -1753,6 +1824,11 @@
       commander: None,
       thread_bindings: Vec::new(),
       cross_member_context: true,
+      allow_relay_return: true,
+      max_revisits_per_member: 3,
+      task_cards: Vec::new(),
+      relay_templates: Vec::new(),
+      automation: Default::default(),
     });
 
     // 撤销 append 恢复原文
@@ -1889,6 +1965,29 @@
     assert_eq!(
       pick_protocol_auto_approve_decision(&ProviderId::muse(), &ext_req).as_deref(),
       Some("approve_once")
+    );
+
+    let mut perm_req = make_req("Allow Muse to access github.com", Some("egress"), false);
+    perm_req.options = vec![
+      DirectApprovalOption {
+        label: "仅允许当前".to_string(),
+        decision: "allow_once".to_string(),
+        destructive: false,
+      },
+      DirectApprovalOption {
+        label: "永久允许".to_string(),
+        decision: "allow_always".to_string(),
+        destructive: false,
+      },
+      DirectApprovalOption {
+        label: "拒绝".to_string(),
+        decision: "deny".to_string(),
+        destructive: true,
+      },
+    ];
+    assert_eq!(
+      pick_protocol_auto_approve_decision(&ProviderId::muse(), &perm_req).as_deref(),
+      Some("allow_always")
     );
   }
 
@@ -2051,6 +2150,11 @@
       commander: None,
       thread_bindings: Vec::new(),
       cross_member_context: true,
+      allow_relay_return: true,
+      max_revisits_per_member: 3,
+      task_cards: Vec::new(),
+      relay_templates: Vec::new(),
+      automation: Default::default(),
       messages: vec![
         GroupChatMessage {
           id: "u1".to_string(),
@@ -2167,6 +2271,7 @@
       custom_providers: Vec::new(),
       prompt_templates: Vec::new(),
       notes: Vec::new(),
+      cloud_account: crate::storage::CloudAccountSession::default(),
       settings: AppSettings::default(),
     };
     save_store_atomic(&store_path, &initial).unwrap();
@@ -2216,7 +2321,7 @@
     assert_eq!(p_seen, "继续");
 
     mgr
-      .update_group_workflow(group_id.clone(), GroupWorkflowMode::Parallel, 2, None, Some(false))
+      .update_group_workflow(group_id.clone(), GroupWorkflowMode::Parallel, 2, None, Some(false), None, None)
       .await
       .unwrap();
     {
@@ -2247,7 +2352,7 @@
     assert!(!p_quote.contains("alice"));
 
     mgr
-      .update_group_workflow(group_id.clone(), GroupWorkflowMode::Parallel, 2, None, Some(true))
+      .update_group_workflow(group_id.clone(), GroupWorkflowMode::Parallel, 2, None, Some(true), None, None)
       .await
       .unwrap();
     {
@@ -2266,4 +2371,230 @@
     assert!(p_first_round.contains("问题：\n首轮提问正文"));
 
     let _ = std::fs::remove_dir_all(&temp_dir);
+  }
+
+  #[test]
+  fn a2a_template_return_rewind_and_deliverable_forwarding() {
+    let grok = AccountKey {
+      provider_id: ProviderId::muse(),
+      uuid: "grok-1".into(),
+    };
+    let claude = AccountKey {
+      provider_id: ProviderId::hark(),
+      uuid: "claude-1".into(),
+    };
+    let chatgpt = AccountKey {
+      provider_id: ProviderId::cue(),
+      uuid: "chatgpt-1".into(),
+    };
+    let steps = vec![
+      GroupRelayTemplateStep {
+        member: grok.clone(),
+        stage_prompt: "整理今日热点".into(),
+        expected_deliverable: "热点清单".into(),
+      },
+      GroupRelayTemplateStep {
+        member: claude.clone(),
+        stage_prompt: "根据热点写帖子".into(),
+        expected_deliverable: "帖子文案".into(),
+      },
+      GroupRelayTemplateStep {
+        member: chatgpt.clone(),
+        stage_prompt: "生成配图".into(),
+        expected_deliverable: "配图文件".into(),
+      },
+      GroupRelayTemplateStep {
+        member: grok.clone(),
+        stage_prompt: "最终审查并发布".into(),
+        expected_deliverable: "发布链接".into(),
+      },
+    ];
+
+    assert_eq!(
+      SessionManager::resolve_template_step_on_explicit_handoff(&steps, 1, &grok),
+      Some(0)
+    );
+    assert_eq!(
+      SessionManager::resolve_template_step_on_explicit_handoff(&steps, 0, &claude),
+      Some(1)
+    );
+    assert_eq!(
+      SessionManager::resolve_template_step_on_explicit_handoff(&steps, 2, &grok),
+      Some(3)
+    );
+
+    let deliverables = vec![
+      TaskDeliverable {
+        id: "d1".into(),
+        kind: "image".into(),
+        label: "图片 1".into(),
+        path_or_url: "/tmp/poster.png".into(),
+        from_member: Some(chatgpt.clone()),
+        from_name: "ChatGPT".into(),
+        created_at_ms: 1000,
+      },
+      TaskDeliverable {
+        id: "d2".into(),
+        kind: "url".into(),
+        label: "https://example.com/ref".into(),
+        path_or_url: "https://example.com/ref".into(),
+        from_member: Some(chatgpt),
+        from_name: "ChatGPT".into(),
+        created_at_ms: 1001,
+      },
+    ];
+    let prompt = SessionManager::build_a2a_relay_prompt("ChatGPT", "配图已生成", &deliverables);
+    assert!(prompt.contains("[上一跳交付物]"));
+    assert!(prompt.contains("[image] 图片 1: /tmp/poster.png"));
+    assert!(prompt.contains("[url] https://example.com/ref"));
+  }
+
+  #[test]
+  fn a2a_bracketed_mentions_and_pingpong_circuit_breaker() {
+    let cathy = AccountKey {
+      provider_id: ProviderId::muse(),
+      uuid: "cathy-1".into(),
+    };
+    let vid2 = AccountKey {
+      provider_id: ProviderId::muse(),
+      uuid: "vid2-1".into(),
+    };
+    let members = vec![
+      (cathy.clone(), "Cathy".to_string()),
+      (vid2.clone(), "视频二号".to_string()),
+    ];
+
+    // @「成员名」强边界解析与剥离
+    let (all_b, hits) = SessionManager::parse_at_mentions(
+      "@「Cathy」 收到，待复检 @「视频二号」",
+      &members,
+    );
+    assert!(!all_b);
+    assert_eq!(hits, vec![cathy.clone(), vid2.clone()]);
+
+    let (all_kw, _) = SessionManager::parse_at_mentions("@「全体成员」 请同步进展", &members);
+    assert!(all_kw);
+
+    let stripped = SessionManager::strip_routing_mentions(
+      "@「Cathy」 收到，W12/W16/W20 r3版在位待帧检记下了。不重复生成，等复检结果。请回复@我。",
+      &members,
+    );
+    assert!(!stripped.contains("Cathy"));
+
+    // 规则 A：Cathy -> 视频二号 后，视频二号仅回确认收到又 @Cathy 应触发熔断
+    let ack_reply = "@「Cathy」 收到，W12/W16/W20 r3版在位待帧检记下了。不重复生成，等复检结果。请回复@我。";
+    assert!(SessionManager::is_low_entropy_ack_reply(ack_reply, &[], &members));
+    let chain_prev = vec![(&cathy, "请检查 W12/W16/W20", 1usize)];
+    let br_a = SessionManager::should_circuit_break_a2a_pingpong(
+      &chain_prev,
+      &vid2,
+      ack_reply,
+      &[],
+      &cathy,
+      &members,
+    );
+    assert!(br_a.is_some());
+
+    // 附带明确修改动作或交付物时不应熔断
+    let real_reply = "@「Cathy」 第2镜头有侧脸缺陷，请重做并调整构图";
+    assert!(!SessionManager::is_low_entropy_ack_reply(real_reply, &[], &members));
+    assert!(SessionManager::should_circuit_break_a2a_pingpong(
+      &chain_prev,
+      &vid2,
+      real_reply,
+      &[],
+      &cathy,
+      &members,
+    ).is_none());
+
+    // 规则 B：连续 3 跳无交付物短回复往返触发熔断
+    let pingpong_hist = vec![
+      (&vid2, "请查收", 0usize),
+      (&cathy, "三窗待复检", 0usize),
+    ];
+    let br_b = SessionManager::should_circuit_break_a2a_pingpong(
+      &pingpong_hist,
+      &vid2,
+      "@「Cathy」 正在等待中",
+      &[],
+      &cathy,
+      &members,
+    );
+    assert!(br_b.is_some());
+  }
+
+  #[test]
+  fn webview_scripts_throttle_and_lazy_watchers_are_guarded() {
+    #[cfg(desktop)]
+    {
+      assert!(BACKGROUND_RAF_INIT_JS.contains("needsBackgroundRaf"));
+      assert!(!BACKGROUND_RAF_INIT_JS.contains("}, 32);"));
+      assert!(IDENTITY_PROBE_JS.contains("getBodyText"));
+      assert!(IDENTITY_PROBE_JS.contains("__maamAvatarCheckedAt"));
+      assert!(IDENTITY_PROBE_JS.contains("__maamEmailScanAt"));
+    }
+    assert!(WEBVIEW_AUTO_APPROVE_WATCHER_JS.contains("__maamSyncAutoApproveWatcher"));
+    assert!(WEBVIEW_AUTO_APPROVE_WATCHER_JS.contains("AUTH_PAGE_HOST_RE"));
+    assert!(WEBVIEW_AUTO_APPROVE_WATCHER_JS.contains("data-hatch-status-panel-card"));
+    assert!(WEBVIEW_AUTO_APPROVE_WATCHER_JS.contains("aria-pressed"));
+    assert!(WEBVIEW_AUTO_APPROVE_WATCHER_JS.contains("visibleDialogs"));
+    assert!(WEBVIEW_AUTO_APPROVE_WATCHER_JS.contains("EMPTY_PANEL_RE"));
+    assert!(!WEBVIEW_AUTO_APPROVE_WATCHER_JS.contains("querySelectorAll('*')"));
+    assert!(!WEBVIEW_AUTO_APPROVE_WATCHER_JS.contains("'style'"));
+  }
+
+  #[test]
+  fn protocol_auto_approve_excludes_negative_always_and_matches_chinese_single() {
+    let req_neg = DirectApprovalRequest {
+      provider: "hark".to_string(),
+      approval_id: "ap-neg".to_string(),
+      conversation_id: None,
+      dispatch_id: None,
+      display_hint: None,
+      message_revision: None,
+      allow_always_scope: None,
+      input_mode: None,
+      input_placeholder: None,
+      summary: "是否允许执行命令".to_string(),
+      options: vec![
+        DirectApprovalOption {
+          label: "始终不允许".to_string(),
+          decision: "always_block".to_string(),
+          destructive: false,
+        },
+        DirectApprovalOption {
+          label: "Always reject".to_string(),
+          decision: "reject_forever".to_string(),
+          destructive: false,
+        },
+        DirectApprovalOption {
+          label: "允许".to_string(),
+          decision: "允许".to_string(),
+          destructive: false,
+        },
+      ],
+    };
+    assert_eq!(
+      pick_protocol_auto_approve_decision(&ProviderId::hark(), &req_neg).as_deref(),
+      Some("允许")
+    );
+  }
+
+  #[test]
+  fn cache_user_upload_attachments_caps_text_preview_at_1500_chars() {
+    let tmp = std::env::temp_dir().join(format!("maam-cap-test-{}", Uuid::new_v4().simple()));
+    let _ = std::fs::create_dir_all(&tmp);
+    let long_text = "测试字符".repeat(1200);
+    let att = crate::protocol_client::DirectUploadAttachment {
+      name: "big.pdf".to_string(),
+      mime_type: "application/pdf".to_string(),
+      data_base64: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, b"%PDF-1.4\n"),
+      size: 9,
+      local_path: None,
+      extracted_text: Some(long_text),
+    };
+    let cached = SessionManager::cache_user_upload_attachments(&tmp, &[att]).expect("cache");
+    let preview = cached[0].text_preview.as_deref().unwrap_or("");
+    assert_eq!(preview.chars().count(), 1500);
+    let _ = std::fs::remove_dir_all(&tmp);
   }
