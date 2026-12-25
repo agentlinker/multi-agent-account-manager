@@ -7,12 +7,31 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.Uri
+import android.net.http.SslError
 import android.os.Build
+import android.os.Message
 import android.os.PersistableBundle
 import android.os.SystemClock
 import android.provider.Settings
+import android.view.KeyEvent
+import android.view.View
+import android.view.WindowManager
+import android.webkit.ClientCertRequest
+import android.webkit.HttpAuthHandler
+import android.webkit.RenderProcessGoneDetail
+import android.webkit.SslErrorHandler
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebView
+import android.webkit.WebViewClient
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
@@ -22,7 +41,12 @@ import androidx.browser.customtabs.CustomTabsClient
 import androidx.browser.customtabs.CustomTabsIntent
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import androidx.core.graphics.Insets
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.webkit.ProfileStore
+import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import app.tauri.annotation.Command
 import app.tauri.annotation.InvokeArg
@@ -82,6 +106,11 @@ internal object AccountSessionLanguage {
 @InvokeArg
 class UiLanguageArgs {
     var english: Boolean = false
+}
+
+@InvokeArg
+class UiThemeArgs {
+    var dark: Boolean = false
 }
 
 @InvokeArg
@@ -199,6 +228,67 @@ class DownloadApkArgs {
     var userAgent: String = ""
 }
 
+internal object ExternalBrowserLauncher {
+    private val INTERNAL_HOSTS = setOf(
+        "tauri.localhost",
+        "hotdist.localhost",
+        "musespace.localhost",
+        "ipc.localhost",
+        "localhost",
+        "127.0.0.1",
+        "[::1]",
+    )
+
+    fun isExternalHttpUrl(rawUrl: String): Boolean {
+        val uri = runCatching { Uri.parse(rawUrl.trim()) }.getOrNull() ?: return false
+        val scheme = uri.scheme?.lowercase() ?: return false
+        if (scheme != "http" && scheme != "https") return false
+        if (!uri.userInfo.isNullOrEmpty()) return false
+        val host = uri.host?.lowercase()?.trimEnd('.') ?: return false
+        return host !in INTERNAL_HOSTS
+    }
+
+    fun open(context: Context, rawUrl: String): Result<Unit> {
+        val cleaned = rawUrl.trim()
+        val uri = runCatching { Uri.parse(cleaned) }.getOrNull()
+            ?: return Result.failure(IllegalArgumentException(AccountSessionLanguage.text("无效的外部链接", "Invalid external URL")))
+        val scheme = uri.scheme?.lowercase() ?: ""
+        if (scheme != "http" && scheme != "https") {
+            return Result.failure(IllegalArgumentException(AccountSessionLanguage.text("仅允许打开 http/https 外部链接", "Only http/https external URLs are allowed")))
+        }
+        if (!uri.userInfo.isNullOrEmpty()) {
+            return Result.failure(IllegalArgumentException(AccountSessionLanguage.text("链接不能包含认证信息", "URL must not contain user info")))
+        }
+        val needNewTask = context !is Activity
+        val attempts = listOf(
+            Intent(Intent.ACTION_VIEW, uri).apply {
+                addCategory(Intent.CATEGORY_BROWSABLE)
+                if (needNewTask) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            },
+            Intent(Intent.ACTION_VIEW, uri).apply {
+                if (needNewTask) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            },
+            Intent.createChooser(Intent(Intent.ACTION_VIEW, uri), null).apply {
+                if (needNewTask) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            },
+        )
+        var lastError: Throwable? = null
+        for (intent in attempts) {
+            try {
+                context.startActivity(intent)
+                return Result.success(Unit)
+            } catch (t: Throwable) {
+                lastError = t
+            }
+        }
+        return Result.failure(
+            lastError ?: IllegalStateException(
+                AccountSessionLanguage.text("无法调用系统浏览器打开链接", "Failed to open URL in system browser")
+            )
+        )
+    }
+}
+
 @TauriPlugin
 class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
     init {
@@ -216,45 +306,283 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
 
     @Volatile
     private var backCallbackInstalled: Boolean = false
+    private var bypassCallbackRegistered: Boolean = false
+    @Volatile
+    private var lastBypassNetworkHandle: String = "0"
+
+    @Volatile
+    private var lastImeVisible: Boolean? = null
 
     private val localNetPermSeq = AtomicInteger(0)
+
+    private class CrashSafeWebViewClient(
+        private val delegate: WebViewClient,
+        private val hostActivity: Activity,
+    ) : WebViewClient() {
+        override fun shouldInterceptRequest(
+            view: WebView,
+            request: WebResourceRequest,
+        ): WebResourceResponse? = delegate.shouldInterceptRequest(view, request)
+
+        @Suppress("DEPRECATION")
+        override fun shouldInterceptRequest(
+            view: WebView,
+            url: String,
+        ): WebResourceResponse? = delegate.shouldInterceptRequest(view, url)
+
+        override fun shouldOverrideUrlLoading(
+            view: WebView,
+            request: WebResourceRequest,
+        ): Boolean {
+            val url = request.url?.toString().orEmpty()
+            if (request.isForMainFrame && ExternalBrowserLauncher.isExternalHttpUrl(url)) {
+                ExternalBrowserLauncher.open(hostActivity, url).onFailure { t ->
+                    Toast.makeText(
+                        hostActivity,
+                        t.message ?: AccountSessionLanguage.text("无法调用系统浏览器打开链接", "Failed to open URL in system browser"),
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                }
+                return true
+            }
+            return delegate.shouldOverrideUrlLoading(view, request)
+        }
+
+        @Suppress("DEPRECATION")
+        override fun shouldOverrideUrlLoading(
+            view: WebView,
+            url: String,
+        ): Boolean {
+            if (ExternalBrowserLauncher.isExternalHttpUrl(url)) {
+                ExternalBrowserLauncher.open(hostActivity, url).onFailure { t ->
+                    Toast.makeText(
+                        hostActivity,
+                        t.message ?: AccountSessionLanguage.text("无法调用系统浏览器打开链接", "Failed to open URL in system browser"),
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                }
+                return true
+            }
+            return delegate.shouldOverrideUrlLoading(view, url)
+        }
+
+        override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
+            delegate.onPageStarted(view, url, favicon)
+        }
+
+        override fun onPageFinished(view: WebView, url: String?) {
+            delegate.onPageFinished(view, url)
+        }
+
+        override fun onPageCommitVisible(view: WebView, url: String?) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                delegate.onPageCommitVisible(view, url)
+            }
+        }
+
+        override fun onLoadResource(view: WebView, url: String?) {
+            delegate.onLoadResource(view, url)
+        }
+
+        override fun onReceivedError(
+            view: WebView,
+            request: WebResourceRequest,
+            error: WebResourceError,
+        ) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                delegate.onReceivedError(view, request, error)
+            }
+        }
+
+        @Suppress("DEPRECATION")
+        override fun onReceivedError(
+            view: WebView,
+            errorCode: Int,
+            description: String?,
+            failingUrl: String?,
+        ) {
+            delegate.onReceivedError(view, errorCode, description, failingUrl)
+        }
+
+        override fun onReceivedHttpError(
+            view: WebView,
+            request: WebResourceRequest,
+            errorResponse: WebResourceResponse,
+        ) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                delegate.onReceivedHttpError(view, request, errorResponse)
+            }
+        }
+
+        override fun onReceivedSslError(
+            view: WebView,
+            handler: SslErrorHandler,
+            error: SslError,
+        ) {
+            delegate.onReceivedSslError(view, handler, error)
+        }
+
+        override fun doUpdateVisitedHistory(view: WebView, url: String?, isReload: Boolean) {
+            delegate.doUpdateVisitedHistory(view, url, isReload)
+        }
+
+        override fun onFormResubmission(view: WebView, dontResend: Message, resend: Message) {
+            delegate.onFormResubmission(view, dontResend, resend)
+        }
+
+        override fun onReceivedHttpAuthRequest(
+            view: WebView,
+            handler: HttpAuthHandler,
+            host: String,
+            realm: String,
+        ) {
+            delegate.onReceivedHttpAuthRequest(view, handler, host, realm)
+        }
+
+        override fun onReceivedClientCertRequest(view: WebView, request: ClientCertRequest) {
+            delegate.onReceivedClientCertRequest(view, request)
+        }
+
+        override fun onScaleChanged(view: WebView, oldScale: Float, newScale: Float) {
+            delegate.onScaleChanged(view, oldScale, newScale)
+        }
+
+        override fun onUnhandledKeyEvent(view: WebView, event: KeyEvent) {
+            delegate.onUnhandledKeyEvent(view, event)
+        }
+
+        override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
+            runCatching { RecentAccountPages.discardAll() }
+            if (!hostActivity.isFinishing && !hostActivity.isDestroyed) {
+                hostActivity.runOnUiThread {
+                    if (!hostActivity.isFinishing && !hostActivity.isDestroyed) {
+                        runCatching { hostActivity.recreate() }
+                    }
+                }
+            }
+            return true
+        }
+    }
 
     override fun load(webView: WebView) {
         if (backCallbackInstalled) return
         val compActivity = activity as? ComponentActivity ?: return
         backCallbackInstalled = true
+        registerBypassNetworkCallback(activity.applicationContext)
         activity.runOnUiThread {
-            compActivity.onBackPressedDispatcher.addCallback(
-                compActivity,
-                object : OnBackPressedCallback(true) {
-                    override fun handleOnBackPressed() {
-                        webView.evaluateJavascript(
-                            "(function(){ try { return typeof window.__maamHandleAndroidBack === 'function' ? Boolean(window.__maamHandleAndroidBack()) : false; } catch (_) { return false; } })()"
-                        ) { result ->
-                            if (result != "true") {
-                                val now = SystemClock.elapsedRealtime()
-                                if (lastBackPressMs > 0L && now - lastBackPressMs <= 2000L) {
-                                    lastBackPressMs = 0L
-                                    activity.moveTaskToBack(true)
-                                } else {
-                                    lastBackPressMs = now
-                                    Toast.makeText(
-                                        activity,
-                                        AccountSessionLanguage.text("再按一次返回退出应用", "Press back again to exit"),
-                                        Toast.LENGTH_SHORT
-                                    ).show()
+            if (activity.isFinishing || activity.isDestroyed) return@runOnUiThread
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                runCatching {
+                    webView.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
+                }
+            }
+            runCatching {
+                val existing = WebViewCompat.getWebViewClient(webView)
+                if (existing !is CrashSafeWebViewClient) {
+                    webView.webViewClient = CrashSafeWebViewClient(existing, activity)
+                }
+            }
+            runCatching {
+                activity.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+                val contentView = activity.window?.decorView?.findViewById<View>(android.R.id.content)
+                if (contentView != null) {
+                    ViewCompat.setOnApplyWindowInsetsListener(contentView) { v, insets ->
+                        val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
+                        val imeVisible = insets.isVisible(WindowInsetsCompat.Type.ime()) && ime.bottom > 0
+                        val padBottom = if (imeVisible) ime.bottom else 0
+                        if (v.paddingBottom != padBottom) {
+                            v.setPadding(v.paddingLeft, v.paddingTop, v.paddingRight, padBottom)
+                        }
+                        if (lastImeVisible != imeVisible) {
+                            lastImeVisible = imeVisible
+                            val jsFlag = if (imeVisible) "true" else "false"
+                            webView.post {
+                                webView.evaluateJavascript(
+                                    "window.__maamSetNativeKbOpen&&window.__maamSetNativeKbOpen($jsFlag);",
+                                    null,
+                                )
+                            }
+                        }
+                        if (imeVisible) {
+                            val nav = insets.getInsets(WindowInsetsCompat.Type.navigationBars())
+                            val sys = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+                            WindowInsetsCompat.Builder(insets)
+                                .setInsets(WindowInsetsCompat.Type.ime(), Insets.NONE)
+                                .setInsets(
+                                    WindowInsetsCompat.Type.navigationBars(),
+                                    Insets.of(nav.left, nav.top, nav.right, 0),
+                                )
+                                .setInsets(
+                                    WindowInsetsCompat.Type.systemBars(),
+                                    Insets.of(sys.left, sys.top, sys.right, 0),
+                                )
+                                .build()
+                        } else {
+                            insets
+                        }
+                    }
+                    ViewCompat.requestApplyInsets(contentView)
+                }
+            }
+            runCatching {
+                compActivity.onBackPressedDispatcher.addCallback(
+                    compActivity,
+                    object : OnBackPressedCallback(true) {
+                        override fun handleOnBackPressed() {
+                            runCatching {
+                                webView.evaluateJavascript(
+                                    "(function(){ try { return typeof window.__maamHandleAndroidBack === 'function' ? Boolean(window.__maamHandleAndroidBack()) : false; } catch (_) { return false; } })()"
+                                ) { result ->
+                                    if (result != "true") {
+                                        val now = SystemClock.elapsedRealtime()
+                                        if (lastBackPressMs > 0L && now - lastBackPressMs <= 2000L) {
+                                            lastBackPressMs = 0L
+                                            activity.moveTaskToBack(true)
+                                        } else {
+                                            lastBackPressMs = now
+                                            Toast.makeText(
+                                                activity,
+                                                AccountSessionLanguage.text("再按一次返回退出应用", "Press back again to exit"),
+                                                Toast.LENGTH_SHORT
+                                            ).show()
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
-                }
-            )
+                )
+            }
         }
     }
 
     @Command
     fun setUiLanguage(invoke: Invoke) {
         AccountSessionLanguage.setEnglish(activity, invoke.parseArgs(UiLanguageArgs::class.java).english)
+        invoke.resolve(JSObject())
+    }
+
+    @Command
+    fun setUiTheme(invoke: Invoke) {
+        val dark = invoke.parseArgs(UiThemeArgs::class.java).dark
+        activity.applicationContext
+            .getSharedPreferences("maam_ui_prefs", Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean("effective_dark", dark)
+            .apply()
+        activity.runOnUiThread {
+            runCatching {
+                val window = activity.window ?: return@runCatching
+                val bgColor = if (dark) Color.parseColor("#0F141F") else Color.parseColor("#F5F7FB")
+                window.decorView.setBackgroundColor(bgColor)
+                window.statusBarColor = Color.TRANSPARENT
+                window.navigationBarColor = Color.TRANSPARENT
+                WindowCompat.getInsetsController(window, window.decorView).apply {
+                    isAppearanceLightStatusBars = !dark
+                    isAppearanceLightNavigationBars = !dark
+                }
+            }
+        }
         invoke.resolve(JSObject())
     }
 
@@ -269,13 +597,20 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
     fun checkCapabilities(invoke: Invoke) {
         activity.runOnUiThread {
             try {
-                val hasMultiProfile = WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)
+                val hasMultiProfile = runCatching {
+                    WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)
+                }.getOrDefault(false)
                 val profiles = JSArray()
+                var loadedFromProfileStore = false
                 if (hasMultiProfile) {
-                    for (name in ProfileStore.getInstance().allProfileNames) {
-                        profiles.put(name)
-                    }
-                } else {
+                    loadedFromProfileStore = runCatching {
+                        for (name in ProfileStore.getInstance().allProfileNames) {
+                            profiles.put(name)
+                        }
+                        true
+                    }.getOrDefault(false)
+                }
+                if (!loadedFromProfileStore) {
                     for (name in LegacyCookieVault.allProfileNames(activity)) {
                         profiles.put(name)
                     }
@@ -447,7 +782,7 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
                 }
                 clipboard.setPrimaryClip(clip)
                 invoke.resolve(JSObject())
-            } catch (error: Exception) {
+            } catch (error: Throwable) {
                 invoke.reject(AccountSessionLanguage.text("复制 Cookie 失败，请稍后重试", "Failed to copy cookies. Please retry later."))
             }
         }
@@ -551,7 +886,7 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
                         }
                     }
                 }
-            } catch (error: Exception) {
+            } catch (error: Throwable) {
                 invoke.reject(AccountSessionLanguage.text("导入 Cookie 失败，请检查格式后重试", "Failed to import cookies. Check format and retry."))
             }
         }
@@ -597,15 +932,31 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
                     .toSet()
                 if (cookieManager != null) {
                     val seen = HashSet<String>()
-                    for (rawUrl in args.urls) {
-                        val u = rawUrl.trim()
-                        if (u.isEmpty()) continue
+                    val parentExported = HashMap<String, String>()
+                    val orderedUrls = args.urls
+                        .map { it.trim() }
+                        .filter { it.isNotEmpty() }
+                        .sortedBy { rawUrl ->
+                            val h = try {
+                                Uri.parse(rawUrl).host?.lowercase()?.trimStart('.') ?: ""
+                            } catch (_: Throwable) {
+                                ""
+                            }
+                            if (allowedSet.contains(h)) 0 else 1
+                        }
+                    for (u in orderedUrls) {
                         val host = try {
                             Uri.parse(u).host?.lowercase()?.trimStart('.') ?: ""
-                        } catch (_: Exception) {
+                        } catch (_: Throwable) {
                             ""
                         }
                         if (host.isEmpty()) continue
+                        val isRootAllowed = allowedSet.contains(host)
+                        val parentRoot = if (!isRootAllowed) {
+                            allowedSet.firstOrNull { root -> host.endsWith(".$root") }
+                        } else {
+                            null
+                        }
                         val rawCookie = cookieManager.getCookie(u) ?: continue
                         for (pair in rawCookie.split(';')) {
                             val trimmed = pair.trim()
@@ -614,9 +965,15 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
                             val name = trimmed.substring(0, eqIdx).trim()
                             val value = trimmed.substring(eqIdx + 1).trim()
                             if (name.isEmpty()) continue
+                            if (parentRoot != null && parentExported["$parentRoot|$name"] == value) {
+                                continue
+                            }
                             val dedupKey = "$host|$name"
                             if (!seen.add(dedupKey)) continue
-                            val exportedDomain = if (!name.startsWith("__Host-") && allowedSet.contains(host)) {
+                            if (isRootAllowed) {
+                                parentExported["$host|$name"] = value
+                            }
+                            val exportedDomain = if (!name.startsWith("__Host-") && isRootAllowed) {
                                 ".$host"
                             } else {
                                 host
@@ -638,7 +995,7 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
                     put("cookies", arr)
                 }
                 invoke.resolve(ret)
-            } catch (error: Exception) {
+            } catch (error: Throwable) {
                 invoke.reject(AccountSessionLanguage.text("导出 Cookie 失败，请稍后重试", "Failed to export cookies. Please retry later."))
             }
         }
@@ -648,22 +1005,11 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
     fun openExternalUrl(invoke: Invoke) {
         val args = invoke.parseArgs(OpenExternalUrlArgs::class.java)
         activity.runOnUiThread {
-            try {
-                val uri = Uri.parse(args.url)
-                val scheme = uri.scheme?.lowercase() ?: ""
-                if (scheme != "http" && scheme != "https") {
-                    invoke.reject(AccountSessionLanguage.text("仅允许打开 http/https 外部链接", "Only http/https external URLs are allowed"))
-                    return@runOnUiThread
+            ExternalBrowserLauncher.open(activity, args.url)
+                .onSuccess { invoke.resolve(JSObject()) }
+                .onFailure { t ->
+                    invoke.reject(t.message ?: AccountSessionLanguage.text("无法调用系统浏览器打开链接", "Failed to open URL in system browser"))
                 }
-                val intent = Intent(Intent.ACTION_VIEW, uri).apply {
-                    addCategory(Intent.CATEGORY_BROWSABLE)
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                }
-                activity.startActivity(intent)
-                invoke.resolve(JSObject())
-            } catch (t: Throwable) {
-                invoke.reject(t.message ?: AccountSessionLanguage.text("无法调用系统浏览器打开链接", "Failed to open URL in system browser"))
-            }
         }
     }
 
@@ -681,17 +1027,22 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
                 val customTabPkg = runCatching {
                     CustomTabsClient.getPackageName(activity, null)
                 }.getOrNull()
-                val customTabsIntent = CustomTabsIntent.Builder()
-                    .setShowTitle(true)
-                    .setShareState(CustomTabsIntent.SHARE_STATE_OFF)
-                    .setInstantAppsEnabled(false)
-                    .build()
                 if (!customTabPkg.isNullOrBlank()) {
+                    val customTabsIntent = CustomTabsIntent.Builder()
+                        .setShowTitle(true)
+                        .setShareState(CustomTabsIntent.SHARE_STATE_OFF)
+                        .setInstantAppsEnabled(false)
+                        .build()
                     customTabsIntent.intent.`package` = customTabPkg
-                }
-                try {
-                    customTabsIntent.launchUrl(activity, uri)
-                } catch (_: Throwable) {
+                    try {
+                        customTabsIntent.launchUrl(activity, uri)
+                    } catch (_: Throwable) {
+                        val fallback = Intent(Intent.ACTION_VIEW, uri).apply {
+                            addCategory(Intent.CATEGORY_BROWSABLE)
+                        }
+                        activity.startActivity(fallback)
+                    }
+                } else {
                     val fallback = Intent(Intent.ACTION_VIEW, uri).apply {
                         addCategory(Intent.CATEGORY_BROWSABLE)
                     }
@@ -764,7 +1115,7 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
                 conn = (parsed.openConnection() as HttpURLConnection).apply {
                     instanceFollowRedirects = false
                     connectTimeout = 15_000
-                    readTimeout = 60_000
+                    readTimeout = 180_000
                     requestMethod = method
                     useCaches = false
                     args.headers?.forEach { (k, v) ->
@@ -788,7 +1139,7 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
                             val n = input.read(buf)
                             if (n <= 0) break
                             totalRead += n
-                            if (totalRead > 24 * 1024 * 1024) {
+                            if (totalRead > 128 * 1024 * 1024) {
                                 throw IllegalStateException(AccountSessionLanguage.text("响应内容过大", "Response body too large"))
                             }
                             out.write(buf, 0, n)
@@ -1060,21 +1411,26 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
         thread {
             try {
                 val mediaCache = File(context.applicationInfo.dataDir, "media_cache").canonicalFile
+                val filesMediaCache = File(context.filesDir, "media_cache").canonicalFile
                 val staging = File(context.cacheDir, "download_staging").canonicalFile
                 val source = File(args.source).canonicalFile
-                require((source.parentFile == mediaCache || source.parentFile == staging) && source.isFile) {
+                require(
+                    (source.parentFile == mediaCache ||
+                        source.parentFile == filesMediaCache ||
+                        source.parentFile == staging) && source.isFile
+                ) {
                     AccountSessionLanguage.text("缓存文件不存在", "Cached file not found")
                 }
                 val saved = AndroidDownloads.save(context, args.filename, args.mimeType) { out ->
                     source.inputStream().use { input -> input.copyTo(out) }
                 }
-                val location = if (saved.publicDownloads) {
-                    "Download/${saved.filename}"
-                } else {
-                    saved.directory?.resolve(saved.filename)?.absolutePath ?: saved.filename
+                val location = when {
+                    saved.inGallery -> "${saved.gallerySubdir ?: "Pictures/Diehao"}/${saved.filename}"
+                    saved.publicDownloads -> "Download/${saved.filename}"
+                    else -> saved.directory?.resolve(saved.filename)?.absolutePath ?: saved.filename
                 }
                 invoke.resolve(JSObject().apply { put("location", location) })
-            } catch (error: Exception) {
+            } catch (error: Throwable) {
                 invoke.reject(error.message ?: AccountSessionLanguage.text("保存文件失败", "Could not save file"))
             }
         }
@@ -1153,6 +1509,93 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
                 )
             }
         }
+    }
+
+    private fun resolvePhysicalBypassNetwork(context: Context): JSObject {
+        val result = JSObject().apply {
+            put("vpnActive", false)
+            put("networkHandle", "0")
+            put("interfaceName", "")
+        }
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            ?: return result
+        var vpnActive = false
+        var bestNetwork: Network? = null
+        var bestScore = -1
+        var bestIface = ""
+        val networks = runCatching { cm.allNetworks }.getOrNull().orEmpty()
+        for (net in networks) {
+            val caps = runCatching { cm.getNetworkCapabilities(net) }.getOrNull() ?: continue
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                vpnActive = true
+                continue
+            }
+            if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) ||
+                !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+            ) {
+                continue
+            }
+            val validatedBonus = if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) 100 else 0
+            val transportScore = when {
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> 30
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> 25
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> 15
+                else -> 5
+            }
+            val score = validatedBonus + transportScore
+            if (score > bestScore) {
+                bestScore = score
+                bestNetwork = net
+                bestIface = runCatching { cm.getLinkProperties(net)?.interfaceName.orEmpty() }.getOrDefault("")
+            }
+        }
+        val handleStr = if (bestNetwork != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            java.lang.Long.toUnsignedString(bestNetwork.networkHandle)
+        } else {
+            "0"
+        }
+        result.put("vpnActive", vpnActive)
+        result.put("networkHandle", handleStr)
+        result.put("interfaceName", bestIface)
+        return result
+    }
+
+    private fun registerBypassNetworkCallback(context: Context) {
+        if (bypassCallbackRegistered || Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+        bypassCallbackRegistered = true
+        val req = NetworkRequest.Builder()
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+            .build()
+        val notifyUpdate = {
+            runCatching {
+                val info = resolvePhysicalBypassNetwork(context)
+                val nextHandle = info.getString("networkHandle") ?: "0"
+                val vpnActive = info.getBoolean("vpnActive", false)
+                if (nextHandle != lastBypassNetworkHandle) {
+                    lastBypassNetworkHandle = nextHandle
+                    AccountSessionCoordinator.emitBypassNetworkChanged(nextHandle, vpnActive)
+                }
+            }
+        }
+        runCatching {
+            cm.registerNetworkCallback(req, object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) { notifyUpdate() }
+                override fun onLost(network: Network) { notifyUpdate() }
+                override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) { notifyUpdate() }
+            })
+        }
+    }
+
+    @Command
+    fun getBypassNetwork(invoke: Invoke) {
+        runCatching {
+            val info = resolvePhysicalBypassNetwork(activity.applicationContext)
+            lastBypassNetworkHandle = info.getString("networkHandle") ?: "0"
+            info
+        }.onSuccess { invoke.resolve(it) }
+            .onFailure { invoke.reject(it.message ?: "getBypassNetwork failed") }
     }
 
     @Command

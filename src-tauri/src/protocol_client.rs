@@ -51,11 +51,12 @@ pub fn build_fresh_protocol_http_client(
   timeout_secs: u64,
 ) -> Result<reqwest::Client, String> {
   let is_dynamic = proxy_url.is_some_and(crate::proxy_bridge::is_dynamic_rotating_proxy);
+  let connect_timeout_secs = timeout_secs.clamp(8, 18);
   let mut builder = crate::platform::new_reqwest_client_builder_with_alpn(true)
     .http1_only()
     .tcp_nodelay(true)
     .user_agent(CHROME_UA)
-    .connect_timeout(Duration::from_secs(10))
+    .connect_timeout(Duration::from_secs(connect_timeout_secs))
     .timeout(Duration::from_secs(timeout_secs));
   if is_dynamic {
     builder = builder.pool_max_idle_per_host(0);
@@ -82,12 +83,13 @@ pub fn build_fresh_http1_protocol_client(
   proxy_url: Option<&url::Url>,
   timeout_secs: u64,
 ) -> Result<reqwest::Client, String> {
+  let connect_timeout_secs = timeout_secs.clamp(8, 18);
   let mut builder = crate::platform::new_reqwest_client_builder_with_alpn(true)
     .user_agent(CHROME_UA)
     .http1_only()
     .tcp_nodelay(true)
     .pool_max_idle_per_host(0)
-    .connect_timeout(Duration::from_secs(12))
+    .connect_timeout(Duration::from_secs(connect_timeout_secs))
     .timeout(Duration::from_secs(timeout_secs));
   if let Some(upstream) = proxy_url {
     let effective = crate::proxy_bridge::resolve_local_http_proxy(upstream)?;
@@ -159,6 +161,37 @@ pub fn is_retryable_transport_or_tls_error(err: &reqwest::Error) -> bool {
     err.is_request(),
     err.is_body(),
   )
+}
+
+pub fn is_transient_pre_send_error_message(msg: &str) -> bool {
+  let low = msg.to_ascii_lowercase();
+  [
+    "连接超时",
+    "timed out",
+    "timeout",
+    "broken pipe",
+    "connection reset",
+    "unexpected eof",
+    "代理隧道",
+    "代理池",
+    "proxy connect",
+    "tunnel",
+    "502 bad gateway",
+    "503 service",
+    "504 gateway",
+    "http 502",
+    "http 503",
+    "http 504",
+    "http 429",
+    "tls",
+    "handshake",
+    "connection closed",
+    "channel closed",
+    "connection refused",
+    "dns error",
+  ]
+  .iter()
+  .any(|kw| low.contains(kw))
 }
 
 pub fn evict_protocol_http_client(proxy_url: Option<&url::Url>) {
@@ -262,6 +295,7 @@ fn has_any_ext(s: &str, exts: &[&str]) -> bool {
 
 const IMAGE_EXTS: &[&str] = &[
   ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".svg", ".avif", ".heic", ".heif", ".ico",
+  ".image",
 ];
 const VIDEO_EXTS: &[&str] = &[".mp4", ".webm", ".mov", ".m4v", ".mkv", ".avi"];
 const AUDIO_EXTS: &[&str] = &[".mp3", ".wav", ".ogg", ".m4a", ".aac", ".flac", ".opus"];
@@ -339,6 +373,22 @@ pub fn classify_media_kind(url: &str, mime: Option<&str>, name: Option<&str>) ->
     if has_any_ext(cand, ARCHIVE_EXTS) {
       return "file";
     }
+  }
+  if url_low.contains("mime_type=video")
+    || url_low.contains("/video/tos/")
+    || url_low.contains("bytevod.com")
+    || url_low.contains("douyinvod.com")
+    || url_low.contains("vlabvod.com")
+    || url_low.contains("flow-vod")
+  {
+    return "video";
+  }
+  if url_low.contains("mime_type=image")
+    || url_low.contains("imagex")
+    || url_low.contains("byteimg.com")
+    || url_low.contains("image_skill")
+  {
+    return "image";
   }
   "file"
 }
@@ -659,12 +709,32 @@ pub fn is_provider_first_party_media_url(
     return false;
   };
   let domains: &[&str] = match provider_id.as_str() {
-    "muse" => &["muse.ai", "hatch.ai", "metaaivm.com"],
+    "muse" => &[
+      "muse.ai",
+      "museai.com",
+      "hatch.ai",
+      "metaaivm.com",
+      "metaaiusercontent.com",
+      "ecto1usercontent.com",
+      "meta-agents-apps.workers.dev",
+    ],
     "cue" => &["manus.im", "cue.ai", "cue.im"],
     "hark" => &["hark.com", "hark.ai"],
     "dot" => &["openai.com", "chatgpt.com"],
     "gemini" => &["gemini.google.com", "google.com", "googleusercontent.com", "lh3.googleusercontent.com"],
-    "xiaodou" => &["doubao.com", "bytedance.com", "byteimg.com"],
+    "xiaodou" => &[
+      "doubao.com",
+      "bytedance.com",
+      "byteimg.com",
+      "bytevod.com",
+      "douyinvod.com",
+      "vlabvod.com",
+      "ibytedtos.com",
+      "bytecdn.cn",
+      "snssdk.com",
+      "365yg.com",
+      "oceancloudapi.com",
+    ],
     _ => &[],
   };
   domains
@@ -724,6 +794,9 @@ pub async fn fetch_media_response_with_timeout(
     let client = builder.build().ok()?;
     send_cookie &= is_provider_first_party_media_url(provider_id, url.as_str());
     let mut request = client.get(url.clone());
+    if provider_id.is_xiaodou() {
+      request = request.header(reqwest::header::REFERER, "https://www.doubao.com/");
+    }
     if send_cookie {
       request = request.header(reqwest::header::COOKIE, cookie_header);
     }
@@ -811,6 +884,25 @@ pub async fn fetch_media_as_data_url(
   Some(format!("data:{content_type};base64,{b64}"))
 }
 
+pub fn is_proxy_or_waf_html_error(status: u16, body: &str) -> bool {
+  if status == 407 || (500..600).contains(&status) {
+    return true;
+  }
+  if status == 403 {
+    let trimmed = body.trim_start();
+    let low = trimmed.to_ascii_lowercase();
+    return trimmed.starts_with('<')
+      || low.contains("<!doctype html")
+      || low.contains("<html")
+      || low.contains("just a moment")
+      || low.contains("cloudflare")
+      || low.contains("attention required")
+      || low.contains("access denied")
+      || low.contains("proxy");
+  }
+  false
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -885,5 +977,15 @@ mod tests {
     assert!(is_pre_send_connect_or_tls_chain("", true));
     assert!(!is_pre_send_connect_or_tls_chain("operation timed out", false));
     assert!(build_fresh_http1_protocol_client(None, 20).is_ok());
+  }
+
+  #[test]
+  fn detects_proxy_or_waf_html_error_without_false_positive_on_json_auth() {
+    assert!(is_proxy_or_waf_html_error(407, "Proxy Authentication Required"));
+    assert!(is_proxy_or_waf_html_error(502, "bad gateway"));
+    assert!(is_proxy_or_waf_html_error(403, "<!DOCTYPE html><html>Just a moment</html>"));
+    assert!(is_proxy_or_waf_html_error(403, "Cloudflare attention required"));
+    assert!(!is_proxy_or_waf_html_error(401, r#"{"error":"unauthorized"}"#));
+    assert!(!is_proxy_or_waf_html_error(403, r#"{"error":"session expired"}"#));
   }
 }

@@ -87,12 +87,23 @@ pub async fn check_session(
     Ok(r) => r,
     Err(e) => return ProtocolOutcome::FallbackWebView(format!("Hark 会话检查请求失败: {e}")),
   };
-  if resp.status().as_u16() == 401 || resp.status().as_u16() == 403 {
-    return ProtocolOutcome::NeedsAuth("Hark 登录已过期".to_string());
-  }
+  let status = resp.status().as_u16();
   let Ok(text) = resp.text().await else {
     return ProtocolOutcome::FallbackWebView("读取 Hark 会话响应失败".to_string());
   };
+  if crate::protocol_client::is_proxy_or_waf_html_error(status, &text) {
+    return ProtocolOutcome::FallbackWebView(format!(
+      "代理或网络访问异常 (HTTP {status})，请检查代理节点"
+    ));
+  }
+  if status == 401 || status == 403 {
+    return ProtocolOutcome::NeedsAuth("Hark 登录已过期".to_string());
+  }
+  if !(200..300).contains(&status) {
+    return ProtocolOutcome::FallbackWebView(format!(
+      "Hark 接口 HTTP {status}，请检查代理或稍后重试"
+    ));
+  }
   let trimmed = text.trim();
   if trimmed == "null" || trimmed.is_empty() {
     return ProtocolOutcome::NeedsAuth("Hark 未登录".to_string());
@@ -101,8 +112,9 @@ pub async fn check_session(
     if v.get("user").is_some() || v.get("session").is_some() {
       return ProtocolOutcome::Ok(true);
     }
+    return ProtocolOutcome::NeedsAuth("Hark 会话无效".to_string());
   }
-  ProtocolOutcome::NeedsAuth("Hark 会话无效".to_string())
+  ProtocolOutcome::FallbackWebView("Hark 会话响应格式异常，请检查代理节点".to_string())
 }
 
 fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
@@ -210,7 +222,7 @@ fn parse_hark_billing_summary(node: &Value) -> Option<(Option<String>, Option<u8
         .and_then(|v| v.as_str())
         .map(str::trim)
         .unwrap_or("");
-      let short_plan = if raw_plan.len() >= 5 && raw_plan[..5].eq_ignore_ascii_case("hark ") {
+      let short_plan = if raw_plan.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("hark ")) {
         raw_plan[5..].trim()
       } else {
         raw_plan
@@ -357,16 +369,27 @@ pub async fn fetch_account_status(
     Ok(r) => r,
     Err(e) => return ProtocolOutcome::FallbackWebView(format!("请求 Hark 会话失败: {e}")),
   };
-  if sess_resp.status().as_u16() == 401 || sess_resp.status().as_u16() == 403 {
+  let sess_status = sess_resp.status().as_u16();
+  let sess_text = sess_resp.text().await.unwrap_or_default();
+  if crate::protocol_client::is_proxy_or_waf_html_error(sess_status, &sess_text) {
+    return ProtocolOutcome::FallbackWebView(format!(
+      "代理或网络访问异常 (HTTP {sess_status})，请检查代理节点"
+    ));
+  }
+  if sess_status == 401 || sess_status == 403 {
     return ProtocolOutcome::NeedsAuth("Hark 登录已过期".to_string());
   }
-  let sess_text = sess_resp.text().await.unwrap_or_default();
+  if !(200..300).contains(&sess_status) {
+    return ProtocolOutcome::FallbackWebView(format!(
+      "Hark 接口 HTTP {sess_status}，请检查代理或稍后重试"
+    ));
+  }
   let trimmed = sess_text.trim();
   if trimmed == "null" || trimmed.is_empty() {
     return ProtocolOutcome::NeedsAuth("Hark 未登录".to_string());
   }
   let Ok(sess_val) = serde_json::from_str::<Value>(trimmed) else {
-    return ProtocolOutcome::NeedsAuth("Hark 会话无效".to_string());
+    return ProtocolOutcome::FallbackWebView("Hark 会话响应格式异常，请检查代理节点".to_string());
   };
   if sess_val.get("user").is_none() && sess_val.get("session").is_none() {
     return ProtocolOutcome::NeedsAuth("Hark 会话无效".to_string());
@@ -394,6 +417,12 @@ pub async fn fetch_account_status(
   {
     let code = bill_resp.status().as_u16();
     if code == 401 || code == 403 {
+      let bill_text = bill_resp.text().await.unwrap_or_default();
+      if crate::protocol_client::is_proxy_or_waf_html_error(code, &bill_text) {
+        return ProtocolOutcome::FallbackWebView(format!(
+          "代理或网络访问异常 (HTTP {code})，请检查代理节点"
+        ));
+      }
       return ProtocolOutcome::NeedsAuth("Hark 登录已过期".to_string());
     }
     if bill_resp.status().is_success() {
@@ -1255,9 +1284,21 @@ async fn upload_hark_attachments(
 ) -> Result<Vec<Value>, String> {
   let mut out = Vec::with_capacity(attachments.len());
   for att in attachments {
-    let raw_bytes = base64::engine::general_purpose::STANDARD
-      .decode(att.data_base64.trim())
-      .map_err(|e| format!("解码附件「{}」失败: {e}", att.name))?;
+    let raw_bytes = if !att.data_base64.trim().is_empty() {
+      base64::engine::general_purpose::STANDARD
+        .decode(att.data_base64.trim())
+        .map_err(|e| format!("解码附件「{}」失败: {e}", att.name))?
+    } else if let Some(ref lp) = att.local_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+      let meta = std::fs::metadata(lp).map_err(|e| format!("无法读取附件「{}」: {e}", att.name))?;
+      if meta.len() > 50 * 1024 * 1024 {
+        return Err(format!("附件「{}」超过 50MB 上传限制", att.name));
+      }
+      tokio::fs::read(lp)
+        .await
+        .map_err(|e| format!("读取附件「{}」失败: {e}", att.name))?
+    } else {
+      return Err(format!("附件「{}」缺少二进制内容", att.name));
+    };
     let byte_len = raw_bytes.len() as u64;
     let mime = if att.mime_type.trim().is_empty() {
       "application/octet-stream"
@@ -1698,6 +1739,30 @@ pub async fn resolve_approval_and_resume(
   decision_value: &str,
   progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
 ) -> ProtocolOutcome<ProtocolReply> {
+  resolve_approval_and_resume_with_ignored(
+    proxy_url,
+    cookie_header,
+    conversation_id,
+    dispatch_id,
+    request_id,
+    decision_value,
+    None,
+    progress_tx,
+  )
+  .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn resolve_approval_and_resume_with_ignored(
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  conversation_id: &str,
+  dispatch_id: &str,
+  request_id: &str,
+  decision_value: &str,
+  extra_ignored_ids: Option<&HashSet<String>>,
+  progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+) -> ProtocolOutcome<ProtocolReply> {
   if cookie_header.trim().is_empty() {
     return ProtocolOutcome::NeedsAuth("缺少 Hark 登录 Cookie".to_string());
   }
@@ -1710,7 +1775,7 @@ pub async fn resolve_approval_and_resume(
     Err(e) => return ProtocolOutcome::FallbackWebView(e),
   };
 
-  let mut ignored_ids = HashSet::new();
+  let mut ignored_ids = extra_ignored_ids.cloned().unwrap_or_default();
   if !request_id.trim().is_empty() {
     ignored_ids.insert(request_id.trim().to_string());
   }
@@ -1821,24 +1886,41 @@ pub async fn resolve_approval_and_resume(
     }
   }
 
-  let body = serde_json::json!({
-    "conversationId": cid,
-    "dispatchId": dispatch_id,
-    "requestId": request_id,
-    "type": "user_input",
-    "value": decision_value,
-  });
-  let resp = match client
-    .post(format!("{HARK_API_BASE}/messages/tool-response"))
-    .headers(hark_headers(cookie_header))
-    .json(&body)
-    .send()
-    .await
-  {
+  let submit_decision = |client: &reqwest::Client, val: &str| {
+    let body = serde_json::json!({
+      "conversationId": cid,
+      "dispatchId": dispatch_id,
+      "requestId": request_id,
+      "type": "user_input",
+      "value": val,
+    });
+    client
+      .post(format!("{HARK_API_BASE}/messages/tool-response"))
+      .headers(hark_headers(cookie_header))
+      .json(&body)
+      .send()
+  };
+  let mut resp = match submit_decision(&client, decision_value).await {
     Ok(r) => r,
     Err(e) => return ProtocolOutcome::FallbackWebView(format!("Hark 提交审批失败: {e}")),
   };
-  let status = resp.status().as_u16();
+  let mut status = resp.status().as_u16();
+  let dec_low = decision_value.trim().to_ascii_lowercase();
+  let is_negative = dec_low.contains("deny")
+    || dec_low.contains("reject")
+    || dec_low.contains("cancel")
+    || dec_low.contains("decline");
+  if matches!(status, 400 | 422) && !is_negative && dec_low != "allow" && dec_low != "approve" {
+    for fallback_val in ["allow", "approve"] {
+      if let Ok(r2) = submit_decision(&client, fallback_val).await {
+        status = r2.status().as_u16();
+        resp = r2;
+        if resp.status().is_success() || matches!(status, 404 | 409 | 410) {
+          break;
+        }
+      }
+    }
+  }
   if status == 401 || status == 403 {
     return ProtocolOutcome::NeedsAuth("Hark 登录已过期".to_string());
   }
@@ -1852,6 +1934,13 @@ pub async fn resolve_approval_and_resume(
   }
 
   for m in messages.values_mut() {
+    if m
+      .pending_approval
+      .as_ref()
+      .is_some_and(|pa| ignored_ids.contains(&pa.approval_id))
+    {
+      m.pending_approval = None;
+    }
     let low = m.job_status.to_ascii_lowercase();
     if matches!(
       low.as_str(),

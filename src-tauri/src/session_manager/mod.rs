@@ -52,7 +52,7 @@ const AUTO_ROUTE_STICKY_MAX_USED_PCT: u8 = 85;
 const AUTO_ROUTE_COOLDOWN_MS: u64 = 120_000;
 const LEFT_PANE_WIDTH: f64 = 340.0;
 #[cfg_attr(not(desktop), allow(dead_code))]
-const DESKTOP_WEBVIEW_TOP_OFFSET: f64 = 52.0;
+const DESKTOP_WEBVIEW_TOP_OFFSET: f64 = 130.0;
 #[cfg(desktop)]
 const DESKTOP_RIGHT_DRAWER_WIDTH: f64 = 258.0;
 #[cfg(desktop)]
@@ -60,6 +60,29 @@ const GROUP_MAX_CONCURRENT_WORKERS: usize = 6;
 #[cfg(desktop)]
 const MAX_CONCURRENT_PREWARMS: usize = 3;
 
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum CloudAutoPushOutcome {
+  Skipped,
+  Succeeded,
+  RetryableError,
+  FatalPassphrase(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CloudAutoPushTrigger {
+  Dirty,
+  Periodic,
+  Immediate,
+}
+
+#[derive(Default)]
+pub(super) struct CloudAutoPushState {
+  last_push_at: Option<std::time::Instant>,
+  consecutive_failures: u32,
+  next_retry_at: Option<std::time::Instant>,
+  fatal_passphrase: Option<String>,
+}
 
 mod webview_scripts;
 use webview_scripts::*;
@@ -162,6 +185,14 @@ pub struct ManagerSnapshot {
   pub cloud_account: crate::storage::CloudAccountSnapshot,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyPoolAccountAssignment {
+  pub member: AccountKey,
+  #[serde(default)]
+  pub node_id: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProxyPoolNodeTestResult {
@@ -213,6 +244,7 @@ struct WarmDesktopEntry {
   watcher_running: bool,
   probe_notify: Arc<tokio::sync::Notify>,
   last_used_ms: u64,
+  proxy_timeout_deadline_ms: u64,
   alive_flag: Arc<AtomicBool>,
   suspended: Arc<AtomicBool>,
 }
@@ -477,7 +509,6 @@ pub(crate) struct InnerState {
   cookie_checked_at: HashMap<AccountKey, u64>,
   #[cfg(desktop)]
   in_flight_group_members: HashMap<AccountKey, usize>,
-  in_flight_protocol_muse: HashMap<AccountKey, usize>,
   recent_muse_activity_ms: HashMap<AccountKey, u64>,
   group_context_synced: HashMap<(String, AccountKey), (u64, u64)>,
   group_member_context_ids: HashMap<(String, AccountKey), HashSet<String>>,
@@ -767,6 +798,11 @@ fn is_dangerous_protocol_approval(approval: &DirectApprovalRequest) -> bool {
     "card_fill",
     "credit card",
     "credential",
+    "credential_selection_required",
+    "vault_preapproval",
+    "stripe_link_checkout_approval",
+    "payment_checkout",
+    "fill_envelope",
     "oauth_revoke",
     "account_delete",
     "rm -rf",
@@ -971,17 +1007,37 @@ pub(crate) async fn auto_resolve_protocol_approvals(
     };
 
     let next_outcome = if provider_id.is_muse() {
-      crate::protocol_muse::resolve_approval_and_resume_in_session(
+      let muse_sid = last_thread_url
+        .as_deref()
+        .and_then(crate::protocol_muse::parse_muse_session_id_from_thread_url)
+        .or_else(|| {
+          approval
+            .conversation_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+        });
+      let pick_fn = |req: &DirectApprovalRequest| {
+        pick_protocol_auto_approve_decision(&ProviderId::muse(), req)
+      };
+      let inline_aa = crate::protocol_muse::MuseInlineAutoApprove {
+        enabled: auto_approve_flag,
+        max_rounds: MAX_PROTOCOL_AUTO_APPROVALS,
+        pick_decision: &pick_fn,
+      };
+      Box::pin(crate::protocol_muse::resolve_approval_and_resume_in_session_with_auto_approve(
         proxy_url,
         cookie_header,
-        approval.conversation_id.as_deref(),
+        muse_sid.as_deref(),
         &approval.approval_id,
         &decision,
         approval.message_revision,
         approval.allow_always_scope.as_deref(),
         Some(&seen_ids),
         step_tx,
-      )
+        Some(&inline_aa),
+      ))
       .await
     } else {
       let cid = approval
@@ -996,13 +1052,14 @@ pub(crate) async fn auto_resolve_protocol_approvals(
         })
         .unwrap_or_default();
       let did = approval.dispatch_id.as_deref().unwrap_or("");
-      crate::protocol_hark::resolve_approval_and_resume(
+      crate::protocol_hark::resolve_approval_and_resume_with_ignored(
         proxy_url,
         cookie_header,
         &cid,
         did,
         &approval.approval_id,
         &decision,
+        Some(&seen_ids),
         step_tx,
       )
       .await
@@ -1068,6 +1125,7 @@ pub struct SessionManager {
   visible_extra_view_ids: Arc<std::sync::Mutex<HashSet<u64>>>,
   view_counter: AtomicU64,
   last_sync_timestamp: AtomicU64,
+  quota_refresh_running: AtomicBool,
   minimize_to_tray: AtomicBool,
   pub(crate) auto_approve: AtomicBool,
   ui_zoom_percent: AtomicU16,
@@ -1081,7 +1139,10 @@ pub struct SessionManager {
   last_pushed_mutation_version: AtomicU64,
   auth_sync_push_seq: AtomicU64,
   last_resume_pull_ms: AtomicU64,
+  last_events_resume_pull_ms: AtomicU64,
   webdav_sync_lock: tokio::sync::Mutex<()>,
+  cloud_push_state: std::sync::Mutex<CloudAutoPushState>,
+  sync_cookie_cache: std::sync::Mutex<HashMap<String, Vec<crate::platform::ImportedCookieSpec>>>,
   #[cfg(desktop)]
   download_counter: AtomicU64,
   #[cfg(desktop)]
@@ -1104,6 +1165,7 @@ pub struct SessionManager {
   cue_listeners: std::sync::Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>,
   pub(crate) cue_account_turn_locks: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
   group_cue_watchers: std::sync::Mutex<HashMap<(String, String), tokio::sync::watch::Sender<bool>>>,
+  group_muse_watchers: std::sync::Mutex<HashMap<(String, String), tokio::sync::watch::Sender<bool>>>,
   dot_followup_watchers: std::sync::Mutex<HashMap<String, (String, tokio::sync::watch::Sender<bool>)>>,
   group_webview_interactions:
     std::sync::Mutex<HashMap<String, tokio::sync::oneshot::Sender<(String, Option<String>)>>>,
@@ -1118,7 +1180,35 @@ pub struct SessionManager {
   pub(crate) im_channels: Arc<crate::im_channel::ImChannelRuntime>,
   self_hosted_rt: Arc<crate::self_hosted_sync::SelfHostedRealtimeRuntime>,
   group_stop_versions: std::sync::Mutex<HashMap<String, u64>>,
+  in_flight_protocol_muse: std::sync::Mutex<HashMap<AccountKey, usize>>,
   pub(crate) inner: Mutex<InnerState>,
+}
+
+struct MuseInFlightGuard<'a> {
+  map: &'a std::sync::Mutex<HashMap<AccountKey, usize>>,
+  key: AccountKey,
+}
+
+impl<'a> MuseInFlightGuard<'a> {
+  fn enter(map: &'a std::sync::Mutex<HashMap<AccountKey, usize>>, key: AccountKey) -> Self {
+    if let Ok(mut guard) = map.lock() {
+      *guard.entry(key.clone()).or_insert(0) += 1;
+    }
+    Self { map, key }
+  }
+}
+
+impl Drop for MuseInFlightGuard<'_> {
+  fn drop(&mut self) {
+    if let Ok(mut guard) = self.map.lock() {
+      if let Some(cnt) = guard.get_mut(&self.key) {
+        *cnt = cnt.saturating_sub(1);
+        if *cnt == 0 {
+          guard.remove(&self.key);
+        }
+      }
+    }
+  }
 }
 
 impl SessionManager {
@@ -1218,6 +1308,7 @@ impl SessionManager {
       visible_extra_view_ids: Arc::new(std::sync::Mutex::new(HashSet::new())),
       view_counter: AtomicU64::new(1),
       last_sync_timestamp: AtomicU64::new(0),
+      quota_refresh_running: AtomicBool::new(false),
       minimize_to_tray: AtomicBool::new(initial_minimize),
       auto_approve: AtomicBool::new(initial_auto_approve),
       ui_zoom_percent: AtomicU16::new(initial_ui_zoom),
@@ -1231,7 +1322,10 @@ impl SessionManager {
       last_pushed_mutation_version: AtomicU64::new(0),
       auth_sync_push_seq: AtomicU64::new(0),
       last_resume_pull_ms: AtomicU64::new(0),
+      last_events_resume_pull_ms: AtomicU64::new(0),
       webdav_sync_lock: tokio::sync::Mutex::new(()),
+      cloud_push_state: std::sync::Mutex::new(CloudAutoPushState::default()),
+      sync_cookie_cache: std::sync::Mutex::new(HashMap::new()),
       #[cfg(desktop)]
       download_counter: AtomicU64::new(1),
       #[cfg(desktop)]
@@ -1253,6 +1347,7 @@ impl SessionManager {
       cue_listeners: std::sync::Mutex::new(HashMap::new()),
       cue_account_turn_locks: std::sync::Mutex::new(HashMap::new()),
       group_cue_watchers: std::sync::Mutex::new(HashMap::new()),
+      group_muse_watchers: std::sync::Mutex::new(HashMap::new()),
       dot_followup_watchers: std::sync::Mutex::new(HashMap::new()),
       group_webview_interactions: std::sync::Mutex::new(HashMap::new()),
       remote_tool_waiters: std::sync::Mutex::new(HashMap::new()),
@@ -1264,6 +1359,7 @@ impl SessionManager {
       im_channels,
       self_hosted_rt,
       group_stop_versions: std::sync::Mutex::new(HashMap::new()),
+      in_flight_protocol_muse: std::sync::Mutex::new(HashMap::new()),
       inner: Mutex::new(InnerState {
         storage: loaded.storage,
         app_data_dir,
@@ -1280,7 +1376,6 @@ impl SessionManager {
         cookie_checked_at: HashMap::new(),
         #[cfg(desktop)]
         in_flight_group_members: HashMap::new(),
-        in_flight_protocol_muse: HashMap::new(),
         recent_muse_activity_ms: HashMap::new(),
         group_context_synced: HashMap::new(),
         group_member_context_ids: HashMap::new(),
@@ -1306,8 +1401,8 @@ impl SessionManager {
         desktop_top_offset: DESKTOP_WEBVIEW_TOP_OFFSET,
         desktop_right_inset: 0.0,
         desktop_bottom_inset: 0.0,
-        desktop_css_zoom_x: 1.0,
-        desktop_css_zoom_y: 1.0,
+        desktop_css_zoom_x: (initial_ui_zoom as f64) / 100.0,
+        desktop_css_zoom_y: (initial_ui_zoom as f64) / 100.0,
         #[cfg(desktop)]
         desktop_extra_webviews: Vec::new(),
         #[cfg(desktop)]
@@ -1383,12 +1478,9 @@ impl SessionManager {
     checkpoint: Option<crate::protocol_client::SubmissionCheckpoint<'_, bool>>,
   ) -> crate::protocol_client::ProtocolOutcome<crate::protocol_client::ProtocolReply> {
     let base_key = base_account_key(key);
+    let _in_flight_guard = MuseInFlightGuard::enter(&self.in_flight_protocol_muse, base_key.clone());
     {
       let mut locked = self.inner.lock().await;
-      *locked
-        .in_flight_protocol_muse
-        .entry(base_key.clone())
-        .or_insert(0) += 1;
       locked.recent_muse_activity_ms.insert(base_key.clone(), now_ms());
     }
     let muse_auto = crate::protocol_muse::MuseInlineAutoApprove {
@@ -1396,7 +1488,7 @@ impl SessionManager {
       max_rounds: MAX_PROTOCOL_AUTO_APPROVALS,
       pick_decision: &pick_muse_auto_approve_decision,
     };
-    let res = crate::protocol_muse::send_and_stream_reply_with_auto_approve(
+    let res = Box::pin(crate::protocol_muse::send_and_stream_reply_with_auto_approve(
       proxy_url,
       cookie_header,
       prompt,
@@ -1404,15 +1496,10 @@ impl SessionManager {
       progress_tx,
       Some(&muse_auto),
       checkpoint,
-    )
+    ))
     .await;
+    drop(_in_flight_guard);
     let mut locked = self.inner.lock().await;
-    if let Some(cnt) = locked.in_flight_protocol_muse.get_mut(&base_key) {
-      *cnt = cnt.saturating_sub(1);
-      if *cnt == 0 {
-        locked.in_flight_protocol_muse.remove(&base_key);
-      }
-    }
     let now = now_ms();
     locked.recent_muse_activity_ms.insert(base_key, now);
     locked
@@ -1434,12 +1521,9 @@ impl SessionManager {
     checkpoint: Option<crate::protocol_client::SubmissionCheckpoint<'_, bool>>,
   ) -> crate::protocol_client::ProtocolOutcome<crate::protocol_client::ProtocolReply> {
     let base_key = base_account_key(key);
+    let _in_flight_guard = MuseInFlightGuard::enter(&self.in_flight_protocol_muse, base_key.clone());
     {
       let mut locked = self.inner.lock().await;
-      *locked
-        .in_flight_protocol_muse
-        .entry(base_key.clone())
-        .or_insert(0) += 1;
       locked.recent_muse_activity_ms.insert(base_key.clone(), now_ms());
     }
     let muse_auto = crate::protocol_muse::MuseInlineAutoApprove {
@@ -1447,7 +1531,7 @@ impl SessionManager {
       max_rounds: MAX_PROTOCOL_AUTO_APPROVALS,
       pick_decision: &pick_muse_auto_approve_decision,
     };
-    let res = crate::protocol_muse::send_side_chat_stream_reply(
+    let res = Box::pin(crate::protocol_muse::send_side_chat_stream_reply(
       &key.uuid,
       title,
       proxy_url,
@@ -1457,15 +1541,10 @@ impl SessionManager {
       progress_tx,
       Some(&muse_auto),
       checkpoint,
-    )
+    ))
     .await;
+    drop(_in_flight_guard);
     let mut locked = self.inner.lock().await;
-    if let Some(cnt) = locked.in_flight_protocol_muse.get_mut(&base_key) {
-      *cnt = cnt.saturating_sub(1);
-      if *cnt == 0 {
-        locked.in_flight_protocol_muse.remove(&base_key);
-      }
-    }
     let now = now_ms();
     locked.recent_muse_activity_ms.insert(base_key, now);
     locked
@@ -1486,14 +1565,14 @@ impl SessionManager {
     attachments: &[crate::protocol_client::DirectUploadAttachment],
     progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     checkpoint: Option<crate::protocol_client::SubmissionCheckpoint<'_, bool>>,
-  ) -> crate::protocol_client::ProtocolOutcome<crate::protocol_client::ProtocolReply> {
+  ) -> (
+    crate::protocol_client::ProtocolOutcome<crate::protocol_client::ProtocolReply>,
+    Option<String>,
+  ) {
     let base_key = base_account_key(key);
+    let _in_flight_guard = MuseInFlightGuard::enter(&self.in_flight_protocol_muse, base_key.clone());
     {
       let mut locked = self.inner.lock().await;
-      *locked
-        .in_flight_protocol_muse
-        .entry(base_key.clone())
-        .or_insert(0) += 1;
       locked.recent_muse_activity_ms.insert(base_key.clone(), now_ms());
     }
     let muse_auto = crate::protocol_muse::MuseInlineAutoApprove {
@@ -1501,7 +1580,7 @@ impl SessionManager {
       max_rounds: MAX_PROTOCOL_AUTO_APPROVALS,
       pick_decision: &pick_muse_auto_approve_decision,
     };
-    let res = crate::protocol_muse::send_group_session_stream_reply(
+    let res = Box::pin(crate::protocol_muse::send_group_session_stream_reply_with_thread(
       &key.uuid,
       group_title,
       bound_thread_url,
@@ -1512,15 +1591,58 @@ impl SessionManager {
       progress_tx,
       Some(&muse_auto),
       checkpoint,
-    )
+    ))
     .await;
+    drop(_in_flight_guard);
     let mut locked = self.inner.lock().await;
-    if let Some(cnt) = locked.in_flight_protocol_muse.get_mut(&base_key) {
-      *cnt = cnt.saturating_sub(1);
-      if *cnt == 0 {
-        locked.in_flight_protocol_muse.remove(&base_key);
-      }
+    let now = now_ms();
+    locked.recent_muse_activity_ms.insert(base_key, now);
+    locked
+      .recent_muse_activity_ms
+      .retain(|_, ts| now.saturating_sub(*ts) <= 300_000);
+    res
+  }
+
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) async fn resolve_muse_approval_with_tracking(
+    &self,
+    key: &AccountKey,
+    proxy_url: Option<&Url>,
+    cookie_header: &str,
+    session_id: Option<&str>,
+    approval_id: &str,
+    decision: &str,
+    expected_message_revision: Option<i64>,
+    allow_always_scope: Option<&str>,
+    progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    allow_inline_auto: bool,
+  ) -> crate::protocol_client::ProtocolOutcome<crate::protocol_client::ProtocolReply> {
+    let base_key = base_account_key(key);
+    let _in_flight_guard = MuseInFlightGuard::enter(&self.in_flight_protocol_muse, base_key.clone());
+    {
+      let mut locked = self.inner.lock().await;
+      locked.recent_muse_activity_ms.insert(base_key.clone(), now_ms());
     }
+    let muse_auto = crate::protocol_muse::MuseInlineAutoApprove {
+      enabled: &self.auto_approve,
+      max_rounds: MAX_PROTOCOL_AUTO_APPROVALS,
+      pick_decision: &pick_muse_auto_approve_decision,
+    };
+    let res = Box::pin(crate::protocol_muse::resolve_approval_and_resume_in_session_with_auto_approve(
+      proxy_url,
+      cookie_header,
+      session_id,
+      approval_id,
+      decision,
+      expected_message_revision,
+      allow_always_scope,
+      None,
+      progress_tx,
+      allow_inline_auto.then_some(&muse_auto),
+    ))
+    .await;
+    drop(_in_flight_guard);
+    let mut locked = self.inner.lock().await;
     let now = now_ms();
     locked.recent_muse_activity_ms.insert(base_key, now);
     locked
@@ -1532,10 +1654,15 @@ impl SessionManager {
   fn start_webview_auto_approve_watcher(self: &Arc<Self>, app: AppHandle) {
     let mgr = Arc::clone(self);
     tauri::async_runtime::spawn(async move {
-      let triggered_waiting: Arc<std::sync::Mutex<HashSet<(String, String)>>> =
-        Arc::new(std::sync::Mutex::new(HashSet::new()));
+      let triggered_waiting: Arc<std::sync::Mutex<HashMap<(String, String), std::time::Instant>>> =
+        Arc::new(std::sync::Mutex::new(HashMap::new()));
       let msg_auto_counts: Arc<std::sync::Mutex<HashMap<String, usize>>> =
         Arc::new(std::sync::Mutex::new(HashMap::new()));
+      let mut idle_empty_polls: u32 = 0;
+      let mut last_target_sig: Vec<AccountKey> = Vec::new();
+      let mut last_cold_muse_sweep: Option<std::time::Instant> = None;
+      let mut cold_backoff: HashMap<AccountKey, (u32, std::time::Instant)> = HashMap::new();
+      let mut cold_cursor: usize = 0;
       loop {
         if !mgr.auto_approve.load(Ordering::SeqCst) {
           if let Ok(mut g) = triggered_waiting.lock() {
@@ -1544,10 +1671,16 @@ impl SessionManager {
           if let Ok(mut c) = msg_auto_counts.lock() {
             c.clear();
           }
-          tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+          idle_empty_polls = 0;
+          last_target_sig.clear();
+          last_cold_muse_sweep = None;
+          cold_backoff.clear();
+          cold_cursor = 0;
+          tokio::time::sleep(std::time::Duration::from_secs(2)).await;
           continue;
         }
         if let Ok(mut g) = triggered_waiting.lock() {
+          g.retain(|_, ts| ts.elapsed() < std::time::Duration::from_secs(120));
           if g.len() > 256 {
             g.clear();
           }
@@ -1558,13 +1691,25 @@ impl SessionManager {
           }
         }
         let now = now_ms();
-        let (targets, pending_group_approvals, pending_direct_approvals, resolving_muse_accounts) = {
+        let (
+          targets,
+          cold_targets_set,
+          pending_group_approvals,
+          pending_direct_approvals,
+          resolving_muse_accounts,
+          target_sig,
+          has_hot_muse_activity,
+        ) = {
           let locked = mgr.inner.lock().await;
           let mut seen = HashSet::new();
           let mut out: Vec<(AccountKey, Option<Url>)> = Vec::new();
           let mut group_ap: Vec<(String, String, String, String)> = Vec::new();
           let mut direct_ap: Vec<(ProviderId, String, String, String, String)> = Vec::new();
-          let mut resolving_muse: HashSet<AccountKey> = HashSet::new();
+          let mut resolving_muse: HashSet<AccountKey> = mgr
+            .in_flight_protocol_muse
+            .lock()
+            .map(|g| g.keys().cloned().collect())
+            .unwrap_or_default();
 
           let mut push_muse_target = |key: &AccountKey, require_webview: bool| {
             let base = base_account_key(key);
@@ -1595,15 +1740,24 @@ impl SessionManager {
             #[cfg(desktop)]
             let webview_open = true;
             if webview_open {
-              push_muse_target(&slot.account_key, true);
+              push_muse_target(&slot.account_key, false);
+            }
+          }
+          #[cfg(desktop)]
+          for (extra_key, _, _, _, _, _) in &locked.desktop_extra_webviews {
+            push_muse_target(extra_key, false);
+          }
+          #[cfg(desktop)]
+          for (k, entry) in &locked.warm_pool {
+            if entry.alive_flag.load(Ordering::SeqCst)
+              && !entry.suspended.load(Ordering::SeqCst)
+            {
+              push_muse_target(k, false);
             }
           }
           #[cfg(desktop)]
           for k in locked.in_flight_group_members.keys() {
             push_muse_target(k, true);
-          }
-          for k in locked.in_flight_protocol_muse.keys() {
-            push_muse_target(k, false);
           }
           for (k, ts) in &locked.recent_muse_activity_ms {
             if now.saturating_sub(*ts) <= 300_000 {
@@ -1617,12 +1771,16 @@ impl SessionManager {
             if used >= MAX_PROTOCOL_AUTO_APPROVALS {
               return false;
             }
-            if trig.insert((mid.to_string(), aid.to_string())) {
-              cnts.insert(mid.to_string(), used + 1);
-              true
-            } else {
-              false
+            let key = (mid.to_string(), aid.to_string());
+            if trig
+              .get(&key)
+              .is_some_and(|ts| ts.elapsed() < std::time::Duration::from_secs(25))
+            {
+              return false;
             }
+            trig.insert(key, std::time::Instant::now());
+            cnts.insert(mid.to_string(), used + 1);
+            true
           };
           for g in &locked.store.group_chats {
             for m in &g.messages {
@@ -1677,8 +1835,90 @@ impl SessionManager {
               }
             }
           }
-          (out, group_ap, direct_ap, resolving_muse)
+          drop(push_muse_target);
+          let mut target_sig: Vec<AccountKey> = out.iter().map(|(k, _)| k.clone()).collect();
+          target_sig.sort_by(|a, b| {
+            a.provider_id
+              .as_str()
+              .cmp(b.provider_id.as_str())
+              .then_with(|| a.uuid.cmp(&b.uuid))
+          });
+          let mut cold_targets_set: HashSet<AccountKey> = HashSet::new();
+          let cold_interval = if cfg!(desktop) && !mgr.main_window_focused.load(Ordering::SeqCst) {
+            std::time::Duration::from_secs(180)
+          } else {
+            std::time::Duration::from_secs(60)
+          };
+          let cold_due = last_cold_muse_sweep
+            .map(|ts| ts.elapsed() >= cold_interval)
+            .unwrap_or(true);
+          if cold_due {
+            last_cold_muse_sweep = Some(std::time::Instant::now());
+            let now_inst = std::time::Instant::now();
+            let mut eligible_cold: Vec<(AccountKey, Option<Url>)> = Vec::new();
+            for acc in &locked.store.accounts {
+              if acc.provider_id.is_muse() && acc.auth_state == AuthState::Authenticated {
+                let k = AccountKey {
+                  provider_id: acc.provider_id.clone(),
+                  uuid: acc.uuid.clone(),
+                };
+                if seen.contains(&k) {
+                  continue;
+                }
+                if cold_backoff
+                  .get(&k)
+                  .is_some_and(|(_, retry_at)| *retry_at > now_inst)
+                {
+                  continue;
+                }
+                if let Ok(proxy) = Self::resolve_account_effective_proxy(&locked.store, acc) {
+                  eligible_cold.push((k, proxy));
+                }
+              }
+            }
+            const MAX_COLD_SWEEP_BATCH: usize = 6;
+            let total_cold = eligible_cold.len();
+            if total_cold > 0 {
+              let start = cold_cursor % total_cold;
+              let take_n = total_cold.min(MAX_COLD_SWEEP_BATCH);
+              for i in 0..take_n {
+                let (k, proxy) = eligible_cold[(start + i) % total_cold].clone();
+                if seen.insert(k.clone()) {
+                  cold_targets_set.insert(k.clone());
+                  out.push((k, proxy));
+                }
+              }
+              cold_cursor = (start + take_n) % total_cold;
+            }
+          }
+          #[cfg(desktop)]
+          let has_in_flight_group_muse = locked
+            .in_flight_group_members
+            .keys()
+            .any(|k| k.provider_id.is_muse());
+          #[cfg(not(desktop))]
+          let has_in_flight_group_muse = false;
+          let has_hot_muse_activity = !group_ap.is_empty()
+            || !direct_ap.is_empty()
+            || locked
+              .recent_muse_activity_ms
+              .values()
+              .any(|ts| now.saturating_sub(*ts) <= 120_000)
+            || has_in_flight_group_muse;
+          (
+            out,
+            cold_targets_set,
+            group_ap,
+            direct_ap,
+            resolving_muse,
+            target_sig,
+            has_hot_muse_activity,
+          )
         };
+        if target_sig != last_target_sig {
+          idle_empty_polls = 0;
+          last_target_sig = target_sig;
+        }
 
         for (gid, mid, aid, decision) in pending_group_approvals {
           let mgr_g = Arc::clone(&mgr);
@@ -1721,22 +1961,113 @@ impl SessionManager {
           tokio::time::sleep(std::time::Duration::from_secs(3)).await;
           continue;
         }
+        let mut any_resolved = false;
+        let mut any_has_more = false;
+        let mut active_approval_keys: Vec<AccountKey> = Vec::new();
+        let sem = Arc::new(tokio::sync::Semaphore::new(4));
+        let mut handles = Vec::with_capacity(targets.len());
         for (key, proxy_url) in targets {
-          let cookie_header = mgr
-            .read_protocol_cookie_header_for_key(&app, &key)
+          let Ok(permit) = sem.clone().acquire_owned().await else {
+            break;
+          };
+          let is_cold = cold_targets_set.contains(&key);
+          let timeout_secs = if is_cold { 15 } else { 38 };
+          let mgr_item = Arc::clone(&mgr);
+          let app_item = app.clone();
+          handles.push(tauri::async_runtime::spawn(async move {
+            let _permit = permit;
+            let cookie_header = mgr_item
+              .read_protocol_cookie_header_no_spawn(&app_item, &key)
+              .await
+              .unwrap_or_default();
+            if cookie_header.trim().is_empty() {
+              return (key, is_cold, 0usize, false, true);
+            }
+            match tokio::time::timeout(
+              std::time::Duration::from_secs(timeout_secs),
+              crate::protocol_muse::poll_and_decide_pending_approvals(
+                proxy_url.as_ref(),
+                &cookie_header,
+                pick_muse_auto_approve_decision,
+              ),
+            )
             .await
-            .unwrap_or_default();
-          if cookie_header.trim().is_empty() {
-            continue;
-          }
-          let _ = crate::protocol_muse::poll_and_decide_pending_approvals(
-            proxy_url.as_ref(),
-            &cookie_header,
-            pick_muse_auto_approve_decision,
-          )
-          .await;
+            {
+              Ok(Ok((count, has_more))) => (key, is_cold, count, has_more, false),
+              Ok(Err(_)) => {
+                mgr_item.invalidate_windows_protocol_cookie_cache(&base_account_key(&key));
+                (key, is_cold, 0usize, false, true)
+              }
+              Err(_) => (key, is_cold, 0usize, false, true),
+            }
+          }));
         }
-        tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+        for handle in handles {
+          if let Ok((key, is_cold, count, has_more, failed)) = handle.await {
+            let base_k = base_account_key(&key);
+            if failed {
+              if is_cold {
+                let next_fails = cold_backoff
+                  .get(&base_k)
+                  .map(|(f, _)| f.saturating_add(1))
+                  .unwrap_or(1);
+                let backoff_secs = match next_fails {
+                  1 => 60,
+                  2 => 180,
+                  3 => 600,
+                  _ => 1800,
+                };
+                cold_backoff.insert(
+                  base_k,
+                  (
+                    next_fails,
+                    std::time::Instant::now() + std::time::Duration::from_secs(backoff_secs),
+                  ),
+                );
+              }
+            } else {
+              cold_backoff.remove(&base_k);
+              if count > 0 || has_more {
+                if count > 0 {
+                  any_resolved = true;
+                }
+                if has_more {
+                  any_has_more = true;
+                }
+                active_approval_keys.push(base_k);
+              }
+            }
+          }
+        }
+        if !active_approval_keys.is_empty() {
+          let ts = now_ms();
+          let mut locked = mgr.inner.lock().await;
+          for k in active_approval_keys {
+            locked.recent_muse_activity_ms.insert(k, ts);
+          }
+          locked
+            .recent_muse_activity_ms
+            .retain(|_, t| ts.saturating_sub(*t) <= 300_000);
+        }
+        if any_has_more {
+          idle_empty_polls = 0;
+          tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+        } else if any_resolved || has_hot_muse_activity {
+          idle_empty_polls = 0;
+          tokio::time::sleep(std::time::Duration::from_millis(3000)).await;
+        } else {
+          idle_empty_polls = idle_empty_polls.saturating_add(1);
+          if cfg!(desktop) && !mgr.main_window_focused.load(Ordering::SeqCst) {
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+          } else {
+            let delay_ms = match idle_empty_polls {
+              1 => 5_000,
+              2 => 10_000,
+              _ => 15_000,
+            };
+            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+          }
+        }
       }
     });
   }
@@ -1755,20 +2086,26 @@ impl SessionManager {
     tauri::async_runtime::spawn(async move {
       let mut tick_idx: u64 = 0;
       loop {
-        let notify_enabled = {
+        let (notify_enabled, only_when_background) = {
           let locked = mgr.inner.lock().await;
           let s = &locked.store.settings;
-          s.reply_notification_enabled || s.reply_sound_enabled
+          (
+            s.reply_notification_enabled || s.reply_sound_enabled,
+            s.notify_only_when_background,
+          )
         };
         if !notify_enabled {
           tokio::time::sleep(std::time::Duration::from_secs(3)).await;
           continue;
         }
 
+        let win_focused = mgr.main_window_focused.load(Ordering::SeqCst);
         let targets: Vec<(AccountKey, String, String, String)> = {
           let now = now_ms();
-          let slow_tick = tick_idx % 6 == 0;
+          let slow_tick = tick_idx % 4 == 0;
           let locked = mgr.inner.lock().await;
+          let has_extra =
+            !locked.desktop_extra_blocked && !locked.desktop_extra_webviews.is_empty();
           let mut out = Vec::new();
           for (key, entry) in &locked.warm_pool {
             if !entry.paint_ready || entry.suspended.load(Ordering::SeqCst) {
@@ -1777,13 +2114,22 @@ impl SessionManager {
             if locked.in_flight_group_members.keys().any(|k| base_account_key(k) == *key) {
               continue;
             }
+            let is_same_active_chat = locked.active_group_id.is_none()
+              && !has_extra
+              && locked
+                .active_slot
+                .as_ref()
+                .is_some_and(|s| &s.account_key == key);
+            if only_when_background && win_focused && is_same_active_chat && !slow_tick {
+              continue;
+            }
             let is_visible = locked
               .active_slot
               .as_ref()
               .is_some_and(|s| &s.account_key == key)
               || (!locked.desktop_extra_blocked
                 && locked.desktop_extra_webviews.iter().any(|(ek, ..)| ek == key));
-            if !is_visible && now.saturating_sub(entry.last_used_ms) > 5 * 60_000 && !slow_tick {
+            if !is_visible && now.saturating_sub(entry.last_used_ms) > 2 * 60_000 && !slow_tick {
               continue;
             }
             let Some(acc) = locked
@@ -1810,7 +2156,8 @@ impl SessionManager {
           out
         };
 
-        if !targets.is_empty() {
+        let had_targets = !targets.is_empty();
+        if had_targets {
           for (key, label, short_name, alias) in targets {
             let Some(wv) = app.get_webview(&label) else {
               continue;
@@ -1844,7 +2191,7 @@ impl SessionManager {
         }
 
         tick_idx = tick_idx.wrapping_add(1);
-        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(if had_targets { 3500 } else { 5000 })).await;
       }
     });
   }
@@ -1861,6 +2208,7 @@ impl SessionManager {
 
   pub fn set_ui_language(&self, english: bool) {
     self.ui_english.store(english, Ordering::Relaxed);
+    crate::welfare::set_ui_language(english);
   }
 
   fn notification_text<'a>(&self, chinese: &'a str, english: &'a str) -> &'a str {
@@ -1900,11 +2248,37 @@ impl SessionManager {
     self.store_mutation_version.fetch_add(1, Ordering::SeqCst);
   }
 
+  pub(super) fn reset_cloud_auto_push_backoff(&self) {
+    let mut st = self
+      .cloud_push_state
+      .lock()
+      .unwrap_or_else(|e| e.into_inner());
+    st.consecutive_failures = 0;
+    st.next_retry_at = None;
+    st.fatal_passphrase = None;
+  }
+
+  pub(super) fn invalidate_sync_cookie_cache(&self, key: &AccountKey) {
+    let key_str = format!("{}:{}", key.provider_id.as_str(), key.uuid);
+    let mut cache = self
+      .sync_cookie_cache
+      .lock()
+      .unwrap_or_else(|e| e.into_inner());
+    cache.remove(&key_str);
+  }
+
   fn send_system_notification(app: &AppHandle, notif_id: i32, title: &str, body: &str) {
     use tauri_plugin_notification::{NotificationExt, PermissionState};
     let notif = app.notification();
     let mut perm = notif.permission_state().unwrap_or(PermissionState::Denied);
     if matches!(perm, PermissionState::Prompt | PermissionState::PromptWithRationale) {
+      #[cfg(not(desktop))]
+      {
+        static ANDROID_NOTIF_PERM_REQUESTED: AtomicBool = AtomicBool::new(false);
+        if ANDROID_NOTIF_PERM_REQUESTED.swap(true, Ordering::SeqCst) {
+          return;
+        }
+      }
       perm = notif.request_permission().unwrap_or(PermissionState::Denied);
     }
     if perm == PermissionState::Granted {
@@ -1978,7 +2352,32 @@ impl SessionManager {
     };
     let _ = app.emit("ai-reply-notify", &payload);
 
-    if show_popup {
+    #[cfg(not(desktop))]
+    let suppress_mobile_system_popup = if kind == "group" {
+      if is_same_chat {
+        true
+      } else {
+        static LAST_GROUP_NOTIF_MS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, u64>>> =
+          std::sync::OnceLock::new();
+        let map = LAST_GROUP_NOTIF_MS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+        let key = group_id.clone().unwrap_or_default();
+        let now = now_ms();
+        let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+        let last = guard.get(&key).copied().unwrap_or(0);
+        if now.saturating_sub(last) < 3_000 {
+          true
+        } else {
+          guard.insert(key, now);
+          false
+        }
+      }
+    } else {
+      false
+    };
+    #[cfg(desktop)]
+    let suppress_mobile_system_popup = false;
+
+    if show_popup && !suppress_mobile_system_popup {
       let notif_id = self.notification_seq.fetch_add(1, Ordering::SeqCst);
       if let Ok(mut map) = self.notification_targets.lock() {
         if map.len() > 100 {
@@ -2366,6 +2765,9 @@ impl SessionManager {
     let mut candidates: Vec<(String, String, Url)> =
       Vec::with_capacity(pool.proxies.len() + sb_nodes.len());
     for raw in &pool.proxies {
+      if crate::singbox_sidecar::parse_manual_singbox_node(raw).is_some() {
+        continue;
+      }
       let resolved = platform::resolve_proxy_url_template_with_session(
         raw,
         provider_id,
@@ -2380,7 +2782,18 @@ impl SessionManager {
     }
     for n in sb_nodes {
       #[cfg(mobile)]
-      if !pool.subscription_nodes.iter().any(|node| node.enabled && node.id == n.node_id) {
+      let is_active_sub = pool
+        .subscription_nodes
+        .iter()
+        .any(|node| node.enabled && node.id == n.node_id);
+      #[cfg(mobile)]
+      let is_active_manual = n.node_id.starts_with("manual:")
+        && pool
+          .proxies
+          .iter()
+          .any(|p| format!("manual:{p}") == n.node_id);
+      #[cfg(mobile)]
+      if !is_active_sub && !is_active_manual {
         continue;
       }
       #[cfg(mobile)]
@@ -2529,7 +2942,7 @@ impl SessionManager {
     if account.proxy_pool_id.is_none()
       && account.proxy_via_relay
       && !resolved_single.trim().is_empty()
-      && store.settings.relay_proxy.enabled
+      && (store.settings.relay_proxy.enabled || account.proxy_relay_url.is_some())
     {
       if let Some(chained) = crate::singbox_sidecar::get_chained_account_proxy(&account.uuid) {
         let local_url = crate::proxy_bridge::resolve_pool_http_proxy(
@@ -2542,16 +2955,24 @@ impl SessionManager {
         return Ok((Some(local_url), None));
       }
       #[cfg(any(desktop, mobile))]
-      if crate::singbox_sidecar::resolve_relay_outbound(
-        &store.settings.relay_proxy,
-        &store.proxy_pools,
-      )
-      .is_some()
+      if account.proxy_relay_url.is_some()
+        || crate::singbox_sidecar::resolve_relay_outbound(
+          &store.settings.relay_proxy,
+          &store.proxy_pools,
+        )
+        .is_some()
       {
         return Err("中转链式代理未就绪，已阻止绕过中转直连".to_string());
       }
     }
-    Ok((platform::parse_account_proxy(&resolved_single)?, None))
+    let parsed = platform::parse_account_proxy(&resolved_single)?;
+    if account.proxy_skip_system_proxy {
+      if let Some(ref upstream) = parsed {
+        let local_url = crate::proxy_bridge::resolve_local_http_proxy_direct(upstream)?;
+        return Ok((Some(local_url), None));
+      }
+    }
+    Ok((parsed, None))
   }
 
   #[cfg_attr(not(desktop), allow(dead_code))]
@@ -2564,6 +2985,9 @@ impl SessionManager {
       let mut has_template = false;
       let mut parsed: Vec<Url> = Vec::new();
       for p in &pool.proxies {
+        if crate::singbox_sidecar::parse_manual_singbox_node(p).is_some() {
+          continue;
+        }
         if platform::proxy_url_has_account_template(p) {
           has_template = true;
         }
@@ -2618,6 +3042,12 @@ impl SessionManager {
       if trimmed.is_empty() || trimmed.starts_with('#') {
         continue;
       }
+      if crate::singbox_sidecar::parse_manual_singbox_node(trimmed).is_some() {
+        if seen.insert(trimmed.to_string()) {
+          out.push(trimmed.to_string());
+        }
+        continue;
+      }
       if let Some((prefix, range_part)) = trimmed.rsplit_once(':') {
         let range_clean = range_part.trim_end_matches('/');
         if let Some((start_s, end_s)) = range_clean.split_once('-') {
@@ -2660,13 +3090,14 @@ impl SessionManager {
   fn sync_chained_account_routes(store: &AccountsStoreFile) {
     for acc in &store.accounts {
       if acc.proxy_pool_id.is_none() && acc.proxy_via_relay {
-        let urls: Vec<Url> = if store.settings.relay_proxy.enabled {
-          crate::singbox_sidecar::get_chained_account_proxy(&acc.uuid)
-            .into_iter()
-            .collect()
-        } else {
-          Vec::new()
-        };
+        let urls: Vec<Url> =
+          if store.settings.relay_proxy.enabled || acc.proxy_relay_url.is_some() {
+            crate::singbox_sidecar::get_chained_account_proxy(&acc.uuid)
+              .into_iter()
+              .collect()
+          } else {
+            Vec::new()
+          };
         crate::proxy_bridge::update_account_pool_route_if_present(
           &acc.uuid,
           "__relay_chain__",
@@ -2703,7 +3134,6 @@ impl SessionManager {
     }
     #[cfg(mobile)]
     {
-      let _ = app;
       static SYNC_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
       let _sync_guard = SYNC_LOCK.lock().await;
       let (pools, relay_proxy, accounts) = {
@@ -2714,7 +3144,7 @@ impl SessionManager {
           locked.store.accounts.clone(),
         )
       };
-      let result = crate::singbox_sidecar::sync_runtime(&pools, &relay_proxy, &accounts).await;
+      let result = crate::singbox_sidecar::sync_runtime(app, &pools, &relay_proxy, &accounts).await;
       let locked = self.inner.lock().await;
       for pool in &locked.store.proxy_pools {
         Self::sync_bound_pool_routes(&locked.store, &pool.id);
@@ -2750,8 +3180,11 @@ impl SessionManager {
         let locked = self.inner.lock().await;
         let store = &locked.store;
         store.proxy_pools.iter().any(|pool| {
-          pool.bypass_tun && pool.subscription_nodes.iter().any(|node| node.enabled)
-        }) || crate::singbox_sidecar::resolve_relay_outbound(
+          pool.bypass_tun && (pool.subscription_nodes.iter().any(|node| node.enabled)
+            || pool.proxies.iter().any(|p| crate::singbox_sidecar::parse_manual_singbox_node(p).is_some()))
+        }) || (store.settings.relay_proxy.bypass_tun && store.accounts.iter().any(|account| {
+          account.proxy_pool_id.is_none() && account.proxy_via_relay && account.proxy_relay_url.is_some()
+        })) || crate::singbox_sidecar::resolve_relay_outbound(
           &store.settings.relay_proxy,
           &store.proxy_pools,
         ).is_some_and(|relay| relay.bypass_tun)
@@ -2861,7 +3294,7 @@ impl SessionManager {
         if local_mcp_cfg.enabled {
           self
             .local_mcp
-            .sync_with_config(Arc::clone(self), local_mcp_cfg)
+            .sync_with_config(app.clone(), Arc::clone(self), local_mcp_cfg)
             .await;
         }
       }
@@ -2933,7 +3366,8 @@ impl SessionManager {
     let mgr_sh_dirty = Arc::clone(self);
     let app_sh_dirty = app.clone();
     tauri::async_runtime::spawn(async move {
-      let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(3));
+      let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(5));
+      interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
       interval.tick().await;
       loop {
         interval.tick().await;
@@ -2958,8 +3392,9 @@ impl SessionManager {
         if !sh_ready {
           continue;
         }
-        tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
-        mgr_sh_dirty.run_cloud_auto_push(&app_sh_dirty, true).await;
+        let _ = mgr_sh_dirty
+          .run_cloud_auto_push(&app_sh_dirty, CloudAutoPushTrigger::Dirty)
+          .await;
       }
     });
 
@@ -2996,6 +3431,9 @@ impl SessionManager {
             .await;
         }
       }
+      mgr_periodic
+        .refresh_web_accounts_quota_via_api(&app_periodic, false)
+        .await;
 
       let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(60));
       interval.tick().await;
@@ -3008,8 +3446,8 @@ impl SessionManager {
         if interval_mins > 0 {
           mgr_periodic.trigger_silent_sync(&app_periodic, false).await;
         }
-        mgr_periodic
-          .run_cloud_auto_push(&app_periodic, false)
+        let _ = mgr_periodic
+          .run_cloud_auto_push(&app_periodic, CloudAutoPushTrigger::Periodic)
           .await;
       }
     });
@@ -3023,6 +3461,102 @@ impl SessionManager {
         loop {
           interval.tick().await;
           mgr_gemini.run_gemini_keepalive_tick(&app_gemini).await;
+        }
+      });
+    }
+
+    #[cfg(desktop)]
+    {
+      let mgr_cache = Arc::clone(self);
+      tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(45)).await;
+        let app_data_dir = {
+          let locked = mgr_cache.inner.lock().await;
+          locked.app_data_dir.clone()
+        };
+        let (orphan_candidates, cold_candidates) = {
+          let dir_scan = app_data_dir.clone();
+          let locked_snapshot = {
+            let locked = mgr_cache.inner.lock().await;
+            let mut valid: HashSet<String> = locked
+              .store
+              .accounts
+              .iter()
+              .map(|a| a.uuid.to_ascii_lowercase())
+              .collect();
+            for k in &locked.store.pending_cleanup {
+              valid.insert(k.uuid.to_ascii_lowercase());
+            }
+            let mut active: HashSet<String> = locked
+              .warm_pool
+              .keys()
+              .map(|k| k.uuid.to_ascii_lowercase())
+              .collect();
+            if let Some(ref slot) = locked.active_slot {
+              active.insert(slot.account_key.uuid.to_ascii_lowercase());
+            }
+            for (ek, ..) in &locked.desktop_extra_webviews {
+              active.insert(ek.uuid.to_ascii_lowercase());
+            }
+            (valid, active)
+          };
+          tokio::task::spawn_blocking(move || {
+            SessionManager::scan_desktop_profile_cache_candidates(
+              &dir_scan,
+              &locked_snapshot.0,
+              &locked_snapshot.1,
+            )
+          })
+          .await
+          .unwrap_or_default()
+        };
+        if orphan_candidates.is_empty() && cold_candidates.is_empty() {
+          return;
+        }
+        let (safe_orphans, safe_cold_subdirs) = {
+          let locked = mgr_cache.inner.lock().await;
+          let mut valid: HashSet<String> = locked
+            .store
+            .accounts
+            .iter()
+            .map(|a| a.uuid.to_ascii_lowercase())
+            .collect();
+          for k in &locked.store.pending_cleanup {
+            valid.insert(k.uuid.to_ascii_lowercase());
+          }
+          let mut active: HashSet<String> = locked
+            .warm_pool
+            .keys()
+            .map(|k| k.uuid.to_ascii_lowercase())
+            .collect();
+          if let Some(ref slot) = locked.active_slot {
+            active.insert(slot.account_key.uuid.to_ascii_lowercase());
+          }
+          for (ek, ..) in &locked.desktop_extra_webviews {
+            active.insert(ek.uuid.to_ascii_lowercase());
+          }
+          let orphans: Vec<PathBuf> = orphan_candidates
+            .into_iter()
+            .filter(|(uuid, _)| !valid.contains(uuid) && !active.contains(uuid))
+            .map(|(_, path)| path)
+            .collect();
+          let cold: Vec<PathBuf> = cold_candidates
+            .into_iter()
+            .filter(|(uuid, _)| !active.contains(uuid))
+            .map(|(_, path)| path)
+            .collect();
+          (orphans, cold)
+        };
+        if !safe_orphans.is_empty() || !safe_cold_subdirs.is_empty() {
+          let _ = tokio::task::spawn_blocking(move || {
+            for p in safe_orphans {
+              let _ = std::fs::remove_dir_all(&p);
+            }
+            for sub in safe_cold_subdirs {
+              let _ = std::fs::remove_dir_all(&sub);
+            }
+          })
+          .await;
         }
       });
     }
@@ -3154,6 +3688,12 @@ impl SessionManager {
       #[cfg(target_os = "macos")]
       platform::detach_macos_navigation_delegate(&wv);
       let _ = wv.close();
+    }
+    #[cfg(target_os = "macos")]
+    if !platform::macos_supports_persistent_data_stores() {
+      if let Ok(parsed_uuid) = Uuid::parse_str(&entry.account_key.uuid) {
+        platform::unregister_macos13_webview_store(parsed_uuid);
+      }
     }
   }
 
@@ -3311,6 +3851,121 @@ impl SessionManager {
   #[cfg_attr(not(desktop), allow(dead_code))]
   fn effective_max_warm_views(settings: &AppSettings) -> usize {
     normalize_max_warm_desktop_views(settings.max_warm_desktop_views) as usize
+  }
+
+  #[cfg(desktop)]
+  fn dir_total_bytes(path: &Path) -> u64 {
+    let Ok(rd) = std::fs::read_dir(path) else {
+      return 0;
+    };
+    let mut total: u64 = 0;
+    for entry in rd.flatten() {
+      let Ok(ft) = entry.file_type() else {
+        continue;
+      };
+      if ft.is_symlink() {
+        continue;
+      }
+      if ft.is_file() {
+        if let Ok(meta) = entry.metadata() {
+          total = total.saturating_add(meta.len());
+        }
+      } else if ft.is_dir() {
+        total = total.saturating_add(Self::dir_total_bytes(&entry.path()));
+      }
+    }
+    total
+  }
+
+  #[cfg(desktop)]
+  fn scan_desktop_profile_cache_candidates(
+    app_data_dir: &Path,
+    valid_uuids: &HashSet<String>,
+    active_uuids: &HashSet<String>,
+  ) -> (Vec<(String, PathBuf)>, Vec<(String, PathBuf)>) {
+    const PER_ACCOUNT_CACHE_LIMIT_BYTES: u64 = 48 * 1024 * 1024;
+    const TOTAL_COLD_CACHE_LIMIT_BYTES: u64 = 256 * 1024 * 1024;
+    const CACHE_SUBDIRS: &[&str] = &[
+      "EBWebView/Default/Cache",
+      "EBWebView/Default/Code Cache",
+      "EBWebView/Default/GPUCache",
+      "EBWebView/Default/GrShaderCache",
+      "EBWebView/Default/DawnGraphiteCache",
+      "EBWebView/Default/DawnWebGPUCache",
+      "EBWebView/Default/Service Worker/CacheStorage",
+      "EBWebView/Default/Service Worker/ScriptCache",
+    ];
+    let profiles_dir = app_data_dir.join("profiles");
+    let Ok(rd) = std::fs::read_dir(&profiles_dir) else {
+      return (Vec::new(), Vec::new());
+    };
+    let now_sys = std::time::SystemTime::now();
+    let mut orphan_paths: Vec<(String, PathBuf)> = Vec::new();
+    let mut cold_subdirs: Vec<(String, PathBuf)> = Vec::new();
+    let mut cold_profiles: Vec<(String, PathBuf, u64)> = Vec::new();
+    let mut total_cold_bytes: u64 = 0;
+    for entry in rd.flatten() {
+      let Ok(ft) = entry.file_type() else {
+        continue;
+      };
+      if !ft.is_dir() || ft.is_symlink() {
+        continue;
+      }
+      let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+      if Uuid::parse_str(&name).is_err() {
+        continue;
+      }
+      let path = entry.path();
+      let age = entry
+        .metadata()
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| now_sys.duration_since(t).ok())
+        .unwrap_or_default();
+      if !valid_uuids.contains(&name) && !active_uuids.contains(&name) {
+        if age >= std::time::Duration::from_secs(600) {
+          orphan_paths.push((name, path));
+        }
+        continue;
+      }
+      if active_uuids.contains(&name) || age < std::time::Duration::from_secs(120) {
+        continue;
+      }
+      let mut cache_bytes: u64 = 0;
+      for rel in CACHE_SUBDIRS {
+        let sub = path.join(rel);
+        if sub.is_dir() {
+          cache_bytes = cache_bytes.saturating_add(Self::dir_total_bytes(&sub));
+        }
+      }
+      if cache_bytes > PER_ACCOUNT_CACHE_LIMIT_BYTES {
+        for rel in CACHE_SUBDIRS {
+          let sub = path.join(rel);
+          if sub.is_dir() {
+            cold_subdirs.push((name.clone(), sub));
+          }
+        }
+      } else if cache_bytes > 0 {
+        total_cold_bytes = total_cold_bytes.saturating_add(cache_bytes);
+        cold_profiles.push((name, path, cache_bytes));
+      }
+    }
+    if total_cold_bytes > TOTAL_COLD_CACHE_LIMIT_BYTES {
+      cold_profiles.sort_by(|a, b| b.2.cmp(&a.2));
+      for (name, path, bytes) in cold_profiles {
+        if total_cold_bytes <= TOTAL_COLD_CACHE_LIMIT_BYTES {
+          break;
+        }
+        for rel in CACHE_SUBDIRS {
+          let sub = path.join(rel);
+          if sub.is_dir() {
+            cold_subdirs.push((name.clone(), sub));
+          }
+        }
+        total_cold_bytes = total_cold_bytes.saturating_sub(bytes);
+      }
+    }
+    (orphan_paths, cold_subdirs)
   }
 
   #[cfg(desktop)]
@@ -3650,8 +4305,8 @@ impl SessionManager {
       (phys_size.height as f64) / scale,
     );
 
-    let zoom_x = locked.desktop_css_zoom_x.clamp(0.5, 3.0);
-    let zoom_y = locked.desktop_css_zoom_y.clamp(0.5, 3.0);
+    let zoom_x = locked.desktop_css_zoom_x.clamp(0.7, 1.6);
+    let zoom_y = locked.desktop_css_zoom_y.clamp(0.7, 1.6);
     let left_pane_w = (locked.desktop_left_pane_width * zoom_x).clamp(0.0, (win_w - 240.0).max(0.0));
     let top_offset_w = (locked.desktop_top_offset * zoom_y).clamp(0.0, (win_h - 120.0).max(0.0));
     let left_phys = ((left_pane_w * scale).round().max(0.0) as u32).min(phys_size.width);
@@ -3815,6 +4470,7 @@ impl SessionManager {
       }
     }
 
+    #[cfg(not(windows))]
     let has_active_committed = active_committed_label.is_some();
     if let Some(active_label) = active_committed_label {
       let active_in_extra = locked
@@ -3831,7 +4487,7 @@ impl SessionManager {
             if locked.modal_active && extra_rects.is_empty() {
               if let Some(mgr_wv) = app.get_webview("manager") {
                 platform::raise_desktop_webview_to_front(&mgr_wv);
-                let _ = mgr_wv.set_focus();
+                platform::focus_desktop_webview(&mgr_wv);
               }
             }
           } else {
@@ -3863,6 +4519,9 @@ impl SessionManager {
     } else if extra_rects.is_empty() {
       if let Some(mgr_wv) = app.get_webview("manager") {
         platform::raise_desktop_webview_to_front(&mgr_wv);
+        if locked.modal_active || main_win.is_focused().unwrap_or(false) {
+          platform::focus_desktop_webview(&mgr_wv);
+        }
         #[cfg(target_os = "macos")]
         {
           if let Some(loading_label) =
@@ -3928,6 +4587,7 @@ impl SessionManager {
           }
         }
       }
+      #[cfg(not(windows))]
       if extra_rects.is_empty() && (!has_active_committed || locked.modal_active) {
         if let Some(mgr_wv) = app.get_webview("manager") {
           platform::raise_desktop_webview_to_front(&mgr_wv);
@@ -3995,8 +4655,34 @@ impl SessionManager {
         &cookie_header,
       )
       .await;
-      if let crate::protocol_gemini::GeminiRotateOutcome::AuthFailed(_) = outcome {
-        self.apply_logged_out_state(app, key, 0).await;
+      match outcome {
+        crate::protocol_gemini::GeminiRotateOutcome::AuthFailed(_) => {
+          self
+            .apply_logged_out_state_with_reason(app, key, 0, "gemini_keepalive_auth_failed")
+            .await;
+        }
+        crate::protocol_gemini::GeminiRotateOutcome::TransientError(err) => {
+          let mut locked = self.inner.lock().await;
+          locked.account_page_errors.insert(key, format!("proxy:{err}"));
+          let snap = Self::snapshot_from_locked(&locked);
+          drop(locked);
+          self.emit_snapshot(app, &snap);
+        }
+        crate::protocol_gemini::GeminiRotateOutcome::Rotated(_)
+        | crate::protocol_gemini::GeminiRotateOutcome::Unchanged => {
+          let mut locked = self.inner.lock().await;
+          let should_clear = locked
+            .account_page_errors
+            .get(&key)
+            .is_some_and(|e| e.starts_with("proxy:"));
+          if should_clear {
+            locked.account_page_errors.remove(&key);
+            let snap = Self::snapshot_from_locked(&locked);
+            drop(locked);
+            self.emit_snapshot(app, &snap);
+          }
+        }
+        crate::protocol_gemini::GeminiRotateOutcome::RateLimited => {}
       }
     }
   }
@@ -4029,29 +4715,12 @@ impl SessionManager {
     let Some(official_url) = crate::self_hosted_sync::official_server_url() else {
       return;
     };
-    let (token_opt, is_pro, locale) = {
-      let locked = self.inner.lock().await;
-      let acct = &locked.store.cloud_account;
-      let is_official = acct.is_logged_in()
-        && crate::self_hosted_sync::same_server_origin(&official_url, &acct.server_url);
-      let tok = is_official.then(|| acct.access_token.clone());
-      let pro = is_official
-        && acct.plan.eq_ignore_ascii_case("pro")
-        && (acct.plan_expires_at_ms == 0 || acct.plan_expires_at_ms > now_ms());
-      let loc = if self.ui_english.load(Ordering::Relaxed) {
-        "en"
-      } else {
-        "zh-CN"
-      };
-      (tok, pro, loc)
+    let locale = if self.ui_english.load(Ordering::Relaxed) {
+      "en"
+    } else {
+      "zh-CN"
     };
-    let _ = crate::observability::flush_telemetry_once(
-      &official_url,
-      token_opt.as_deref(),
-      is_pro,
-      locale,
-    )
-    .await;
+    let _ = crate::observability::flush_telemetry_once(&official_url, locale).await;
   }
 
   async fn build_diagnostic_meta_and_auth(
@@ -4213,4 +4882,5 @@ struct DesktopProbeResult {
   quota_pct: Option<u8>,
   quota_detail: Option<QuotaDetail>,
   pending_hotkey: Option<u8>,
+  video_limit_hit: bool,
 }

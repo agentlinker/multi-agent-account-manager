@@ -256,6 +256,44 @@ pub fn same_server_origin(a: &str, b: &str) -> bool {
     && ua.port_or_known_default() == ub.port_or_known_default()
 }
 
+const LEGACY_OFFICIAL_SERVER_URLS: &[&str] = &["https://ldjx7.dpdns.org"];
+
+pub fn is_legacy_official_server_url(raw: &str) -> bool {
+  LEGACY_OFFICIAL_SERVER_URLS
+    .iter()
+    .any(|legacy| same_server_origin(raw, legacy))
+}
+
+pub fn migrate_legacy_official_server_urls(store: &mut crate::storage::AccountsStoreFile) -> bool {
+  let Some(official) = official_server_url() else {
+    return false;
+  };
+  migrate_legacy_official_server_urls_to(store, &official)
+}
+
+fn migrate_legacy_official_server_urls_to(
+  store: &mut crate::storage::AccountsStoreFile,
+  official: &str,
+) -> bool {
+  let mut changed = false;
+  if !store.cloud_account.server_url.trim().is_empty()
+    && is_legacy_official_server_url(&store.cloud_account.server_url)
+    && !same_server_origin(&store.cloud_account.server_url, official)
+  {
+    store.cloud_account.server_url = official.to_string();
+    changed = true;
+  }
+  if store.settings.webdav.provider == CloudSyncProvider::SelfHosted
+    && !store.settings.webdav.url.trim().is_empty()
+    && is_legacy_official_server_url(&store.settings.webdav.url)
+    && !same_server_origin(&store.settings.webdav.url, official)
+  {
+    store.settings.webdav.url = official.to_string();
+    changed = true;
+  }
+  changed
+}
+
 pub fn normalize_self_hosted_url(raw_url: &str) -> Result<String, String> {
   let clean = normalize_http_sync_url(raw_url, "自建同步服务")?;
   let mut parsed = Url::parse(&clean).map_err(|_| "自建同步服务地址格式无效".to_string())?;
@@ -288,6 +326,7 @@ fn bearer_headers(token: &str, json_body: bool) -> Result<HashMap<String, String
   }
   let mut headers = HashMap::new();
   headers.insert("Authorization".to_string(), format!("Bearer {tok}"));
+  headers.insert("X-App-Version".to_string(), env!("CARGO_PKG_VERSION").to_string());
   if json_body {
     headers.insert(
       "Content-Type".to_string(),
@@ -534,13 +573,19 @@ pub async fn auth_register_or_login(
   username: &str,
   password: &str,
   invite_code: Option<&str>,
+  turnstile_token: Option<&str>,
   device_id: Option<&str>,
   is_register: bool,
 ) -> Result<(String, SelfHostedAuthResult), String> {
   let clean_base = normalize_self_hosted_url(base_url)?;
   let clean_user = username.trim();
-  if clean_user.len() < 3 || clean_user.len() > 64 {
-    return Err("用户名需为 3~64 个字符".to_string());
+  let max_user_len = if is_register { 64 } else { 128 };
+  if clean_user.len() < 3 || clean_user.len() > max_user_len {
+    return Err(if is_register {
+      "用户名需为 3~64 个字符".to_string()
+    } else {
+      "用户名或邮箱格式不正确".to_string()
+    });
   }
   if password.chars().count() < 6 || password.len() > 256 {
     return Err("登录密码长度需为 6~256 个字符".to_string());
@@ -571,12 +616,16 @@ pub async fn auth_register_or_login(
     if let Some(code) = invite_code.map(str::trim).filter(|s| !s.is_empty()) {
       body["inviteCode"] = Value::String(code.to_string());
     }
+    if let Some(ts) = turnstile_token.map(str::trim).filter(|s| !s.is_empty()) {
+      body["turnstileToken"] = Value::String(ts.to_string());
+    }
   }
   let mut headers = HashMap::new();
   headers.insert(
     "Content-Type".to_string(),
     "application/json; charset=utf-8".to_string(),
   );
+  headers.insert("X-App-Version".to_string(), env!("CARGO_PKG_VERSION").to_string());
   let (status, resp_body) =
     cloud_http_request(app, "POST", &endpoint, headers, Some(body.to_string()), false).await?;
   if !(200..300).contains(&status) {
@@ -652,6 +701,133 @@ pub async fn logout(app: &AppHandle, base_url: &str, token: &str) -> Result<(), 
   let headers = bearer_headers(token, false)?;
   let url = format!("{clean_base}/v1/auth/logout");
   let _ = cloud_http_request(app, "POST", &url, headers, None, false).await;
+  Ok(())
+}
+
+pub async fn change_password(
+  app: &AppHandle,
+  base_url: &str,
+  token: &str,
+  old_password: &str,
+  new_password: &str,
+) -> Result<(), String> {
+  let clean_base = normalize_self_hosted_url(base_url)?;
+  if new_password.chars().count() < 6 || new_password.len() > 256 {
+    return Err("新密码长度需为 6~256 个字符".to_string());
+  }
+  let mut headers = bearer_headers(token, false)?;
+  headers.insert(
+    "Content-Type".to_string(),
+    "application/json; charset=utf-8".to_string(),
+  );
+  let url = format!("{clean_base}/v1/auth/change-password");
+  let body = json!({
+    "oldPassword": old_password,
+    "newPassword": new_password,
+  })
+  .to_string();
+  let (status, resp_body) =
+    cloud_http_request(app, "POST", &url, headers, Some(body), false).await?;
+  if !(200..300).contains(&status) {
+    return Err(parse_error_message(&resp_body, format!("修改密码失败（HTTP {status}）")));
+  }
+  Ok(())
+}
+
+pub async fn send_password_reset_code(
+  app: &AppHandle,
+  base_url: &str,
+  email: &str,
+  turnstile_token: Option<&str>,
+) -> Result<u64, String> {
+  let clean_base = normalize_self_hosted_url(base_url)?;
+  let clean_email = email.trim();
+  if clean_email.is_empty() || !clean_email.contains('@') {
+    return Err("请输入有效的邮箱地址".to_string());
+  }
+  let mut headers = HashMap::new();
+  headers.insert(
+    "Content-Type".to_string(),
+    "application/json; charset=utf-8".to_string(),
+  );
+  headers.insert("X-App-Version".to_string(), env!("CARGO_PKG_VERSION").to_string());
+  let mut body = json!({ "email": clean_email });
+  if let Some(ts) = turnstile_token.map(str::trim).filter(|s| !s.is_empty()) {
+    body["turnstileToken"] = Value::String(ts.to_string());
+  }
+  let url = format!("{clean_base}/v1/auth/password-reset/send-code");
+  let (status, resp_body) =
+    cloud_http_request(app, "POST", &url, headers, Some(body.to_string()), false).await?;
+  if !(200..300).contains(&status) {
+    return Err(parse_error_message(&resp_body, format!("发送验证码失败（HTTP {status}）")));
+  }
+  let cooldown = serde_json::from_str::<Value>(&resp_body)
+    .ok()
+    .and_then(|v| v.get("cooldownSecs").and_then(|x| x.as_u64()))
+    .unwrap_or(60);
+  Ok(cooldown)
+}
+
+pub async fn confirm_password_reset(
+  app: &AppHandle,
+  base_url: &str,
+  email: &str,
+  code: &str,
+  new_password: &str,
+) -> Result<String, String> {
+  let clean_base = normalize_self_hosted_url(base_url)?;
+  let clean_email = email.trim();
+  let clean_code = code.trim();
+  if clean_email.is_empty() || !clean_email.contains('@') {
+    return Err("请输入有效的邮箱地址".to_string());
+  }
+  if clean_code.len() != 6 || !clean_code.bytes().all(|b| b.is_ascii_digit()) {
+    return Err("请输入 6 位数字验证码".to_string());
+  }
+  if new_password.chars().count() < 6 || new_password.len() > 256 {
+    return Err("新密码长度需为 6~256 个字符".to_string());
+  }
+  let mut headers = HashMap::new();
+  headers.insert(
+    "Content-Type".to_string(),
+    "application/json; charset=utf-8".to_string(),
+  );
+  headers.insert("X-App-Version".to_string(), env!("CARGO_PKG_VERSION").to_string());
+  let body = json!({
+    "email": clean_email,
+    "code": clean_code,
+    "newPassword": new_password,
+  })
+  .to_string();
+  let url = format!("{clean_base}/v1/auth/password-reset/confirm");
+  let (status, resp_body) =
+    cloud_http_request(app, "POST", &url, headers, Some(body), false).await?;
+  if !(200..300).contains(&status) {
+    return Err(parse_error_message(&resp_body, format!("重置密码失败（HTTP {status}）")));
+  }
+  let username = serde_json::from_str::<Value>(&resp_body)
+    .ok()
+    .and_then(|v| v.get("username").and_then(|x| x.as_str()).map(ToString::to_string))
+    .unwrap_or_default();
+  Ok(username)
+}
+
+pub async fn reset_cloud_e2ee(
+  app: &AppHandle,
+  base_url: &str,
+  token: &str,
+) -> Result<(), String> {
+  let clean_base = normalize_self_hosted_url(base_url)?;
+  let headers = bearer_headers(token, false)?;
+  let url = format!("{clean_base}/v1/sync/reset-e2ee");
+  let (status, resp_body) =
+    cloud_http_request(app, "POST", &url, headers, None, false).await?;
+  if status == 401 {
+    return Err("登录状态已失效，请重新登录".to_string());
+  }
+  if !(200..300).contains(&status) {
+    return Err(parse_error_message(&resp_body, format!("重置云端密文失败（HTTP {status}）")));
+  }
   Ok(())
 }
 
@@ -1053,6 +1229,27 @@ impl SelfHostedRealtimeRuntime {
 
     tauri::async_runtime::spawn(async move {
       let mut backoff_secs = 2u64;
+      let mut last_emitted: Option<(bool, bool, Option<String>)> = None;
+      let last_pulled_snap_rev = Arc::new(AtomicU64::new(0));
+      let pulling_snap_rev = Arc::new(AtomicU64::new(0));
+      let emit_if_changed = |rt: &SelfHostedRealtimeRuntime,
+                             mgr: &Arc<SessionManager>,
+                             app: &AppHandle,
+                             last_emitted: &mut Option<(bool, bool, Option<String>)>| {
+        let st = rt.status();
+        let key = (st.connected, st.connecting, st.last_error.clone());
+        let should_emit = last_emitted.as_ref() != Some(&key);
+        if should_emit {
+          *last_emitted = Some(key);
+        }
+        let mgr_ref = Arc::clone(mgr);
+        let app_ref = app.clone();
+        async move {
+          if should_emit {
+            mgr_ref.emit_current_snapshot(&app_ref).await;
+          }
+        }
+      };
       loop {
         if rt.generation.load(Ordering::SeqCst) != next_gen {
           break;
@@ -1072,7 +1269,7 @@ impl SelfHostedRealtimeRuntime {
               st.connected = false;
               st.last_error = Some(format!("构造 WS 请求失败: {err}"));
             });
-            mgr.emit_current_snapshot(&app).await;
+            emit_if_changed(&rt, &mgr, &app, &mut last_emitted).await;
             break;
           }
         };
@@ -1107,7 +1304,7 @@ impl SelfHostedRealtimeRuntime {
                   .unwrap_or_default();
                 parse_error_message(
                   &body_str,
-                  "当前同步服务未授权该账号或需要 Pro 会员".to_string(),
+                  "当前同步服务未授权该账号".to_string(),
                 )
               }
               _ => format!("连接实时同步通道失败: {err}"),
@@ -1117,7 +1314,7 @@ impl SelfHostedRealtimeRuntime {
               st.connected = false;
               st.last_error = Some(err_text);
             });
-            mgr.emit_current_snapshot(&app).await;
+            emit_if_changed(&rt, &mgr, &app, &mut last_emitted).await;
             if fatal_auth_or_policy {
               break;
             }
@@ -1125,18 +1322,18 @@ impl SelfHostedRealtimeRuntime {
               _ = stop_rx.changed() => break,
               _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
             }
-            backoff_secs = (backoff_secs * 2).min(30);
+            backoff_secs = (backoff_secs * 2).min(60);
             continue;
           }
         };
 
-        backoff_secs = 2;
+        let connected_at = std::time::Instant::now();
         rt.update_status(next_gen, |st| {
           st.connecting = false;
           st.connected = true;
           st.last_error = None;
         });
-        mgr.emit_current_snapshot(&app).await;
+        emit_if_changed(&rt, &mgr, &app, &mut last_emitted).await;
         {
           let mgr_hb = Arc::clone(&mgr);
           let app_hb = app.clone();
@@ -1149,6 +1346,7 @@ impl SelfHostedRealtimeRuntime {
         let mut heartbeat = tokio::time::interval(Duration::from_secs(25));
         heartbeat.tick().await;
         let mut hb_ticks = 0u64;
+        let mut last_inbound_at = std::time::Instant::now();
 
         loop {
           if rt.generation.load(Ordering::SeqCst) != next_gen {
@@ -1161,6 +1359,10 @@ impl SelfHostedRealtimeRuntime {
               return;
             }
             _ = heartbeat.tick() => {
+              if last_inbound_at.elapsed() >= Duration::from_secs(60) {
+                let _ = ws_tx.close().await;
+                break;
+              }
               let ping_msg = json!({ "type": "ping" }).to_string();
               if ws_tx.send(Message::Text(ping_msg.into())).await.is_err() {
                 break;
@@ -1173,6 +1375,13 @@ impl SelfHostedRealtimeRuntime {
                   mgr_hb.push_local_host_presence(&app_hb).await;
                 });
               }
+              if hb_ticks % 3 == 0 {
+                let mgr_catchup = Arc::clone(&mgr);
+                let app_catchup = app.clone();
+                tauri::async_runtime::spawn(async move {
+                  let _ = mgr_catchup.self_hosted_sync_pull_events_internal(&app_catchup).await;
+                });
+              }
             }
             msg_opt = ws_rx.next() => {
               let Some(msg_res) = msg_opt else {
@@ -1181,6 +1390,7 @@ impl SelfHostedRealtimeRuntime {
               let Ok(msg) = msg_res else {
                 break;
               };
+              last_inbound_at = std::time::Instant::now();
               match msg {
                 Message::Text(txt) => {
                   if let Ok(val) = serde_json::from_str::<Value>(&txt) {
@@ -1196,11 +1406,25 @@ impl SelfHostedRealtimeRuntime {
                         if srv_seq > cur_cursor {
                           let _ = mgr.self_hosted_sync_pull_events_internal(&app).await;
                         }
-                        if snap_rev > 0 {
+                        if snap_rev > last_pulled_snap_rev.load(Ordering::SeqCst)
+                          && pulling_snap_rev.load(Ordering::SeqCst) < snap_rev
+                        {
+                          pulling_snap_rev.store(snap_rev, Ordering::SeqCst);
                           let mgr_pull = Arc::clone(&mgr);
                           let app_pull = app.clone();
+                          let pulled_ref = Arc::clone(&last_pulled_snap_rev);
+                          let pulling_ref = Arc::clone(&pulling_snap_rev);
                           tauri::async_runtime::spawn(async move {
-                            mgr_pull.run_cloud_auto_pull(&app_pull, false).await;
+                            let ok = mgr_pull.run_cloud_auto_pull(&app_pull, false).await;
+                            if ok {
+                              pulled_ref.fetch_max(snap_rev, Ordering::SeqCst);
+                            }
+                            let _ = pulling_ref.compare_exchange(
+                              snap_rev,
+                              0,
+                              Ordering::SeqCst,
+                              Ordering::SeqCst,
+                            );
                           });
                         }
                       }
@@ -1213,12 +1437,32 @@ impl SelfHostedRealtimeRuntime {
                           });
                         }
                         if source_dev != local_device_id {
+                          let cur_cursor = mgr.current_self_hosted_cursor().await;
+                          let mut need_catchup = false;
                           if let Some(ev_val) = val.get("events") {
                             if let Ok(envelopes) = serde_json::from_value::<Vec<SelfHostedEventEnvelope>>(ev_val.clone()) {
                               if !envelopes.is_empty() {
-                                let _ = mgr.apply_self_hosted_sync_events(&app, envelopes).await;
+                                let min_seq = envelopes.iter().map(|e| e.seq).min().unwrap_or(0);
+                                let max_env_seq = envelopes.iter().map(|e| e.seq).max().unwrap_or(0);
+                                if min_seq > cur_cursor.saturating_add(1) {
+                                  need_catchup = true;
+                                } else {
+                                  let _ = mgr.apply_self_hosted_sync_events(&app, envelopes).await;
+                                  if srv_seq > max_env_seq {
+                                    need_catchup = true;
+                                  }
+                                }
+                              } else if srv_seq > cur_cursor {
+                                need_catchup = true;
                               }
+                            } else if srv_seq > cur_cursor {
+                              need_catchup = true;
                             }
+                          } else if srv_seq > cur_cursor {
+                            need_catchup = true;
+                          }
+                          if need_catchup {
+                            let _ = mgr.self_hosted_sync_pull_events_internal(&app).await;
                           }
                         }
                       }
@@ -1232,10 +1476,19 @@ impl SelfHostedRealtimeRuntime {
                           });
                         }
                       }
+                      "welfare_refresh" => {
+                        use tauri::Emitter as _;
+                        let reason = val.get("reason").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        let _ = app.emit("welfare-refresh", reason);
+                      }
                       _ => {}
                     }
                   }
                 }
+                Message::Ping(payload) => {
+                  let _ = ws_tx.send(Message::Pong(payload)).await;
+                }
+                Message::Pong(_) => {}
                 Message::Close(_) => break,
                 _ => {}
               }
@@ -1247,12 +1500,18 @@ impl SelfHostedRealtimeRuntime {
           st.connected = false;
           st.connecting = true;
         });
-        mgr.emit_current_snapshot(&app).await;
+        emit_if_changed(&rt, &mgr, &app, &mut last_emitted).await;
+        let session_dur = connected_at.elapsed();
+        if session_dur >= Duration::from_secs(30) {
+          backoff_secs = 2;
+        }
         tokio::select! {
           _ = stop_rx.changed() => break,
           _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
         }
-        backoff_secs = (backoff_secs * 2).min(30);
+        if session_dur < Duration::from_secs(30) {
+          backoff_secs = (backoff_secs * 2).min(60);
+        }
       }
     });
   }
@@ -1423,5 +1682,24 @@ mod tests {
     let f2 = format_stable_device_id("mac", "ABC-123");
     assert_eq!(f1, f2);
     assert_eq!(f1.len(), 32);
+  }
+
+  #[test]
+  fn migrate_legacy_official_server_urls_rewrites_only_legacy_official() {
+    let mut store = crate::storage::AccountsStoreFile::default();
+    store.cloud_account.server_url = "https://ldjx7.dpdns.org".to_string();
+    store.settings.webdav.provider = CloudSyncProvider::SelfHosted;
+    store.settings.webdav.url = "https://ldjx7.dpdns.org/".to_string();
+    assert!(migrate_legacy_official_server_urls_to(&mut store, "https://api.diehao.top"));
+    assert_eq!(store.cloud_account.server_url, "https://api.diehao.top");
+    assert_eq!(store.settings.webdav.url, "https://api.diehao.top");
+    assert!(!migrate_legacy_official_server_urls_to(&mut store, "https://api.diehao.top"));
+
+    store.cloud_account.server_url = "https://my-self-host.example.com".to_string();
+    store.settings.webdav.provider = CloudSyncProvider::Webdav;
+    store.settings.webdav.url = "https://ldjx7.dpdns.org".to_string();
+    assert!(!migrate_legacy_official_server_urls_to(&mut store, "https://api.diehao.top"));
+    assert_eq!(store.cloud_account.server_url, "https://my-self-host.example.com");
+    assert_eq!(store.settings.webdav.url, "https://ldjx7.dpdns.org");
   }
 }

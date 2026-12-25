@@ -58,7 +58,7 @@ if "- sdk: AVFoundation.framework" not in text:
     anchor = "      - sdk: Network.framework\n"
     if anchor in text:
         text = text.replace(anchor, anchor + "      - sdk: AVFoundation.framework\n", 1)
-for sdk_dep in ("CoreFoundation.framework", "SystemConfiguration.framework", "libresolv.tbd"):
+for sdk_dep in ("CoreFoundation.framework", "SystemConfiguration.framework", "libresolv.tbd", "Photos.framework"):
     dep_line = f"- sdk: {sdk_dep}"
     if dep_line not in text:
         anchor = "      - sdk: AVFoundation.framework\n"
@@ -70,6 +70,18 @@ if "        CFBundleDisplayName:" not in text:
     text = text.replace(
         "        LSRequiresIPhoneOS: true\n",
         "        CFBundleDisplayName: 叠号\n        LSRequiresIPhoneOS: true\n",
+        1,
+    )
+if "        CFBundleDevelopmentRegion:" not in text:
+    text = text.replace(
+        "        LSRequiresIPhoneOS: true\n",
+        "        CFBundleDevelopmentRegion: zh_CN\n        LSRequiresIPhoneOS: true\n",
+        1,
+    )
+if "        CFBundleLocalizations:" not in text:
+    text = text.replace(
+        "        LSRequiresIPhoneOS: true\n",
+        "        CFBundleLocalizations:\n          - zh_CN\n          - en\n        LSRequiresIPhoneOS: true\n",
         1,
     )
 for key in ("LSSupportsOpeningDocumentsInPlace", "UIFileSharingEnabled"):
@@ -92,6 +104,18 @@ if "        NSMicrophoneUsageDescription:" not in text:
     text = text.replace(
         "        NSCameraUsageDescription: 用于扫描局域网同步二维码，快速导入账号与登录态\n",
         "        NSCameraUsageDescription: 用于扫描局域网同步二维码，快速导入账号与登录态\n        NSMicrophoneUsageDescription: 用于在 AI 助手页面中进行实时语音对话\n",
+        1,
+    )
+if "        NSPhotoLibraryAddUsageDescription:" not in text:
+    text = text.replace(
+        "        NSMicrophoneUsageDescription: 用于在 AI 助手页面中进行实时语音对话\n",
+        "        NSMicrophoneUsageDescription: 用于在 AI 助手页面中进行实时语音对话\n        NSPhotoLibraryAddUsageDescription: 保存图片和媒体文件到您的系统相册\n",
+        1,
+    )
+if "        NSPhotoLibraryUsageDescription:" not in text:
+    text = text.replace(
+        "        NSPhotoLibraryAddUsageDescription: 保存图片和媒体文件到您的系统相册\n",
+        "        NSPhotoLibraryAddUsageDescription: 保存图片和媒体文件到您的系统相册\n        NSPhotoLibraryUsageDescription: 访问您的系统相册以保存或选择图片\n",
         1,
     )
 if "        NSAppTransportSecurity:" not in text:

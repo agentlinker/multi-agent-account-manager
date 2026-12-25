@@ -89,7 +89,7 @@ pub enum MobileSessionEvent {
     #[serde(default)]
     url: Option<String>,
   },
-  #[serde(rename_all = "camelCase")]
+  #[serde(rename = "oauthCallback", alias = "oAuthCallback", rename_all = "camelCase")]
   OAuthCallback {
     url: String,
   },
@@ -123,6 +123,12 @@ pub enum MobileSessionEvent {
     request_id: String,
     raw_json: String,
     approved_by_user: bool,
+  },
+  #[serde(rename_all = "camelCase")]
+  BypassNetworkChanged {
+    network_handle: String,
+    #[serde(default)]
+    vpn_active: bool,
   },
 }
 
@@ -182,6 +188,20 @@ pub async fn set_ui_language(app: &AppHandle, english: bool) -> Result<(), Strin
     .run_mobile_plugin_async::<serde_json::Value>(
       "setUiLanguage",
       serde_json::json!({ "english": english }),
+    )
+    .await
+    .map(|_| ())
+    .map_err(|err| err.to_string())
+}
+
+#[cfg(mobile)]
+pub async fn set_ui_theme(app: &AppHandle, dark: bool) -> Result<(), String> {
+  let bridge = app.state::<MobileSessionBridge<tauri::Wry>>();
+  bridge
+    .0
+    .run_mobile_plugin_async::<serde_json::Value>(
+      "setUiTheme",
+      serde_json::json!({ "dark": dark }),
     )
     .await
     .map(|_| ())
@@ -391,6 +411,43 @@ pub async fn open_external_url(app: &AppHandle, url: &str) -> Result<(), String>
 }
 
 #[cfg(target_os = "android")]
+#[derive(Debug, Clone)]
+pub struct AndroidBypassNetworkInfo {
+  pub vpn_active: bool,
+  pub network_handle: u64,
+  pub interface_name: String,
+}
+
+#[cfg(target_os = "android")]
+pub async fn get_bypass_network(app: &AppHandle) -> Result<AndroidBypassNetworkInfo, String> {
+  let bridge = app.state::<MobileSessionBridge<tauri::Wry>>();
+  let resp: serde_json::Value = bridge
+    .0
+    .run_mobile_plugin_async("getBypassNetwork", serde_json::json!({}))
+    .await
+    .map_err(|e| e.to_string())?;
+  let vpn_active = resp
+    .get("vpnActive")
+    .and_then(|v| v.as_bool())
+    .unwrap_or(false);
+  let network_handle = resp
+    .get("networkHandle")
+    .and_then(|v| v.as_str())
+    .and_then(|s| s.trim().parse::<u64>().ok())
+    .unwrap_or(0);
+  let interface_name = resp
+    .get("interfaceName")
+    .and_then(|v| v.as_str())
+    .unwrap_or("")
+    .to_string();
+  Ok(AndroidBypassNetworkInfo {
+    vpn_active,
+    network_handle,
+    interface_name,
+  })
+}
+
+#[cfg(target_os = "android")]
 pub async fn open_auth_tab(app: &AppHandle, url: &str) -> Result<(), String> {
   let bridge = app.state::<MobileSessionBridge<tauri::Wry>>();
   bridge
@@ -542,7 +599,7 @@ pub async fn scan_qr_code(app: &AppHandle) -> Result<MobileScanQrResponse, Strin
     .map_err(|e| e.to_string())
 }
 
-#[cfg(target_os = "android")]
+#[cfg(mobile)]
 pub async fn save_download(
   app: &AppHandle,
   source: &std::path::Path,

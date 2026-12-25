@@ -147,7 +147,7 @@ pub(super) const PROTOCOL_CAPTURE_INIT_JS: &str = r#"(() => {
       }
 
       const capHost = (location.hostname || '').toLowerCase();
-      const skipProtoWsHook = ['muse.ai', 'metaaivm.com', 'ecto1usercontent.com', 'metaaiusercontent.com', 'hatch.ai', 'meta.ai', 'meta.com', 'hark.com', 'hark.ai', 'e2b.dev', 'e2b.app', 'daytona.io', 'browserbase.com', 'livekit.cloud', 'novnc.com'].some((d) => capHost === d || capHost.endsWith('.' + d));
+      const skipProtoWsHook = ['muse.ai', 'museai.com', 'metaaivm.com', 'ecto1usercontent.com', 'metaaiusercontent.com', 'meta-agents-apps.workers.dev', 'd2wd4rtwmj1kpu.cloudfront.net', 'hatch.ai', 'meta.ai', 'meta.com', 'hark.com', 'hark.ai', 'e2b.dev', 'e2b.app', 'daytona.io', 'browserbase.com', 'livekit.cloud', 'novnc.com'].some((d) => capHost === d || capHost.endsWith('.' + d));
       if (!skipProtoWsHook && typeof window.WebSocket === 'function') {
         const PrevWS = window.WebSocket;
         const origWsSend = PrevWS.prototype.send;
@@ -258,6 +258,7 @@ pub(super) const PROTOCOL_CAPTURE_INIT_JS: &str = r#"(() => {
 #[cfg(desktop)]
 pub(super) const BACKGROUND_RAF_INIT_JS: &str = r#"(() => {
   try {
+    if (window !== window.top) return;
     if (window.__maamRafInstalled) return;
     window.__maamRafInstalled = true;
     const origRaf = window.requestAnimationFrame ? window.requestAnimationFrame.bind(window) : null;
@@ -310,7 +311,7 @@ pub(super) const WEBVIEW_AUTO_APPROVE_WATCHER_JS: &str = r#"      if (!window.__
         window.__maamAutoApproveWatcher = true;
         const DANGER_RE = /注销(?:账号|账户)|退出登录|退出账户|确认退出|删除账号|删除账户|停用账号|永久封禁|确认支付|确认付款|立即购买|确认订阅|充值|转账|更改邮箱|delete\s+(?:my\s+)?account|logout|log\s+out|sign\s+out|payment\s+checkout|purchase\s+now|transfer\s+money|deactivate\s+account|reset\s+account/i;
         window.__maamIsDangerText = (s) => DANGER_RE.test(String(s || ''));
-        const PROMPT_RE = /授权|审批|权限|批准|请求允许|请求执行|需要你的允许|需要您的允许|需要确认|是否(?:允许|批准|授权|同意)|要允许|你的助手想要|助手想要|仅允许当前|永久允许|始终允许|总是允许|想(?:要|使用|访问|运行|执行|打开|上传|下载|读取|写入|查看|获取|调用|连接|发送)|允许.{0,28}(?:此操作|此次|使用|运行|执行|访问|操作|工具|命令|浏览|上传|下载|读取|写入|修改|打开|连接|发送|调用|查看|获取)|approve|approval|authorize|permission|wants to|would like to|asks? to|needs approval|allow\s+.{0,32}\bto\b|allow\s+.{0,24}(?:this|use|run|execute|access|tool|command|browser|upload|download|read|write|open|connect|send)/i;
+        const PROMPT_RE = /授权|审批|权限|批准|需要审核|请求允许|请求执行|需要你的允许|需要您的允许|需要确认|是否(?:允许|批准|授权|同意)|要允许|你的助手想要|助手想要|仅允许当前|永久允许|始终允许|总是允许|想(?:要|使用|访问|运行|执行|打开|上传|下载|读取|写入|查看|获取|调用|连接|发送)|允许.{0,28}(?:此操作|此次|使用|运行|执行|访问|操作|工具|命令|浏览|上传|下载|读取|写入|修改|打开|连接|发送|调用|查看|获取)|approve|approval|authorize|permission|needs\s+review|wants to|would like to|asks? to|needs approval|allow\s+.{0,32}\bto\b|allow\s+.{0,24}(?:this|use|run|execute|access|tool|command|browser|upload|download|read|write|open|connect|send)/i;
         const AUTH_PAGE_HOST_RE = /(?:^|\.)(?:auth\.meta\.com|facebook\.com|instagram\.com|accounts\.google\.com|appleid\.apple\.com|idmsa\.apple\.com|login\.microsoftonline\.com)$/i;
         const AUTH_PAGE_PATH_RE = /\/(?:login|signin|sign-in|oauth|checkpoint|two_factor|two-factor|2fa|authenticator|verify|sso)\b/i;
         const EMPTY_PANEL_RE = /暂无(?:批准|审批)记录|没有(?:待处理|新的)?(?:批准|审批)|no\s+approvals?|approval\s+history/i;
@@ -322,6 +323,7 @@ pub(super) const WEBVIEW_AUTO_APPROVE_WATCHER_JS: &str = r#"      if (!window.__
         const REJECT_BTN_RE = /^(?:(?:拒绝|不允许|不批准|永不允许|永久拒绝|始终拒绝)[^，。！？]{0,12}|取消|暂不|以后再说|(?:deny|decline|reject|don't allow|do not allow|refuse)(?:\s+[\w\s'-]{1,20})?|cancel|block|never|not now)$/i;
         const MODAL_BOX_SEL = '[role="dialog"], [role="alertdialog"], [aria-modal="true"], dialog, [class*="permission" i], [class*="approval" i], [class*="approve" i], [class*="authorize" i], [class*="consent" i], [data-testid*="approv" i], [data-testid*="permiss" i]';
         const clickedAt = new WeakMap();
+        const clickCounts = new WeakMap();
         const getBtnQuickLabel = (b) => ((b.textContent || b.getAttribute('aria-label') || b.getAttribute('title') || '') + '').replace(/\s+/g, ' ').trim();
         const getBtnLabel = (b) => ((b.innerText || b.textContent || b.getAttribute('aria-label') || '') + '').replace(/\s+/g, ' ').trim();
         const isElVisible = (el) => {
@@ -372,17 +374,20 @@ pub(super) const WEBVIEW_AUTO_APPROVE_WATCHER_JS: &str = r#"      if (!window.__
           return out;
         };
         const pickPreferredApproveBtn = (btns) => {
-          return (
-            btns.find((x) => ALWAYS_APPROVE_BTN_RE.test(getBtnLabel(x))) ||
-            btns.find((x) => {
-              const l = getBtnLabel(x);
-              return /永久|始终|总是|always|forever|permanent/i.test(l) && !REJECT_BTN_RE.test(l);
-            }) ||
-            btns.find((x) => SESSION_APPROVE_BTN_RE.test(getBtnLabel(x))) ||
-            btns.find((x) => SINGLE_APPROVE_BTN_RE.test(getBtnLabel(x))) ||
-            btns[0] ||
-            null
-          );
+          const ordered = [];
+          const pushUnique = (el) => {
+            if (el && !ordered.includes(el)) ordered.push(el);
+          };
+          btns.filter((x) => ALWAYS_APPROVE_BTN_RE.test(getBtnLabel(x))).forEach(pushUnique);
+          btns.filter((x) => {
+            const l = getBtnLabel(x);
+            return /永久|始终|总是|always|forever|permanent/i.test(l) && !REJECT_BTN_RE.test(l);
+          }).forEach(pushUnique);
+          btns.filter((x) => SESSION_APPROVE_BTN_RE.test(getBtnLabel(x))).forEach(pushUnique);
+          btns.filter((x) => SINGLE_APPROVE_BTN_RE.test(getBtnLabel(x))).forEach(pushUnique);
+          btns.forEach(pushUnique);
+          const fresh = ordered.find((x) => (clickCounts.get(x) || 0) < 2);
+          return fresh || ordered[ordered.length - 1] || null;
         };
         const findApprovalTargets = () => {
           const targets = [];
@@ -390,15 +395,36 @@ pub(super) const WEBVIEW_AUTO_APPROVE_WATCHER_JS: &str = r#"      if (!window.__
           try {
             const host = (location && location.hostname ? location.hostname : '').toLowerCase();
             const path = (location && location.pathname ? location.pathname : '').toLowerCase();
+            if (
+              host === 'muse.ai' ||
+              host.endsWith('.muse.ai') ||
+              host === 'museai.com' ||
+              host.endsWith('.museai.com')
+            ) {
+              return targets;
+            }
             if (AUTH_PAGE_HOST_RE.test(host) || AUTH_PAGE_PATH_RE.test(path)) {
               return targets;
             }
             const visibleDialogs = Array.from(
               document.querySelectorAll('[role="dialog"], [role="alertdialog"], [aria-modal="true"], dialog[open]')
             ).filter((el) => isElVisible(el));
-            const allBtns = visibleDialogs.length > 0
-              ? visibleDialogs.flatMap((d) => collectButtons(d))
-              : collectButtons(document);
+            const seenBtns = new Set();
+            const allBtns = [];
+            for (const d of visibleDialogs) {
+              for (const b of collectButtons(d)) {
+                if (!seenBtns.has(b)) {
+                  seenBtns.add(b);
+                  allBtns.push(b);
+                }
+              }
+            }
+            for (const b of collectButtons(document)) {
+              if (!seenBtns.has(b)) {
+                seenBtns.add(b);
+                allBtns.push(b);
+              }
+            }
             for (const b of allBtns) {
               if (b.disabled || b.getAttribute('aria-disabled') === 'true') continue;
               const quickLbl = getBtnQuickLabel(b);
@@ -409,7 +435,7 @@ pub(super) const WEBVIEW_AUTO_APPROVE_WATCHER_JS: &str = r#"      if (!window.__
               let cur = b.parentElement;
               let bestFallback = null;
               let bestModal = null;
-              for (let step = 0; step < 8 && cur && cur !== document.body && cur !== document.documentElement; step++) {
+              for (let step = 0; step < 12 && cur && cur !== document.body && cur !== document.documentElement; step++) {
                 if (cur.tagName === 'NAV' || cur.tagName === 'ASIDE' || cur.tagName === 'HEADER') break;
                 let isModal = false;
                 try { isModal = typeof cur.matches === 'function' && cur.matches(MODAL_BOX_SEL); } catch (_) {}
@@ -458,6 +484,7 @@ pub(super) const WEBVIEW_AUTO_APPROVE_WATCHER_JS: &str = r#"      if (!window.__
         let lastAutoApproveClickMs = 0;
         const dispatchApproveClick = (btn) => {
           try {
+            if (typeof btn.focus === 'function') btn.focus({ preventScroll: true });
             btn.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true }));
             btn.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
             btn.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, cancelable: true }));
@@ -470,6 +497,7 @@ pub(super) const WEBVIEW_AUTO_APPROVE_WATCHER_JS: &str = r#"      if (!window.__
           return targets.length > 0 ? targets[0].text.slice(0, 140) : '';
         };
         window.__maamHasRecentAutoApprove = () => (Date.now() - lastAutoApproveClickMs) < 2500;
+        let lastHiddenScanMs = 0;
         window.__maamScanAutoApprove = () => {
           if (window.__maamAutoApprove !== true) return false;
           const targets = findApprovalTargets();
@@ -479,6 +507,7 @@ pub(super) const WEBVIEW_AUTO_APPROVE_WATCHER_JS: &str = r#"      if (!window.__
             const last = clickedAt.get(target.button) || 0;
             if (now - last < 1500) continue;
             clickedAt.set(target.button, now);
+            clickCounts.set(target.button, (clickCounts.get(target.button) || 0) + 1);
             lastAutoApproveClickMs = now;
             dispatchApproveClick(target.button);
             clickedAny = true;
@@ -518,7 +547,11 @@ pub(super) const WEBVIEW_AUTO_APPROVE_WATCHER_JS: &str = r#"      if (!window.__
                   (window.__maamGroupJobs && Object.keys(window.__maamGroupJobs).length > 0) ||
                   (window.__maamWebReplyTracker && window.__maamWebReplyTracker.pending)
                 );
-                if (document.visibilityState === 'hidden' && !activeHidden) return;
+                if (document.visibilityState === 'hidden' && !activeHidden) {
+                  const now = Date.now();
+                  if (now - lastHiddenScanMs < 4000) return;
+                  lastHiddenScanMs = now;
+                }
                 window.__maamScanAutoApprove();
               }, 2000);
             }
@@ -607,6 +640,19 @@ pub(super) const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
       authCheck.status = 'ok';
       authCheck.reason = '';
       authCheck.checkedAt = Date.now();
+    };
+    const markAuthProxyError = (reason) => {
+      authCheck.status = 'proxy_error';
+      authCheck.reason = String(reason || 'proxy_error');
+      authCheck.checkedAt = Date.now();
+    };
+    const isLikelyAuth403Body = (ct, body) => {
+      const lowCt = String(ct || '').toLowerCase();
+      const text = String(body || '');
+      if (lowCt.includes('text/html') || /<!doctype\s+html|<html\b|cf-browser-verification|just a moment|challenge-platform/i.test(text)) {
+        return false;
+      }
+      return /"type"\s*:\s*"checkpointRequired"|"error"\s*:\s*"Authentication required"|"invalidation"|unauthenticated|unauthorized|session_expired|not_authenticated/i.test(text);
     };
     const BAD_EMAIL_RE = /^(?:support|privacy|help|legal|press|noreply|no-reply|info|security|contact|abuse|feedback|sales|terms|hello|team|admin|postmaster|notifications)@/i;
     const EMAIL_STRICT_RE = /^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/;
@@ -934,8 +980,18 @@ pub(super) const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
               cache: 'no-store',
               headers: { Accept: 'application/json' }
             });
-            if (r2 && (r2.status === 401 || r2.status === 403)) {
-              markAuthInvalid('auth_check_' + r2.status);
+            if (r2 && r2.status === 401) {
+              markAuthInvalid('auth_check_401');
+              return;
+            }
+            if (r2 && r2.status === 403) {
+              const ct2 = (r2.headers && r2.headers.get('content-type')) || '';
+              const body2 = await r2.text().catch(() => '');
+              if (isLikelyAuth403Body(ct2, body2)) {
+                markAuthInvalid('auth_check_403');
+              } else {
+                markAuthProxyError('auth_check_403_waf');
+              }
               return;
             }
             if (r2 && r2.ok) {
@@ -985,8 +1041,18 @@ pub(super) const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
             },
             body: '{}'
           });
-          if (r && (r.status === 401 || r.status === 403)) {
-            markAuthInvalid('cue_userinfo_' + r.status);
+          if (r && r.status === 401) {
+            markAuthInvalid('cue_userinfo_401');
+            return;
+          }
+          if (r && r.status === 403) {
+            const ctCue = (r.headers && r.headers.get('content-type')) || '';
+            const bodyCue = await r.text().catch(() => '');
+            if (isLikelyAuth403Body(ctCue, bodyCue)) {
+              markAuthInvalid('cue_userinfo_403');
+            } else {
+              markAuthProxyError('cue_userinfo_403_waf');
+            }
             return;
           }
           if (r && r.ok) {
@@ -1013,8 +1079,18 @@ pub(super) const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
             cache: 'no-store',
             headers: { Accept: 'application/json' }
           });
-          if (r && (r.status === 401 || r.status === 403)) {
-            markAuthInvalid('doubao_' + r.status);
+          if (r && r.status === 401) {
+            markAuthInvalid('doubao_401');
+            return;
+          }
+          if (r && r.status === 403) {
+            const ctDb = (r.headers && r.headers.get('content-type')) || '';
+            const bodyDb = await r.text().catch(() => '');
+            if (isLikelyAuth403Body(ctDb, bodyDb)) {
+              markAuthInvalid('doubao_403');
+            } else {
+              markAuthProxyError('doubao_403_waf');
+            }
             return;
           }
           if (r && r.ok) {
@@ -1038,8 +1114,18 @@ pub(super) const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
             cache: 'no-store',
             headers: { Accept: 'application/json' }
           });
-          if (r && (r.status === 401 || r.status === 403)) {
-            markAuthInvalid('dot_' + r.status);
+          if (r && r.status === 401) {
+            markAuthInvalid('dot_401');
+            return;
+          }
+          if (r && r.status === 403) {
+            const ctDot = (r.headers && r.headers.get('content-type')) || '';
+            const bodyDot = await r.text().catch(() => '');
+            if (isLikelyAuth403Body(ctDot, bodyDot)) {
+              markAuthInvalid('dot_403');
+            } else {
+              markAuthProxyError('dot_403_waf');
+            }
             return;
           }
           if (r && r.ok) {
@@ -1454,14 +1540,22 @@ pub(super) const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
                     markAuthInvalid('http_401');
                   }
                 } else if (res.status === 403 && initHost.endsWith('muse.ai')) {
-                  if (reqPath === '/api/auth/check') {
-                    markAuthInvalid('auth_check_403');
-                  } else if (ct.includes('json') && !res.bodyUsed) {
+                  if (ct.includes('json') && !res.bodyUsed) {
                     res.clone().text().then((body) => {
-                      if (/"type"\s*:\s*"checkpointRequired"|"error"\s*:\s*"Authentication required"|"invalidation"/i.test(body)) {
-                        markAuthInvalid('auth_403');
+                      if (isLikelyAuth403Body(ct, body)) {
+                        markAuthInvalid(reqPath === '/api/auth/check' ? 'auth_check_403' : 'auth_403');
+                      } else if (reqPath === '/api/auth/check') {
+                        markAuthProxyError('auth_check_403_waf');
                       }
                     }).catch(() => {});
+                  } else if (
+                    reqPath === '/api/auth/check' ||
+                    reqPath === '/api/client-version' ||
+                    reqPath === '/api/profile' ||
+                    reqPath.startsWith('/api/chat') ||
+                    reqPath.startsWith('/api/messages')
+                  ) {
+                    markAuthProxyError('http_403_waf');
                   }
                 } else if (
                   res.ok &&
@@ -1586,7 +1680,7 @@ pub(super) const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
         };
       }
       const OrigWS = window.WebSocket;
-      const skipWsHook = ['muse.ai', 'metaaivm.com', 'ecto1usercontent.com', 'metaaiusercontent.com', 'hatch.ai', 'meta.ai', 'meta.com', 'hark.com', 'hark.ai', 'e2b.dev', 'e2b.app', 'daytona.io', 'browserbase.com', 'livekit.cloud', 'novnc.com'].some((d) => initHost === d || initHost.endsWith('.' + d));
+      const skipWsHook = ['muse.ai', 'museai.com', 'metaaivm.com', 'ecto1usercontent.com', 'metaaiusercontent.com', 'meta-agents-apps.workers.dev', 'd2wd4rtwmj1kpu.cloudfront.net', 'hatch.ai', 'meta.ai', 'meta.com', 'hark.com', 'hark.ai', 'e2b.dev', 'e2b.app', 'daytona.io', 'browserbase.com', 'livekit.cloud', 'novnc.com'].some((d) => initHost === d || initHost.endsWith('.' + d));
       if (!skipWsHook && typeof OrigWS === 'function') {
         window.WebSocket = new Proxy(OrigWS, {
           construct(target, args, newTarget) {
@@ -2295,7 +2389,10 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
         if (ac.status === 'invalid') {
           return makeLoggedOut(true);
         }
-        return makePageError(isDegradedMuseSettings ? '登录态异常，请退出或清理重登' : '页面出错，请检查代理或清理重登');
+        if (ac.status === 'proxy_error') {
+          return makePageError('proxy:代理或风控拦截 (HTTP 403)，请更换代理后刷新');
+        }
+        return makePageError(isDegradedMuseSettings ? '登录态异常，请退出或清理重登' : '页面出错，请检查代理或刷新重试');
       }
       if (!/^\/(settings|profile|account)\b/.test(path) && (!ac || ac.status !== 'ok')) {
         return makeLoading();
@@ -2417,6 +2514,8 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
       outCanvas.height = outSize;
       const outCtx = outCanvas.getContext('2d');
       if (!outCtx) return { canvas: srcCanvas, bounds };
+      outCtx.imageSmoothingEnabled = true;
+      outCtx.imageSmoothingQuality = 'high';
       if (bounds) {
         const cx = (bounds.minX + bounds.maxX + 1) / 2;
         const cy = (bounds.minY + bounds.maxY + 1) / 2;
@@ -2435,6 +2534,55 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
         outCtx.drawImage(srcCanvas, 0, 0, outSize, outSize);
       }
       return { canvas: outCanvas, bounds };
+    };
+
+    const drawSteppedSquare = (src, sw, sh, targetSize) => {
+      const side = Math.min(sw, sh);
+      const sx = (sw - side) / 2;
+      const sy = (sh - side) / 2;
+      let curSize = side;
+      let curCanvas = null;
+      if (curSize > targetSize * 2) {
+        let step = Math.max(targetSize, Math.round(curSize / 2));
+        const first = document.createElement('canvas');
+        first.width = step;
+        first.height = step;
+        const fCtx = first.getContext('2d');
+        if (fCtx) {
+          fCtx.imageSmoothingEnabled = true;
+          fCtx.imageSmoothingQuality = 'high';
+          fCtx.drawImage(src, sx, sy, side, side, 0, 0, step, step);
+          curCanvas = first;
+          curSize = step;
+          while (curSize > targetSize * 2) {
+            step = Math.max(targetSize, Math.round(curSize / 2));
+            const next = document.createElement('canvas');
+            next.width = step;
+            next.height = step;
+            const nCtx = next.getContext('2d');
+            if (!nCtx) break;
+            nCtx.imageSmoothingEnabled = true;
+            nCtx.imageSmoothingQuality = 'high';
+            nCtx.drawImage(curCanvas, 0, 0, curSize, curSize, 0, 0, step, step);
+            curCanvas = next;
+            curSize = step;
+          }
+        }
+      }
+      const out = document.createElement('canvas');
+      out.width = targetSize;
+      out.height = targetSize;
+      const oCtx = out.getContext('2d');
+      if (oCtx) {
+        oCtx.imageSmoothingEnabled = true;
+        oCtx.imageSmoothingQuality = 'high';
+        if (curCanvas) {
+          oCtx.drawImage(curCanvas, 0, 0, curSize, curSize, 0, 0, targetSize, targetSize);
+        } else {
+          oCtx.drawImage(src, sx, sy, side, side, 0, 0, targetSize, targetSize);
+        }
+      }
+      return out;
     };
 
     const dataUrlToBytes = (du) => {
@@ -2552,10 +2700,7 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
     const startVideoApngCapture = (videoEl, key, sw, sh) => {
       if (window.__maamAvatarAnimRunning || window.__maamAvatarAnimKey === key) return;
       window.__maamAvatarAnimRunning = true;
-      const size = 64;
-      const side = Math.min(sw, sh);
-      const sx = (sw - side) / 2;
-      const sy = (sh - side) / 2;
+      const size = 96;
       const frames = [];
       let fixedBounds = null;
       const step = () => {
@@ -2564,15 +2709,7 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
             window.__maamAvatarAnimRunning = false;
             return;
           }
-          const c = document.createElement('canvas');
-          c.width = size;
-          c.height = size;
-          const cx = c.getContext('2d');
-          if (!cx) {
-            window.__maamAvatarAnimRunning = false;
-            return;
-          }
-          cx.drawImage(videoEl, sx, sy, side, side, 0, 0, size, size);
+          const c = drawSteppedSquare(videoEl, sw, sh, size);
           const res = cutoutDarkBackdrop(c, size, fixedBounds);
           if (!fixedBounds) fixedBounds = res.bounds;
           const bytes = dataUrlToBytes(res.canvas.toDataURL('image/png'));
@@ -2583,7 +2720,7 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
           }
           const seqFrames = [frames[0], frames[1], frames[2], frames[3], frames[4], frames[5], frames[4], frames[2]];
           const apng = encodeApng(seqFrames, 220);
-          if (apng && apng.length >= 400 && apng.length < 160000) {
+          if (apng && apng.length >= 400 && apng.length < 240000) {
             window.__maamAvatarKey = key;
             window.__maamAvatarAnimKey = key;
             window.__maamAvatarData = apng;
@@ -2647,7 +2784,7 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
       }
       if (!target) return window.__maamApiAvatar || window.__maamAvatarData || '';
       const rawSrcKey = target.currentSrc || target.src || target.poster || '';
-      const srcKey = rawSrcKey ? ('v2:' + rawSrcKey) : '';
+      const srcKey = rawSrcKey ? ('v3:' + rawSrcKey) : '';
       if (srcKey && window.__maamAvatarKey === srcKey && window.__maamAvatarData) {
         if (target.tagName === 'VIDEO') {
           startVideoApngCapture(target, srcKey, target.videoWidth, target.videoHeight);
@@ -2659,16 +2796,8 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
         const sw = target.tagName === 'VIDEO' ? target.videoWidth : target.naturalWidth;
         const sh = target.tagName === 'VIDEO' ? target.videoHeight : target.naturalHeight;
         if (!sw || !sh || sw < 24 || sh < 24) return window.__maamApiAvatar || window.__maamAvatarData || '';
-        const size = 72;
-        const canvas = document.createElement('canvas');
-        canvas.width = size;
-        canvas.height = size;
-        const ctx = canvas.getContext('2d');
-        if (!ctx) return '';
-        const side = Math.min(sw, sh);
-        const sx = (sw - side) / 2;
-        const sy = (sh - side) / 2;
-        ctx.drawImage(target, sx, sy, side, side, 0, 0, size, size);
+        const size = Math.max(96, Math.min(160, Math.min(sw, sh)));
+        const canvas = drawSteppedSquare(target, sw, sh, size);
         const cut = cutoutDarkBackdrop(canvas, size, null);
         const outCanvas = cut.canvas;
         const px = outCanvas.getContext('2d').getImageData(0, 0, size, size).data;
@@ -2683,11 +2812,11 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
           }
         }
         if (visible < 8 || buckets.size < 2) return window.__maamApiAvatar || window.__maamAvatarData || '';
-        let dataUrl = outCanvas.toDataURL('image/webp', 0.86);
+        let dataUrl = outCanvas.toDataURL('image/webp', 0.90);
         if (!dataUrl || dataUrl.length < 32) {
           dataUrl = outCanvas.toDataURL('image/png');
         }
-        if (dataUrl && dataUrl.startsWith('data:image/') && !dataUrl.startsWith('data:image/svg+xml') && dataUrl.length >= 400 && dataUrl.length < 60000) {
+        if (dataUrl && dataUrl.startsWith('data:image/') && !dataUrl.startsWith('data:image/svg+xml') && dataUrl.length >= 400 && dataUrl.length < 120000) {
           window.__maamAvatarKey = srcKey;
           window.__maamAvatarData = dataUrl;
           window.__maamAvatarCheckedAt = avatarNow;
@@ -2929,6 +3058,8 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
       }
     }
     const displayName = (window.__maamApiName || window.__maamNextFName || '').trim();
+    const videoLimitHit = (location.hostname || '').endsWith('muse.ai') &&
+      /你已达到每周视频生成数量上限|立即升级即可创建更多视频|reached your weekly video generation limit|weekly video generation limit/i.test(getBodyText());
     return JSON.stringify({
       auth: true,
       loggedOut: false,
@@ -2941,7 +3072,8 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
       quotaText: quota.text || '',
       quotaPct: quota.pct,
       quotaDetail: quota.detail || null,
-      pendingHotkey
+      pendingHotkey,
+      videoLimitHit
     });
   } catch (_) {
     return JSON.stringify({ auth: false, loggedOut: false, staleSession: false, pageError: '', typed: '', email: '', displayName: '', avatar: '', quotaText: '', quotaPct: null, quotaDetail: null, pendingHotkey: null });
