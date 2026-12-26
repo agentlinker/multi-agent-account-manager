@@ -47,8 +47,37 @@
     assert!(!SessionManager::has_warm_proxy_conflict(&locked, &oregon));
     assert!(!SessionManager::has_warm_proxy_conflict(&locked, &system));
     assert!(SessionManager::has_warm_proxy_conflict(&locked, &same_pool));
+    let node_id = locked.store.proxy_pools[0].subscription_nodes[0].id.clone();
+    locked.store.accounts[0].proxy_pool_node_id = Some(node_id);
+    assert!(SessionManager::has_warm_proxy_conflict(&locked, &same_pool));
+    assert!(!SessionManager::has_warm_proxy_conflict(&locked, &oregon));
     drop(locked);
     let _ = std::fs::remove_dir_all(temp_dir);
+  }
+
+  #[cfg(desktop)]
+  #[test]
+  fn warm_proxy_groups_match_automatic_and_pinned_nodes_in_multi_node_pool() {
+    let mut store = AccountsStoreFile::default();
+    let mut pool: ProxyPool = serde_json::from_value(serde_json::json!({
+      "id": "pool", "name": "pool",
+      "proxies": ["http://one.example.com:8080", "http://two.example.com:8080"]
+    })).unwrap();
+    let mut auto = make_test_account(ProviderId::muse(), "auto", "Muse");
+    auto.proxy_pool_id = Some(pool.id.clone());
+    let mut pinned = auto.clone();
+    pinned.uuid = "pinned".to_owned();
+    let selected = crate::proxy_bridge::hash_pool_node_index(&auto.uuid, pool.proxies.len());
+    pinned.proxy_pool_node_id = Some(format!("manual:{}", pool.proxies[selected]));
+    store.proxy_pools.push(pool.clone());
+    let group = SessionManager::normalized_proxy_group(&store, &auto);
+    assert_eq!(group, SessionManager::normalized_proxy_group(&store, &pinned));
+    pinned.proxy_pool_node_id = Some(format!("manual:{}", pool.proxies[1 - selected]));
+    assert_ne!(group, SessionManager::normalized_proxy_group(&store, &pinned));
+    pool.dynamic_rotating = true;
+    store.proxy_pools[0] = pool;
+    assert_ne!(SessionManager::normalized_proxy_group(&store, &auto),
+      SessionManager::normalized_proxy_group(&store, &pinned));
   }
 
   fn make_test_account(provider_id: ProviderId, uuid: &str, alias: &str) -> AccountRecord {

@@ -3724,20 +3724,32 @@ impl SessionManager {
         if pool.dynamic_rotating || has_template {
           return (account.provider_id.clone(), format!("dynamic:{}", account.uuid));
         }
-        let node_key = account
+        let pinned = account
           .proxy_pool_node_id
           .as_deref()
           .map(str::trim)
-          .filter(|s| !s.is_empty())
-          .map(|s| format!("node:{s}"))
-          .unwrap_or_else(|| {
-            let total = pool.proxies.len() + pool.subscription_nodes.iter().filter(|n| n.enabled).count();
-            if total <= 1 {
-              "single".to_string()
-            } else {
-              format!("slot:{}", crate::proxy_bridge::hash_pool_node_index(&account.uuid, total))
-            }
-          });
+          .filter(|s| !s.is_empty());
+        let node_id = pinned.map(str::to_owned).or_else(|| {
+          if let Ok(Some((_, candidates, index, _, _))) = Self::resolve_account_pool_route_candidates(
+            store,
+            pool_id,
+            &account.uuid,
+            account.provider_id.as_str(),
+            Some(&account.alias),
+            account.proxy_session_nonce.as_deref(),
+            None,
+            false,
+          ) {
+            return Some(candidates[index].0.clone());
+          }
+          // Before sing-box starts, use its configured node order for prewarming.
+          let nodes = crate::singbox_sidecar::collect_active_pool_nodes_owned(pool, &store.accounts);
+          let index = crate::proxy_bridge::hash_pool_node_index(&account.uuid, nodes.len());
+          nodes.get(index).map(|node| node.id.clone())
+        });
+        let node_key = node_id
+          .map(|id| format!("node:{id}"))
+          .unwrap_or_else(|| "unavailable".to_string());
         return (account.provider_id.clone(), format!("pool:{pool_id}:{node_key}"));
       }
     }
