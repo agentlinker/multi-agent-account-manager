@@ -10094,6 +10094,10 @@ body,
 }
 
 .wx-stage-title {
+  padding: 0;
+  border: none;
+  background: transparent;
+  cursor: copy;
   font-size: 15px;
   font-weight: 600;
   color: var(--wx-text);

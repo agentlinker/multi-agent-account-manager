@@ -1,6 +1,7 @@
 /// <reference types="vite/client" />
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { escapeHtml, getLanguage, setLanguage, t, tBackend, tHtml } from "./i18n";
 
 function localizeProviderName(prov: Pick<ProviderInfo, "name"> | null | undefined): string {
@@ -9047,7 +9048,7 @@ function renderDesktopStageArea(
           <div class="wx-stage-title-wrap" data-wx-drag="1">
             ${renderDesktopPaneToggleGroup()}
             <span class="wx-hdr-presence ${presence.state}" title="${escapeHtml(presence.label)}"></span>
-            <span class="wx-stage-title">${escapeHtml(localizeAccountAlias(activeAcc.alias))}</span>
+            <button type="button" class="wx-stage-title" data-copy-account-alias="${escapeHtml(activeAcc.alias)}" title="${tHtml("点击复制备注名称")}">${escapeHtml(localizeAccountAlias(activeAcc.alias))}</button>
             <span class="wx-brand-tag">${escapeHtml(localizeProviderShortName(prov))}</span>
             ${modeHtml}
             ${
@@ -24196,6 +24197,17 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
   }
 
+  document.querySelector<HTMLButtonElement>("[data-copy-account-alias]")?.addEventListener("click", async (ev) => {
+    const alias = (ev.currentTarget as HTMLButtonElement).dataset.copyAccountAlias;
+    if (!alias) return;
+    try {
+      await navigator.clipboard.writeText(alias);
+      showInlineNotice(t("已复制备注名称"));
+    } catch {
+      showInlineNotice(t("复制失败，请手动复制备注名称"));
+    }
+  });
+
   document.querySelectorAll<HTMLElement>("[data-wx-drag]").forEach((el) => {
     el.addEventListener("mousedown", (ev) => {
       if (isMobilePlatform(state.platform) || ev.button !== 0 || modal.kind !== "none") return;
@@ -36190,6 +36202,10 @@ async function bootstrap(): Promise<void> {
     }
   });
   window.addEventListener("blur", hideAccountHover);
+  if (!isMobilePlatform(snapshot.platform)) {
+    // The chat and sidebar are separate WebViews, so DOM blur alone can miss an app switch.
+    void getCurrentWindow().onFocusChanged(hideAccountHover).catch(() => {});
+  }
   document.addEventListener("mouseleave", hideAccountHover);
   document.addEventListener("pointercancel", hideAccountHover);
   document.addEventListener("focusout", (ev) => {
