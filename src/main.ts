@@ -521,6 +521,12 @@ function parseAccountPageErrorDisplay(raw: string | null): { isProxyError: boole
   return { isProxyError: false, text: raw };
 }
 
+function accountProxyPreview(state: ManagerSnapshot, acc: AccountRecord): string {
+  const pool = resolveAccountPoolSummary(state, acc);
+  if (pool) return t("代理池: {0}", pool.poolName);
+  return acc.proxyUrl ? t("独立代理") : t("未绑定代理池");
+}
+
 function resolveAccountPoolSummary(
   snapshot: ManagerSnapshot,
   acc: AccountRecord
@@ -7861,7 +7867,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
     } else if (!sidebarQuota && acc.quotaText) {
       preview = tBackend(acc.quotaText);
     } else if (sidebarQuota) {
-      preview = lightweight ? t("点击开始对话") : t("点击打开会话");
+      preview = lightweight ? t("点击开始对话") : accountProxyPreview(state, acc);
     }
     const ipRiskBadgeHtml = ipRisk
       ? `<span class="ip-risk-badge is-${ipRisk.level}" title="${escapeHtml(ipRisk.tooltip)}">${tHtml("{0}号同IP", ipRisk.count)}</span>`
@@ -8127,7 +8133,7 @@ function renderDesktopContactsTab(
               <div class="wx-contact-name-row">
                 <span class="wx-contact-name">${escapeHtml(localizeAccountAlias(acc.alias))}</span>
               </div>
-              <div class="wx-contact-sub ${presence.state === "limited" ? "limited" : isAlertSub ? "warn" : ""}">${escapeHtml(subParts.join(" · ") || t("点击打开会话"))}</div>
+              <div class="wx-contact-sub ${presence.state === "limited" ? "limited" : isAlertSub ? "warn" : ""}">${escapeHtml(subParts.join(" · "))}</div>
               ${renderSidebarQuotaStrip(acc, sidebarQuota)}
             </div>
             <div class="wx-row-ops row-ops">
@@ -17072,7 +17078,7 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
     } else if (!sidebarQuota && acc.quotaText) {
       preview = tBackend(acc.quotaText);
     } else if (sidebarQuota) {
-      preview = lightweight ? t("点击开始对话") : t("点击打开会话");
+      preview = lightweight ? t("点击开始对话") : accountProxyPreview(state, acc);
     }
 
     const latestDirectTs = latestMessageTimestamp(directChat?.messages);

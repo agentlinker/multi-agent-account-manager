@@ -100,7 +100,7 @@ export const english = {
   "独立代理": "Dedicated proxy",
   "⚡协议": "⚡ Direct",
   "网页": "Web",
-  "点击打开会话": "Open conversation",
+  "未绑定代理池": "No proxy pool assigned",
   "编辑": "Edit",
   "移除": "Remove",
   "点击接入 OpenAI API 或本地 CLI": "Connect an OpenAI API or local CLI",
