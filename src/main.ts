@@ -4685,7 +4685,7 @@ function buildSidebarQuotaSummary(
   };
 }
 
-function renderSidebarQuotaStrip(acc: AccountRecord, summary: SidebarQuotaSummary | null): string {
+function renderSidebarQuotaStrip(summary: SidebarQuotaSummary | null): string {
   if (!summary) return "";
   const barHtml =
     summary.barPct !== null
@@ -4695,7 +4695,7 @@ function renderSidebarQuotaStrip(acc: AccountRecord, summary: SidebarQuotaSummar
     ? `<span class="wx-quota-reset">${escapeHtml(summary.resetText)}</span>`
     : "";
   return `
-    <div class="wx-quota-strip ${summary.tone}" data-quota-hover-provider="${escapeHtml(acc.providerId)}" data-quota-hover-uuid="${escapeHtml(acc.uuid)}">
+    <div class="wx-quota-strip ${summary.tone}">
       ${barHtml}
       <span class="wx-quota-text wx-quota-text-wide">${escapeHtml(summary.wideText)}</span>
       <span class="wx-quota-text wx-quota-text-narrow">${escapeHtml(summary.narrowText)}</span>
@@ -4704,28 +4704,47 @@ function renderSidebarQuotaStrip(acc: AccountRecord, summary: SidebarQuotaSummar
   `;
 }
 
-let activeQuotaHoverKey = "";
+const ACCOUNT_HOVER_DELAY_MS = 2500;
+const ACCOUNT_HOVER_ROW = ":is(.wx-chat-row, .wx-contact-row)[data-switch-uuid]";
+let hoveredAccountRow: HTMLElement | null = null;
+let accountHoverTimer: number | null = null;
 let activeQuotaHoverHtml = "";
-const QUOTA_HOVER_DELAY_MS = 2000;
-let pendingQuotaHoverKey = "";
-let quotaHoverShowTimer: number | null = null;
 let suppressQuotaScrollHideUntil = 0;
 
-function cancelQuotaHoverTimer(): void {
-  if (quotaHoverShowTimer !== null) {
-    window.clearTimeout(quotaHoverShowTimer);
-    quotaHoverShowTimer = null;
+function hideAccountHover(): void {
+  if (accountHoverTimer !== null) {
+    window.clearTimeout(accountHoverTimer);
+    accountHoverTimer = null;
   }
-  pendingQuotaHoverKey = "";
+  hoveredAccountRow?.classList.remove("account-hover-ready");
+  hoveredAccountRow = null;
+  activeQuotaHoverHtml = "";
+  const pop = document.querySelector<HTMLElement>("#wx-quota-hover-popover");
+  if (pop) pop.style.display = "none";
 }
 
-function hideQuotaHoverPopover(): void {
-  cancelQuotaHoverTimer();
-  activeQuotaHoverKey = "";
-  activeQuotaHoverHtml = "";
-  const el = document.querySelector<HTMLElement>("#wx-quota-hover-popover");
-  if (el) {
-    el.style.display = "none";
+function refreshAccountHover(): void {
+  if (!hoveredAccountRow) return;
+  const row = document.querySelector<HTMLElement>(`${ACCOUNT_HOVER_ROW}:hover`);
+  if (
+    !row || !snapshot || isMobilePlatform(snapshot.platform) || modal.kind !== "none" ||
+    document.hidden || row.dataset.providerId !== hoveredAccountRow.dataset.providerId ||
+    row.dataset.switchUuid !== hoveredAccountRow.dataset.switchUuid
+  ) {
+    hideAccountHover();
+    return;
+  }
+  hoveredAccountRow = row;
+  if (accountHoverTimer !== null) return;
+  row.classList.add("account-hover-ready");
+  const acc = snapshot.accounts.find(
+    (a) => a.providerId === row.dataset.providerId && a.uuid === row.dataset.switchUuid
+  );
+  if (acc && (acc.quotaDetail || acc.quotaText) && row.querySelector(".wx-quota-strip")) {
+    showQuotaHoverPopover(row, acc);
+  } else {
+    const pop = document.querySelector<HTMLElement>("#wx-quota-hover-popover");
+    if (pop) pop.style.display = "none";
   }
 }
 
@@ -4736,23 +4755,8 @@ function resolveAccountEmail(acc: AccountRecord): string {
   return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(alias) ? alias : "";
 }
 
-function showQuotaHoverPopover(stripEl: HTMLElement, fromRerender = false): void {
-  if (!snapshot || isMobilePlatform(snapshot.platform) || modal.kind !== "none") {
-    hideQuotaHoverPopover();
-    return;
-  }
-  const providerId = stripEl.dataset.quotaHoverProvider;
-  const uuid = stripEl.dataset.quotaHoverUuid;
-  if (!providerId || !uuid) {
-    hideQuotaHoverPopover();
-    return;
-  }
-  const acc = snapshot.accounts.find((a) => a.providerId === providerId && a.uuid === uuid);
-  if (!acc || (!acc.quotaDetail && !acc.quotaText)) {
-    hideQuotaHoverPopover();
-    return;
-  }
-  const key = `${providerId}:${uuid}`;
+function showQuotaHoverPopover(row: HTMLElement, acc: AccountRecord): void {
+  if (!snapshot) return;
 
   let pop = document.querySelector<HTMLElement>("#wx-quota-hover-popover");
   if (!pop) {
@@ -4805,18 +4809,13 @@ function showQuotaHoverPopover(stripEl: HTMLElement, fromRerender = false): void
     <div class="wx-quota-popover-body">${detailHtml}</div>
   `;
 
-  const rowRect = (stripEl.closest<HTMLElement>(".wx-chat-row, .wx-contact-row") || stripEl).getBoundingClientRect();
-  const middleCol = stripEl.closest<HTMLElement>(".wx-middle-col");
+  const rowRect = row.getBoundingClientRect();
+  const middleCol = row.closest<HTMLElement>(".wx-middle-col");
   const colRect = middleCol?.getBoundingClientRect() ?? rowRect;
   const left = Math.max(8, Math.round(colRect.left + 8));
   const width = Math.max(168, Math.round(colRect.width - 16));
   const wasVisible = pop.style.display === "block" && pop.style.visibility !== "hidden";
 
-  if (wasVisible && activeQuotaHoverKey === key && activeQuotaHoverHtml === nextHtml && !fromRerender) {
-    return;
-  }
-
-  activeQuotaHoverKey = key;
   if (activeQuotaHoverHtml !== nextHtml) {
     pop.innerHTML = nextHtml;
     activeQuotaHoverHtml = nextHtml;
@@ -7982,7 +7981,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
                 <button class="wx-chat-del-btn ${presence.state === "offline" ? "always-show" : ""}" data-provider-id="${escapeHtml(acc.providerId)}" data-remove-uuid="${escapeHtml(acc.uuid)}" title="${tHtml("移除该账号")}" type="button">${ICON_TRASH}</button>
               </span>
             </div>
-            ${renderSidebarQuotaStrip(acc, sidebarQuota)}
+            ${renderSidebarQuotaStrip(sidebarQuota)}
           </div>
         </div>
       `,
@@ -8198,7 +8197,7 @@ function renderDesktopContactsTab(
                 <span class="wx-contact-name">${escapeHtml(localizeAccountAlias(acc.alias))}</span>
               </div>
               <div class="wx-contact-sub ${presence.state === "limited" ? "limited" : isAlertSub ? "warn" : ""}">${escapeHtml(subParts.join(" · "))}</div>
-              ${renderSidebarQuotaStrip(acc, sidebarQuota)}
+              ${renderSidebarQuotaStrip(sidebarQuota)}
             </div>
             <div class="wx-row-ops row-ops">
               ${allowReorder ? `
@@ -11036,7 +11035,7 @@ async function setModal(
   const wasActive = prevKind !== "none";
   const isActive = next.kind !== "none";
   if (isActive) {
-    hideQuotaHoverPopover();
+    hideAccountHover();
   }
   if (prevKind === "cue-auth" && next.kind !== "cue-auth") {
     cueStageBusy = false;
@@ -17193,7 +17192,7 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
                 }
               </span>
             </div>
-            ${renderSidebarQuotaStrip(acc, sidebarQuota)}
+            ${renderSidebarQuotaStrip(sidebarQuota)}
           </div>
           ${canDragMobChatRow(pinned) ? `<button class="mob-drag-handle" data-mob-chat-drag-id="${escapeHtml(id)}" data-mob-chat-pinned="${pinned ? "1" : "0"}" title="${tHtml("长按拖动排序")}" aria-label="${tHtml("长按拖动排序")}" type="button">${ICON_GRIP_SIX}</button>` : ""}
         </div>
@@ -21540,28 +21539,7 @@ function render(): void {
   restoreScrollPosition();
   lastRenderedModalKind = modal.kind;
   shouldAnimateModal = false;
-  if (
-    activeQuotaHoverKey &&
-    snapshot &&
-    !isMobilePlatform(snapshot.platform) &&
-    modal.kind === "none"
-  ) {
-    const colonIdx = activeQuotaHoverKey.indexOf(":");
-    const hoverPid = colonIdx > 0 ? activeQuotaHoverKey.slice(0, colonIdx) : "";
-    const hoverUuid = colonIdx > 0 ? activeQuotaHoverKey.slice(colonIdx + 1) : "";
-    const hoveredStrip = Array.from(
-      document.querySelectorAll<HTMLElement>("[data-quota-hover-provider][data-quota-hover-uuid]")
-    ).find(
-      (el) => el.dataset.quotaHoverProvider === hoverPid && el.dataset.quotaHoverUuid === hoverUuid
-    );
-    if (hoveredStrip) {
-      showQuotaHoverPopover(hoveredStrip, true);
-    } else {
-      hideQuotaHoverPopover();
-    }
-  } else if (activeQuotaHoverKey) {
-    hideQuotaHoverPopover();
-  }
+  refreshAccountHover();
 }
 
 let suppressMobileRowClickUntilMs = 0;
@@ -23046,6 +23024,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   document.querySelectorAll<HTMLButtonElement>("[data-chat-select-key]").forEach((btn) => {
     btn.addEventListener("click", (ev) => {
       ev.stopPropagation();
+      hideAccountHover();
       if (chatMultiSelectDeleting) return;
       const key = btn.dataset.chatSelectKey;
       if (!key) return;
@@ -36210,11 +36189,14 @@ async function bootstrap(): Promise<void> {
       void refreshWelfareData(false, true);
     }
   });
-  window.addEventListener("blur", () => {
-    hideQuotaHoverPopover();
-  });
-  document.addEventListener("mousedown", () => {
-    hideQuotaHoverPopover();
+  window.addEventListener("blur", hideAccountHover);
+  document.addEventListener("mouseleave", hideAccountHover);
+  document.addEventListener("pointercancel", hideAccountHover);
+  document.addEventListener("focusout", (ev) => {
+    if (!hoveredAccountRow?.contains(ev.target as Node)) return;
+    if (!(ev.relatedTarget instanceof Node) || !hoveredAccountRow.contains(ev.relatedTarget)) {
+      hideAccountHover();
+    }
   });
   document.addEventListener(
     "error",
@@ -36246,68 +36228,34 @@ async function bootstrap(): Promise<void> {
   document.addEventListener(
     "scroll",
     (ev) => {
-      if (!activeQuotaHoverKey || Date.now() < suppressQuotaScrollHideUntil) return;
+      if (!hoveredAccountRow || Date.now() < suppressQuotaScrollHideUntil) return;
       const target = ev.target as HTMLElement | null;
       if (target && target.closest?.(".wx-list-scroll, .account-list")) {
-        hideQuotaHoverPopover();
+        hideAccountHover();
       }
     },
     true
   );
-  document.addEventListener("pointerdown", () => {
-    if (activeQuotaHoverKey || pendingQuotaHoverKey) {
-      hideQuotaHoverPopover();
-    }
+  document.addEventListener("pointerdown", (ev) => {
+    // Keep the checkbox clickable until its click handler enters multi-select.
+    if (ev.target instanceof Element && ev.target.closest("[data-chat-select-key]")) return;
+    hideAccountHover();
   });
   document.addEventListener("mouseover", (ev) => {
-    if (!snapshot || isMobilePlatform(snapshot.platform)) return;
-    const row = (ev.target as HTMLElement | null)?.closest<HTMLElement>(
-      ".wx-chat-row, .wx-contact-row"
-    );
-    const strip =
-      row?.querySelector<HTMLElement>(
-        "[data-quota-hover-provider][data-quota-hover-uuid]"
-      ) ?? null;
-    if (!row || !strip) return;
-    const providerId = strip.dataset.quotaHoverProvider ?? "";
-    const uuid = strip.dataset.quotaHoverUuid ?? "";
-    if (!providerId || !uuid) return;
-    const key = `${providerId}:${uuid}`;
-    if (activeQuotaHoverKey === key || pendingQuotaHoverKey === key) return;
-    hideQuotaHoverPopover();
-    pendingQuotaHoverKey = key;
-    quotaHoverShowTimer = window.setTimeout(() => {
-      quotaHoverShowTimer = null;
-      if (pendingQuotaHoverKey !== key) return;
-      const freshStrip = Array.from(
-        document.querySelectorAll<HTMLElement>(
-          "[data-quota-hover-provider][data-quota-hover-uuid]"
-        )
-      ).find(
-        (el) =>
-          el.dataset.quotaHoverProvider === providerId &&
-          el.dataset.quotaHoverUuid === uuid
-      );
-      if (freshStrip) {
-        pendingQuotaHoverKey = "";
-        showQuotaHoverPopover(freshStrip);
-      } else if (row.isConnected) {
-        pendingQuotaHoverKey = "";
-        showQuotaHoverPopover(strip);
-      } else {
-        pendingQuotaHoverKey = "";
-      }
-    }, QUOTA_HOVER_DELAY_MS);
+    if (!snapshot || isMobilePlatform(snapshot.platform) || modal.kind !== "none" || document.hidden) return;
+    const row = (ev.target as Element | null)?.closest<HTMLElement>(ACCOUNT_HOVER_ROW);
+    if (!row || row === hoveredAccountRow) return;
+    hideAccountHover();
+    hoveredAccountRow = row;
+    accountHoverTimer = window.setTimeout(() => {
+      accountHoverTimer = null;
+      refreshAccountHover();
+    }, ACCOUNT_HOVER_DELAY_MS);
   });
   document.addEventListener("mouseout", (ev) => {
-    if (!activeQuotaHoverKey && !pendingQuotaHoverKey) return;
-    const row = (ev.target as HTMLElement | null)?.closest<HTMLElement>(
-      ".wx-chat-row, .wx-contact-row"
-    );
-    if (!row) return;
-    const rel = ev.relatedTarget as HTMLElement | null;
-    if (rel && row.contains(rel)) return;
-    hideQuotaHoverPopover();
+    if (!hoveredAccountRow?.contains(ev.target as Node)) return;
+    if (ev.relatedTarget instanceof Node && hoveredAccountRow.contains(ev.relatedTarget)) return;
+    hideAccountHover();
   });
 
   let lastSilentSyncPullAt = 0;
@@ -36342,6 +36290,7 @@ async function bootstrap(): Promise<void> {
     void refreshWelfareData(false, true);
   });
   document.addEventListener("visibilitychange", () => {
+    if (document.hidden) hideAccountHover();
     if (document.visibilityState === "visible") {
       if (snapshot && !isMobilePlatform(snapshot.platform)) {
         lastSyncedDesktopLayoutKey = "";

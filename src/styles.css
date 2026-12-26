@@ -8651,13 +8651,15 @@ body,
   opacity: 0;
   pointer-events: none;
   z-index: 3;
-  transition: opacity 0.14s ease, background 0.14s ease, border-color 0.14s ease;
+  visibility: hidden;
+  transition: background 0.14s ease, border-color 0.14s ease;
 }
 
-.wx-chat-row:not(.wx-mob-chat-row):hover .wx-row-select-check,
+.wx-chat-row.account-hover-ready .wx-row-select-check,
 .wx-chat-row .wx-row-select-check.checked,
 .wx-chat-list.is-multi-select .wx-row-select-check,
 .wx-mob-chat-list.is-multi-select .wx-row-select-check {
+  visibility: visible;
   opacity: 1;
   pointer-events: auto;
 }
