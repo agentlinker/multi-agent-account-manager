@@ -29,6 +29,7 @@ export const english = {
   "已限额": "At limit",
   "偏低": "Low",
   "在线可聊": "Available",
+  "窗口未保活": "Window not kept alive",
   "待检测": "Not checked",
   "限": "Limit",
   "群": "G",

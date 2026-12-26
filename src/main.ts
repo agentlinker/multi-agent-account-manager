@@ -4496,7 +4496,11 @@ function resolveAccountPresence(
   };
 }
 
-function renderPresencePip(presence: { state: AccountPresenceState; label: string; resetText: string }): string {
+function renderPresencePip(
+  state: ManagerSnapshot,
+  acc: AccountRecord,
+  presence: ReturnType<typeof resolveAccountPresence>
+): string {
   const title = presence.resetText
     ? `${presence.label} · ${presence.resetText}`
     : presence.label;
@@ -4510,6 +4514,15 @@ function renderPresencePip(presence: { state: AccountPresenceState; label: strin
     return `<span class="wx-presence-dot low" title="${escapeHtml(title)}"></span>`;
   }
   if (presence.state === "online") {
+    if (
+      state.settings.isolateSameProxyKeepAlive &&
+      !isMobilePlatform(state.platform) &&
+      !usesNativeDirectStage(acc) &&
+      !isSameKey(state.activeAccount, acc) &&
+      !state.warmAccounts.some((key) => sameAccountKey(key, acc))
+    ) {
+      return `<span class="wx-presence-dot unknown" title="${tHtml("窗口未保活")}"></span>`;
+    }
     return `<span class="wx-presence-dot online" title="${escapeHtml(title)}"></span>`;
   }
   return `<span class="wx-presence-dot unknown" title="${escapeHtml(title)}"></span>`;
@@ -7899,7 +7912,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
             return `<div class="wx-chat-avatar ${av ? "has-photo" : ""} ${isAlertSub || pageErrInfo.isProxyError ? "warn" : ""}">
             ${av ? `<img src="${escapeHtml(av)}" alt="" class="wx-avatar-img" data-avatar-fallback="${escapeHtml(computeAvatarText(acc))}" />` : `<span>${escapeHtml(computeAvatarText(acc))}</span>`}
             <span class="wx-micro-badge">${renderProviderLogo(prov, "wx-micro-logo")}</span>
-            ${unread > 0 ? renderUnreadBadgeHtml(unread) : renderPresencePip(presence)}
+            ${unread > 0 ? renderUnreadBadgeHtml(unread) : renderPresencePip(state, acc, presence)}
           </div>`;
           })()}
           <div class="wx-chat-body">
@@ -8126,7 +8139,7 @@ function renderDesktopContactsTab(
               const av = resolveAccountAvatarUrl(acc);
               return `<div class="wx-contact-avatar ${av ? "has-photo" : ""} ${isAlertSub ? "warn" : ""}">
               ${av ? `<img src="${escapeHtml(av)}" alt="" class="wx-avatar-img" data-avatar-fallback="${escapeHtml(computeAvatarText(acc))}" />` : `<span>${escapeHtml(computeAvatarText(acc))}</span>`}
-              ${renderPresencePip(presence)}
+              ${renderPresencePip(state, acc, presence)}
             </div>`;
             })()}
             <div class="wx-contact-meta">
@@ -8715,14 +8728,13 @@ function renderDesktopDetailDrawer(
                   : `data-provider-id="${escapeHtml(m.providerId)}" data-switch-uuid="${escapeHtml(m.uuid)}"`;
                 const ch = Array.from((meta.alias || "A").trim())[0] || "A";
                 const accRec = !isExternalProviderId(m.providerId) ? findAccountRecord(state, m) : undefined;
-                const mPresence = accRec ? resolveAccountPresence(state, accRec) : null;
                 return `
                   <button class="wx-drawer-grid-item" ${memberAttr} title="${escapeHtml(`${meta.alias} (${meta.providerShort})${role ? ` · ${role}` : ""}`)}" type="button">
                     ${(() => {
                       const av = resolveAccountAvatarUrl(accRec);
                       return `<span class="wx-drawer-grid-avatar ${av ? "has-photo" : ""}">
                       ${av ? `<img src="${escapeHtml(av)}" alt="" class="wx-avatar-img" data-avatar-fallback="${escapeHtml(ch.toUpperCase())}" />` : `<span>${escapeHtml(ch.toUpperCase())}</span>`}
-                      ${mPresence ? renderPresencePip(mPresence) : ""}
+                      ${accRec ? renderPresencePip(state, accRec, resolveAccountPresence(state, accRec)) : ""}
                     </span>`;
                     })()}
                     <span class="wx-drawer-grid-name">${escapeHtml(meta.alias)}</span>
@@ -17105,7 +17117,7 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
             return `<div class="wx-chat-avatar ${av ? "has-photo" : ""} ${isAlertSub ? "warn" : ""}">
             ${av ? `<img src="${escapeHtml(av)}" alt="" class="wx-avatar-img" draggable="false" data-avatar-fallback="${escapeHtml(computeAvatarText(acc))}" />` : `<span>${escapeHtml(computeAvatarText(acc))}</span>`}
             <span class="wx-micro-badge">${renderProviderLogo(prov, "wx-micro-logo")}</span>
-            ${unread > 0 ? renderUnreadBadgeHtml(unread) : renderPresencePip(presence)}
+            ${unread > 0 ? renderUnreadBadgeHtml(unread) : renderPresencePip(state, acc, presence)}
           </div>`;
           })()}
           <div class="wx-chat-body">
