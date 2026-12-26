@@ -5801,7 +5801,14 @@ impl SessionManager {
           .as_deref()
           .and_then(crate::storage::normalize_account_email)
       });
-    if let Some(email) = detected_email {
+    let manual_email = if target.provider_id.is_muse() && !target.auto_alias {
+      crate::storage::normalize_account_email(&target.alias)
+    } else {
+      None
+    };
+    if let Some(email) = detected_email.filter(|email| {
+      manual_email.as_ref().is_none_or(|alias| alias.eq_ignore_ascii_case(email))
+    }) {
       if target.account_email.as_deref() != Some(email.as_str()) {
         target.account_email = Some(email);
         changed = true;

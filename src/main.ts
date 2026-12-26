@@ -4749,10 +4749,10 @@ function refreshAccountHover(): void {
 }
 
 function resolveAccountEmail(acc: AccountRecord): string {
-  const stored = (acc.accountEmail || "").trim();
-  if (stored) return stored;
   const alias = acc.alias.trim();
-  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(alias) ? alias : "";
+  const aliasEmail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(alias) ? alias : "";
+  if (acc.providerId === "muse" && aliasEmail) return aliasEmail;
+  return acc.accountEmail?.trim() || aliasEmail;
 }
 
 function showQuotaHoverPopover(row: HTMLElement, acc: AccountRecord): void {

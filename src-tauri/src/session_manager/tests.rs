@@ -1539,6 +1539,22 @@
     assert_eq!(locked.store.accounts[0].alias, "alice@gmail.com");
     assert!(!locked.store.accounts[0].auto_alias);
 
+    // A later probe must not replace a manually assigned Muse email with a chat address.
+    locked.store.accounts[0].alias = "confirmed@example.org".to_string();
+    locked.store.accounts[0].account_email = Some("confirmed@example.org".to_string());
+    SessionManager::apply_detected_metadata_locked(
+      &mut locked,
+      &key,
+      vid,
+      Some("contact@example.org".to_string()),
+      None,
+      None,
+      None,
+      None,
+      None,
+    );
+    assert_eq!(locked.store.accounts[0].account_email.as_deref(), Some("confirmed@example.org"));
+
     // 4. Logout on a soft-fallback placeholder reverts "已登录账号" -> "待登录账号",
     // preserves quota snapshot, clears cookie expiry, and notifies if active.
     locked.store.accounts[0].alias = "已登录账号".to_string();

@@ -874,7 +874,10 @@ impl SessionManager {
       .ok_or_else(|| "未找到匹配的账号记录".to_string())?;
     let mut updated = locked.store.accounts[index].clone();
     if !alias.is_empty() {
-      if updated.account_email.is_none() {
+      let muse_email = provider_id.is_muse().then(|| crate::storage::normalize_account_email(alias)).flatten();
+      if let Some(email) = muse_email {
+        updated.account_email = Some(email);
+      } else if updated.account_email.is_none() {
         updated.account_email = crate::storage::normalize_account_email(&updated.alias);
       }
       updated.alias = alias.to_string();

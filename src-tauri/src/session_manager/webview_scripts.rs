@@ -663,12 +663,22 @@ pub(super) const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
       const clean = s.trim().toLowerCase();
       return EMAIL_STRICT_RE.test(clean) && !BAD_EMAIL_RE.test(clean) && !clean.endsWith('@example.com') && !clean.endsWith('@sentry.io') && !clean.endsWith('@wixpress.com');
     };
-    const recordApiEmail = (raw) => {
+    const museHost = initHost === 'muse.ai' || initHost.endsWith('.muse.ai');
+    const recordApiEmail = (raw, fromMuseIdentity = false) => {
+      if (museHost && !fromMuseIdentity) return;
       if (!isGoodEmail(raw)) return;
       const clean = raw.trim().toLowerCase();
       if (!window.__maamApiEmail || (PROVIDER_EMAIL_RE.test(window.__maamApiEmail) && !PROVIDER_EMAIL_RE.test(clean))) {
         window.__maamApiEmail = clean;
       }
+    };
+    // Muse chat and tool responses can contain unrelated email addresses.
+    const inspectMuseIdentity = (txt) => {
+      try {
+        const data = JSON.parse(txt);
+        const profile = data.user ?? data.viewer ?? data.account ?? data;
+        recordApiEmail(profile.email ?? profile.login_email ?? profile.loginEmail, true);
+      } catch (_) {}
     };
     const recordApiName = (raw) => {
       if (typeof raw !== 'string') return;
@@ -995,7 +1005,7 @@ pub(super) const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
               return;
             }
             if (r2 && r2.ok) {
-              try { r2.clone().text().then(inspectText).catch(() => {}); } catch (_) {}
+              try { r2.clone().text().then(inspectMuseIdentity).catch(() => {}); } catch (_) {}
               markAuthOk();
               return;
             }
@@ -1308,7 +1318,7 @@ pub(super) const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
               });
               if (chk && chk.ok) {
                 const txt = await chk.text();
-                inspectText(txt);
+                inspectMuseIdentity(txt);
               }
             } catch (_) {}
           }
@@ -1574,7 +1584,12 @@ pub(super) const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
               const contentLen = parseInt((res.headers && res.headers.get('content-length')) || '0', 10) || 0;
               const skipBodyClone = !reqPath || isUploadReq || res.bodyUsed || contentLen > 1048576 || UPLOAD_PATH_RE.test(reqPath);
               if (!skipBodyClone && !ct.includes('event-stream') && !ct.includes('ndjson') && !ct.includes('stream') && (ct.includes('json') || ct.includes('text'))) {
-                res.clone().text().then(inspectText).catch(() => {});
+                res.clone().text().then((text) => {
+                  if (museHost && res.ok && (reqPath === '/api/auth/check' || reqPath === '/api/profile')) {
+                    inspectMuseIdentity(text);
+                  }
+                  inspectText(text);
+                }).catch(() => {});
               }
               if (
                 window.__maamAutoApprove === true &&
@@ -2945,7 +2960,9 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
 
     const emailNow = Date.now();
     let foundEmail = '';
-    if (
+    if (host === 'muse.ai' || host.endsWith('.muse.ai')) {
+      foundEmail = window.__maamApiEmail || '';
+    } else if (
       window.__maamCachedProbeEmail &&
       (!window.__maamApiEmail || window.__maamCachedProbeEmail === window.__maamApiEmail) &&
       window.__maamCachedEmailOrigin === location.origin &&
