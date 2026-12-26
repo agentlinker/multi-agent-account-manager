@@ -4012,6 +4012,7 @@ let desktopChatSortMode: DesktopChatSortMode = loadDesktopChatSortMode();
 let desktopChatOrder: string[] = loadDesktopChatOrder();
 let draggingChatEntryId: string | null = null;
 let draggingChatEntryPinned = false;
+let draggingChatParent: HTMLElement | null = null;
 let desktopRailAiPage = 0;
 let desktopSplitRightRailPage = 0;
 let lastDockNavAvailHeight = 0;
@@ -7484,6 +7485,14 @@ function renderChatPlatformFilterBar(state: ManagerSnapshot, variant: "desktop" 
 const ACCOUNT_GROUP_ALL = "__all__";
 const ACCOUNT_GROUP_UNGROUPED = "__ungrouped__";
 let selectedAccountGroupFilter = ACCOUNT_GROUP_ALL;
+const MUSE_POOL_GROUPING_KEY = "maam.muse.groupByProxyPool";
+let groupMuseByPool = (() => {
+  try {
+    return localStorage.getItem(MUSE_POOL_GROUPING_KEY) === "1";
+  } catch {
+    return false;
+  }
+})();
 
 function isAccountVideoCooled(acc: AccountRecord): boolean {
   return (
@@ -7588,14 +7597,52 @@ function matchesAccountGroupFilter(acc: AccountRecord, filter: string): boolean 
   return g === filter;
 }
 
+function renderChatEntryRows(
+  state: ManagerSnapshot,
+  entries: Array<{ html: string; pinned: boolean; proxyPoolId?: string | null }>,
+  byPool: boolean
+): string {
+  if (!byPool) return entries.map((entry) => entry.html).join("");
+
+  const pools = new Map((state.proxyPools ?? []).map((pool) => [pool.id, pool.name]));
+  const groups = new Map<string, string[]>();
+  let pinned = "";
+  for (const entry of entries) {
+    if (entry.pinned) {
+      pinned += entry.html;
+      continue;
+    }
+    const poolId = entry.proxyPoolId ?? "";
+    const rows = groups.get(poolId) ?? [];
+    rows.push(entry.html);
+    groups.set(poolId, rows);
+  }
+  const sections = Array.from(groups, ([poolId, rows]) => {
+    const title = pools.get(poolId) ?? (poolId ? t("代理池不可用") : t("未绑定代理池"));
+    return `<section class="wx-pool-chat-group">
+      <div class="wx-pool-chat-heading">${escapeHtml(title)} (${rows.length})</div>
+      ${rows.join("")}
+    </section>`;
+  });
+  return pinned + sections.join("");
+}
+
 function renderAccountGroupFilterBar(
   scopeAccounts: AccountRecord[],
   providerScope: string,
   variant: "desktop" | "mobile"
 ): string {
   const stats = collectAccountGroupStats(scopeAccounts);
-  if (scopeAccounts.length < 2 && stats.groups.length === 0) return "";
-  if (stats.groups.length === 0) return "";
+  const isMuse = providerScope === "muse";
+  const poolToggle = isMuse
+    ? `<label class="wx-acc-group-pill ${groupMuseByPool ? "active" : ""}">
+        <input type="checkbox" role="switch" data-muse-pool-grouping ${groupMuseByPool ? "checked" : ""} />
+        ${tHtml("按代理池分组")}
+      </label>`
+    : "";
+  if (stats.groups.length === 0 || (isMuse && groupMuseByPool)) {
+    return poolToggle ? `<div class="wx-acc-group-bar ${variant === "mobile" ? "is-mobile" : ""}">${poolToggle}</div>` : "";
+  }
   const active = resolveEffectiveAccountGroupFilter(scopeAccounts);
   const manageBtn = `<button class="wx-acc-group-pill manage icon-only" data-open-account-groups="${escapeHtml(providerScope)}" type="button" title="${tHtml("账号分组管理")}" aria-label="${tHtml("账号分组管理")}">${ICON_ACCOUNT_GROUP}</button>`;
   const groupPills = stats.groups
@@ -7609,7 +7656,8 @@ function renderAccountGroupFilterBar(
       ? `<button class="wx-acc-group-pill ${active === ACCOUNT_GROUP_UNGROUPED ? "active" : ""}" data-account-group-filter="${ACCOUNT_GROUP_UNGROUPED}" type="button">${tHtml("未分组")} (${stats.ungroupedCount})</button>`
       : "";
   return `
-    <div class="wx-acc-group-bar ${variant === "mobile" ? "is-mobile" : ""}" role="tablist">
+    <div class="wx-acc-group-bar ${variant === "mobile" ? "is-mobile" : ""}">
+      ${poolToggle}
       <button class="wx-acc-group-pill ${active === ACCOUNT_GROUP_ALL ? "active" : ""}" data-account-group-filter="${ACCOUNT_GROUP_ALL}" type="button">${tHtml("全部")}</button>
       ${groupPills}
       ${ungroupedPill}
@@ -7724,7 +7772,8 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
           Boolean(providerMap.get(a.providerId)?.enabled)
       )
     : [];
-  const effectiveGroupFilter = showAccountGroupBar
+  const byPool = effectiveFilter === "muse" && groupMuseByPool;
+  const effectiveGroupFilter = showAccountGroupBar && !byPool
     ? resolveEffectiveAccountGroupFilter(scopeAccounts)
     : ACCOUNT_GROUP_ALL;
   const accGroupBarHtml = showAccountGroupBar
@@ -7738,6 +7787,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
     orderRank: number;
     timeMs: number;
     activityMs: number;
+    proxyPoolId?: string | null;
     html: string;
   };
 
@@ -7902,6 +7952,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
       pinned,
       active,
       orderRank: 1,
+      proxyPoolId: acc.proxyPoolId,
       timeMs,
       activityMs,
       html: `
@@ -8068,7 +8119,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
     `;
   }
 
-  return `${accGroupBarHtml}${renderChatMultiSelectBar(visibleAccountKeys, "desktop")}${ipRiskBannerHtml}<div class="wx-chat-list ${chatMultiSelectMode ? "is-multi-select" : ""}">${entries.map((e) => e.html).join("")}${hitsHtml}</div>`;
+  return `${accGroupBarHtml}${renderChatMultiSelectBar(visibleAccountKeys, "desktop")}${ipRiskBannerHtml}<div class="wx-chat-list ${chatMultiSelectMode ? "is-multi-select" : ""}">${renderChatEntryRows(state, entries, byPool)}${hitsHtml}</div>`;
 }
 
 function renderDesktopContactsTab(
@@ -16951,7 +17002,8 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
           Boolean(providerMap.get(a.providerId)?.enabled)
       )
     : [];
-  const effectiveGroupFilter = showMobAccountGroupBar
+  const byPool = effectiveFilter === "muse" && groupMuseByPool;
+  const effectiveGroupFilter = showMobAccountGroupBar && !byPool
     ? resolveEffectiveAccountGroupFilter(mobScopeAccounts)
     : ACCOUNT_GROUP_ALL;
   const mobAccGroupBarHtml = showMobAccountGroupBar
@@ -16967,6 +17019,7 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
     orderRank: number;
     timeMs: number;
     activityMs: number;
+    proxyPoolId?: string | null;
     html: string;
   };
   const entries: ImEntry[] = [];
@@ -17107,6 +17160,7 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
       id,
       pinned,
       orderRank: 1,
+      proxyPoolId: acc.proxyPoolId,
       timeMs: latestDirectTs || acc.createdAtMs,
       activityMs,
       html: `
@@ -17285,7 +17339,7 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
           </div>
         </div>
       `
-      : `${renderChatMultiSelectBar(visibleAccountKeys, "mobile")}<div class="im-chat-list wx-mob-chat-list ${chatMultiSelectMode ? "is-multi-select" : ""}">${entries.map((e) => e.html).join("")}${mobHitsHtml}</div>`;
+      : `${renderChatMultiSelectBar(visibleAccountKeys, "mobile")}<div class="im-chat-list wx-mob-chat-list ${chatMultiSelectMode ? "is-multi-select" : ""}">${renderChatEntryRows(state, entries, byPool)}${mobHitsHtml}</div>`;
 
   return `
     <div class="mobile-im-header wx-mob-header">
@@ -22964,6 +23018,14 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
   });
 
+  document.querySelector<HTMLInputElement>("[data-muse-pool-grouping]")?.addEventListener("change", (ev) => {
+    groupMuseByPool = (ev.currentTarget as HTMLInputElement).checked;
+    try {
+      localStorage.setItem(MUSE_POOL_GROUPING_KEY, groupMuseByPool ? "1" : "0");
+    } catch {}
+    rerenderPreservingScroll();
+  });
+
   document.querySelectorAll<HTMLElement>("[data-account-group-filter]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const next = btn.dataset.accountGroupFilter;
@@ -23212,6 +23274,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       }
       draggingChatEntryId = entryId;
       draggingChatEntryPinned = row.dataset.chatPinned === "1";
+      draggingChatParent = row.parentElement;
       if (ev.dataTransfer) {
         ev.dataTransfer.effectAllowed = "move";
         ev.dataTransfer.setData("text/plain", entryId);
@@ -23223,6 +23286,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       if (!draggingChatEntryId) return;
       const targetId = row.dataset.chatEntryId;
       const targetPinned = row.dataset.chatPinned === "1";
+      if (row.parentElement !== draggingChatParent) return;
       if (!targetId || targetId === draggingChatEntryId || targetPinned !== draggingChatEntryPinned) {
         return;
       }
@@ -23250,10 +23314,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const insertBefore = row.classList.contains("drag-over-top");
       row.classList.remove("drag-over-top", "drag-over-bottom");
       draggingChatEntryId = null;
+      if (!draggingChatParent || row.parentElement !== draggingChatParent) return;
       if (!targetId || targetId === srcId || targetPinned !== srcPinned) return;
 
       const visibleIds = Array.from(
-        document.querySelectorAll<HTMLElement>(".wx-chat-row[data-chat-entry-id]")
+        draggingChatParent.querySelectorAll<HTMLElement>(":scope > .wx-chat-row[data-chat-entry-id]")
       )
         .map((el) => el.dataset.chatEntryId)
         .filter((x): x is string => Boolean(x));
@@ -23272,6 +23337,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
     row.addEventListener("dragend", () => {
       draggingChatEntryId = null;
+      draggingChatParent = null;
       document
         .querySelectorAll<HTMLElement>(".wx-chat-row.dragging, .wx-chat-row.drag-over-top, .wx-chat-row.drag-over-bottom")
         .forEach((el) => el.classList.remove("dragging", "drag-over-top", "drag-over-bottom"));

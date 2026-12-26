@@ -102,6 +102,8 @@ export const english = {
   "⚡协议": "⚡ Direct",
   "网页": "Web",
   "未绑定代理池": "No proxy pool assigned",
+  "按代理池分组": "Group by proxy pool",
+  "代理池不可用": "Proxy pool unavailable",
   "编辑": "Edit",
   "移除": "Remove",
   "点击接入 OpenAI API 或本地 CLI": "Connect an OpenAI API or local CLI",

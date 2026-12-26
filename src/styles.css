@@ -8025,6 +8025,25 @@ body,
   display: none;
 }
 
+.wx-pool-chat-heading {
+  padding: 10px 12px 4px;
+  color: var(--wx-text-sub);
+  font-size: 12px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.wx-pool-chat-group {
+  display: flex;
+  flex-direction: column;
+  gap: inherit;
+}
+
+.wx-acc-group-pill input {
+  margin: 0;
+  cursor: pointer;
+}
+
 .wx-acc-group-bar {
   display: flex;
   align-items: center;
