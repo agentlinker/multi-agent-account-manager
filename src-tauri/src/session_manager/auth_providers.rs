@@ -57,7 +57,7 @@ impl SessionManager {
       }
       return res;
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
       let specs = self
         .read_windows_cookie_specs_for_hosts(app, key, hosts)
@@ -89,7 +89,7 @@ impl SessionManager {
           .join("; "),
       );
     }
-    #[cfg(not(any(target_os = "macos", windows, mobile)))]
+    #[cfg(not(any(target_os = "macos", windows, target_os = "linux", mobile)))]
     {
       let _ = (app, key, hosts);
       Ok(String::new())
@@ -146,12 +146,12 @@ impl SessionManager {
         .await
         .unwrap_or_default()
     };
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     let all_specs = self
       .read_windows_cookie_specs_for_hosts(app, key, hosts)
       .await
       .unwrap_or_default();
-    #[cfg(not(any(target_os = "macos", windows)))]
+    #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
     let all_specs: Vec<platform::ImportedCookieSpec> = Vec::new();
 
     let missing = crate::protocol_xiaodou::collect_missing_xiaodou_root_cookies(&all_specs);
@@ -901,7 +901,7 @@ impl SessionManager {
 
     let nonce = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
 
-    #[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
+    #[cfg(any(target_os = "macos", windows, target_os = "linux", target_os = "ios", target_os = "android"))]
     let auth_url = {
       let scheme = if cfg!(desktop) { "cuedev" } else { "cue" };
       format!(
@@ -918,7 +918,7 @@ impl SessionManager {
       return self.apply_cue_token_and_verify(app, &uuid, &token).await;
     }
 
-    #[cfg(any(target_os = "macos", windows, target_os = "android"))]
+    #[cfg(any(target_os = "macos", windows, target_os = "linux", target_os = "android"))]
     {
       #[cfg(desktop)]
       self.ensure_cue_listener(app).await?;
@@ -985,7 +985,7 @@ impl SessionManager {
       return Ok(snap);
     }
 
-    #[cfg(not(any(target_os = "macos", windows, target_os = "ios", target_os = "android")))]
+    #[cfg(not(any(target_os = "macos", windows, target_os = "linux", target_os = "ios", target_os = "android")))]
     {
       let _ = (app, nonce);
       Err("当前平台请点击「打开系统浏览器登录」，登录后粘贴 Token 或 Cookie".to_string())
@@ -2457,6 +2457,13 @@ impl SessionManager {
         builder = builder.data_directory(profile_dir.clone());
       }
 
+      #[cfg(target_os = "linux")]
+      if let Some(ref upstream) = proxy_url {
+        if let Ok(effective) = crate::proxy_bridge::resolve_local_http_proxy(upstream) {
+          builder = builder.proxy_url(effective);
+        }
+      }
+
       #[cfg(windows)]
       {
         if let Some(ref upstream) = proxy_url {
@@ -2492,7 +2499,7 @@ impl SessionManager {
           if app_bg.get_webview_window(&label_bg).is_none() {
             break;
           }
-          #[cfg(windows)]
+          #[cfg(any(windows, target_os = "linux"))]
           let cookie_hdr_opt = if let Some(wv) = app_bg.get_webview(&label_bg) {
             if let Ok(doubao_url) = Url::parse("https://www.doubao.com/") {
               Self::read_windows_webview_cookies(wv, doubao_url)
@@ -2505,7 +2512,7 @@ impl SessionManager {
           } else {
             mgr.read_xiaodou_cookie_header_for_key(&app_bg, &key_bg).await.ok()
           };
-          #[cfg(not(windows))]
+          #[cfg(not(any(windows, target_os = "linux")))]
           let cookie_hdr_opt = mgr.read_xiaodou_cookie_header_for_key(&app_bg, &key_bg).await.ok();
 
           if let Some(hdr) = cookie_hdr_opt {

@@ -3,6 +3,15 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { escapeHtml, getLanguage, setLanguage, t, tBackend, tHtml } from "./i18n";
+import {
+  formatIpPurityTierLabel,
+  parseProxyGeo,
+  renderIpPurityCardHtml,
+  renderPoolTelemetryStripHtml,
+  renderProxyHopTraceHtml,
+  type PoolTelemetryItem,
+  type ProxyTestStageState,
+} from "./proxy_geo";
 
 function localizeProviderName(prov: Pick<ProviderInfo, "name"> | null | undefined): string {
   const raw = prov?.name ?? "";
@@ -110,6 +119,7 @@ import type {
   ImChannelSaveResponse,
   ImChannelTargetKind,
   ImWechatQrPollResult,
+  IpPurityReport,
   ImWechatQrStartResult,
   ImportSyncBundleResponse,
   InstallUpdateOutcome,
@@ -120,6 +130,7 @@ import type {
   CloudAccountDevicesResponse,
   LanSyncShareInfo,
   LotteryCurrentPayload,
+  LotteryRoundEntry,
   LotteryJoinResult,
   LotteryWinItem,
   ManagerSnapshot,
@@ -316,6 +327,7 @@ type AccountDraft = {
   proxyTesting?: boolean;
   proxyRotating?: boolean;
   proxyTestResult?: ProxyTestResult | null;
+  proxyTestStage?: ProxyTestStageState | null;
   confirmClear?: boolean;
   forceClear?: boolean;
   lightweightChat?: boolean;
@@ -395,6 +407,39 @@ function resolvePoolNodeDisplayName(pool: ProxyPool, nodeId: string | null | und
   }
   const found = (pool.subscriptionNodes ?? []).find((n) => n.enabled && n.id === clean);
   return found ? found.name : null;
+}
+
+const BATCH_BALANCED_NODE_ID = "__balanced__";
+
+function pickLeastLoadedPoolNodeId(
+  options: Array<{ id: string }>,
+  usage: Map<string, number>
+): string {
+  if (options.length === 0) return "";
+  let bestId = options[0].id;
+  let bestCnt = usage.get(bestId) ?? 0;
+  for (let i = 1; i < options.length; i++) {
+    const id = options[i].id;
+    const cnt = usage.get(id) ?? 0;
+    if (cnt < bestCnt) {
+      bestCnt = cnt;
+      bestId = id;
+    }
+  }
+  return bestId;
+}
+
+function buildPoolNodeUsageMap(
+  accounts: AccountRecord[],
+  poolId: string
+): Map<string, number> {
+  const usage = new Map<string, number>();
+  for (const a of accounts) {
+    if (a.proxyPoolId === poolId && a.proxyPoolNodeId) {
+      usage.set(a.proxyPoolNodeId, (usage.get(a.proxyPoolNodeId) ?? 0) + 1);
+    }
+  }
+  return usage;
 }
 
 function buildPoolNodeOptions(pool: ProxyPool): Array<{ id: string; label: string }> {
@@ -542,20 +587,12 @@ function resolveAccountPoolSummary(
 }
 
 function resolveProxyPoolTestProviderId(
-  selected: AccountKey[],
-  fallback: ProviderId,
-  isSubTab: boolean,
-  providers: ProviderInfo[]
-): ProviderId {
-  if (selected.length > 0) {
-    const overseas = selected.find((a) => a.providerId !== "xiaodou");
-    return overseas ? overseas.providerId : selected[0].providerId;
-  }
-  if (isSubTab && fallback === "xiaodou") {
-    const overseasProvider = providers.find((p) => p.id !== "xiaodou");
-    return overseasProvider ? overseasProvider.id : fallback;
-  }
-  return fallback;
+  _selected: AccountKey[],
+  _fallback: ProviderId,
+  _isSubTab: boolean,
+  _providers: ProviderInfo[]
+): string {
+  return "generic";
 }
 
 async function refreshProxyHealth(providerId: ProviderId): Promise<void> {
@@ -656,6 +693,7 @@ type ModalMode =
       testTargetProviderId?: string;
       testing?: boolean;
       testResults?: ProxyPoolNodeTestResult[];
+      poolTestProgress?: { runId?: string; total: number; completed: number } | null;
       saving?: boolean;
       error?: string;
       relayEnabledDraft: boolean;
@@ -784,6 +822,7 @@ type ModalMode =
       silentSyncIntervalMins: number;
       enableProtocolTransport: boolean;
       museVideoAutoSwitchEnabled: boolean;
+      museDirectIncludeHistory: boolean;
       museVideoSwitchScope: "same_group" | "specific_group" | "all";
       museVideoSwitchGroup: string;
       museVideoCooldownHours: number;
@@ -940,6 +979,8 @@ type ModalMode =
       fileImportPassDraft: string;
       fileImportBusy?: boolean;
       importSummary?: SyncImportSummary | null;
+      syncDoneMsg?: string;
+      syncDoneAtMs?: number;
       copyHint?: string;
       error?: string;
     }
@@ -949,6 +990,7 @@ type ModalMode =
       kind: "sponsors";
       category: string;
       loading: boolean;
+      orderedIds?: string[];
       error?: string;
     }
   | {
@@ -956,6 +998,7 @@ type ModalMode =
       tab: "lottery" | "wins";
       loading: boolean;
       joining?: boolean;
+      joiningRoundId?: string | null;
       refreshingPro?: boolean;
       claimingWinId?: string;
       revealedWinIds?: string[];
@@ -1055,6 +1098,8 @@ type ModalMode =
 
 const groupApprovalInputDrafts: Record<string, string> = {};
 const mediaObjectUrlCache = new Map<string, string>();
+const mediaObjectUrlBytes = new Map<string, number>();
+let mediaObjectUrlTotalBytes = 0;
 const mediaLoadingPromises = new Map<string, Promise<CachedMediaPayload>>();
 const mediaImageDimensions = new Map<string, { width: number; height: number }>();
 const mediaVideoDimensions = new Map<string, { width: number; height: number }>();
@@ -1325,20 +1370,35 @@ function isMobileRuntimeHint(): boolean {
 }
 
 function getMaxCachedMediaUrls(): number {
-  return isMobileRuntimeHint() ? 16 : 60;
+  return isMobileRuntimeHint() ? 16 : 40;
+}
+
+function getMaxCachedMediaBytes(): number {
+  return isMobileRuntimeHint() ? 32 * 1024 * 1024 : 128 * 1024 * 1024;
 }
 
 function getMaxConcurrentMediaHydrates(): number {
   return isMobileRuntimeHint() ? 2 : 4;
 }
 
-function setMediaObjectUrlCached(cacheFile: string, blobUrl: string): void {
+function setMediaObjectUrlCached(cacheFile: string, blobUrl: string, byteSize?: number): void {
   const maxEntries = getMaxCachedMediaUrls();
+  const maxBytes = getMaxCachedMediaBytes();
+  const nextBytes =
+    typeof byteSize === "number" && Number.isFinite(byteSize) && byteSize >= 0
+      ? byteSize
+      : mediaObjectUrlBytes.get(cacheFile) ?? 0;
   if (mediaObjectUrlCache.has(cacheFile)) {
     mediaObjectUrlCache.delete(cacheFile);
+    mediaObjectUrlTotalBytes = Math.max(
+      0,
+      mediaObjectUrlTotalBytes - (mediaObjectUrlBytes.get(cacheFile) ?? 0)
+    );
   }
   mediaObjectUrlCache.set(cacheFile, blobUrl);
-  if (mediaObjectUrlCache.size <= maxEntries) return;
+  mediaObjectUrlBytes.set(cacheFile, nextBytes);
+  mediaObjectUrlTotalBytes += nextBytes;
+  if (mediaObjectUrlCache.size <= maxEntries && mediaObjectUrlTotalBytes <= maxBytes) return;
 
   const activeCacheFiles = new Set<string>();
   document.querySelectorAll<HTMLElement>("[data-cache-file]").forEach((el) => {
@@ -1349,10 +1409,29 @@ function setMediaObjectUrlCached(cacheFile: string, blobUrl: string): void {
     activeCacheFiles.add(modal.localPath);
   }
   for (const [k, url] of mediaObjectUrlCache) {
-    if (mediaObjectUrlCache.size <= maxEntries) break;
+    if (mediaObjectUrlCache.size <= maxEntries && mediaObjectUrlTotalBytes <= maxBytes) break;
     if (k === cacheFile || activeCacheFiles.has(k)) continue;
     mediaObjectUrlCache.delete(k);
+    mediaObjectUrlTotalBytes = Math.max(
+      0,
+      mediaObjectUrlTotalBytes - (mediaObjectUrlBytes.get(k) ?? 0)
+    );
+    mediaObjectUrlBytes.delete(k);
     URL.revokeObjectURL(url);
+  }
+  const hardByteCap = Math.floor(maxBytes * 1.5);
+  if (mediaObjectUrlTotalBytes > hardByteCap) {
+    for (const [k, url] of mediaObjectUrlCache) {
+      if (mediaObjectUrlTotalBytes <= maxBytes) break;
+      if (k === cacheFile) continue;
+      mediaObjectUrlCache.delete(k);
+      mediaObjectUrlTotalBytes = Math.max(
+        0,
+        mediaObjectUrlTotalBytes - (mediaObjectUrlBytes.get(k) ?? 0)
+      );
+      mediaObjectUrlBytes.delete(k);
+      URL.revokeObjectURL(url);
+    }
   }
 }
 
@@ -1394,7 +1473,7 @@ async function getOrCreateMediaBlobUrl(cacheFile: string): Promise<string> {
   }
   const blob = new Blob([bytes], { type: payload.mimeType || "application/octet-stream" });
   const blobUrl = URL.createObjectURL(blob);
-  setMediaObjectUrlCached(cacheFile, blobUrl);
+  setMediaObjectUrlCached(cacheFile, blobUrl, bytes.byteLength);
   return blobUrl;
 }
 
@@ -1449,7 +1528,12 @@ function enqueueMediaHydrate(el: HTMLElement, cacheFile: string): void {
 }
 
 function hydrateCachedMediaElements(): void {
-  const useObserver = isMobileRuntimeHint() && typeof IntersectionObserver !== "undefined";
+  for (let i = mediaHydrateQueue.length - 1; i >= 0; i -= 1) {
+    if (!mediaHydrateQueue[i].el.isConnected) {
+      mediaHydrateQueue.splice(i, 1);
+    }
+  }
+  const useObserver = typeof IntersectionObserver !== "undefined";
   if (useObserver && !mediaHydrateObserver) {
     mediaHydrateObserver = new IntersectionObserver(
       (entries) => {
@@ -1463,7 +1547,7 @@ function hydrateCachedMediaElements(): void {
           }
         }
       },
-      { rootMargin: "240px" }
+      { rootMargin: "320px" }
     );
   }
   document.querySelectorAll<HTMLElement>("[data-cache-file]").forEach((el) => {
@@ -3172,9 +3256,9 @@ const DESKTOP_RAIL_MIN_W = 52;
 const DESKTOP_RAIL_MAX_W = 124;
 const DESKTOP_RAIL_COLLAPSE_THRESHOLD = 36;
 const DESKTOP_LIST_DEFAULT_W = 268;
-const DESKTOP_LIST_MIN_W = 180;
-const DESKTOP_LIST_MAX_W = 400;
-const DESKTOP_LIST_COLLAPSE_THRESHOLD = 130;
+const DESKTOP_LIST_MIN_W = 168;
+const DESKTOP_LIST_MAX_W = 560;
+const DESKTOP_LIST_COLLAPSE_THRESHOLD = 112;
 
 const REPLY_SOUND_PRESETS = [
   { id: "crystal", label: "清脆琉璃", src: "/sounds/crystal.mp3" },
@@ -3416,6 +3500,11 @@ function getEffectiveListWidth(): number {
   const raw = desktopSidebarLayout.listVisible ? desktopSidebarLayout.listWidth : 0;
   if (raw <= 0) return 0;
   const vw = window.innerWidth;
+  if (Number.isFinite(vw) && vw > 460) {
+    const rw = getEffectiveRailWidth();
+    const maxList = Math.max(DESKTOP_LIST_MIN_W, Math.floor(vw - rw - 280));
+    return Math.min(raw, maxList);
+  }
   if (Number.isFinite(vw) && vw > 320) {
     const rw = getEffectiveRailWidth();
     const maxList = Math.max(0, Math.floor(vw - rw - 260));
@@ -4686,8 +4775,22 @@ function buildSidebarQuotaSummary(
   };
 }
 
-function renderSidebarQuotaStrip(summary: SidebarQuotaSummary | null): string {
-  if (!summary) return "";
+function renderSidebarQuotaStrip(acc: AccountRecord, summary: SidebarQuotaSummary | null): string {
+  const vInfo = computeMuseVideoQuotaInfo(acc);
+  const videoTagHtml =
+    vInfo && vInfo.sidebarCompactLabel
+      ? `<span class="wx-quota-video-tag ${vInfo.tone}${vInfo.isIdle ? " is-idle" : ""}" title="${escapeHtml(vInfo.tooltip)}">${escapeHtml(vInfo.sidebarCompactLabel)}</span>`
+      : "";
+  if (!summary) {
+    if (!vInfo || (!vInfo.cooling && vInfo.count24h === 0 && vInfo.observedCap === null)) {
+      return "";
+    }
+    return `
+      <div class="wx-quota-strip is-video-only ${vInfo.tone}">
+        ${videoTagHtml || `<span class="wx-quota-text">${escapeHtml(vInfo.stageLabel)}</span>`}
+      </div>
+    `;
+  }
   const barHtml =
     summary.barPct !== null
       ? `<span class="wx-quota-bar ${summary.tone}"><i style="width:${summary.barPct}%"></i></span>`
@@ -4700,6 +4803,7 @@ function renderSidebarQuotaStrip(summary: SidebarQuotaSummary | null): string {
       ${barHtml}
       <span class="wx-quota-text wx-quota-text-wide">${escapeHtml(summary.wideText)}</span>
       <span class="wx-quota-text wx-quota-text-narrow">${escapeHtml(summary.narrowText)}</span>
+      ${videoTagHtml}
       ${resetHtml}
     </div>
   `;
@@ -4741,7 +4845,7 @@ function refreshAccountHover(): void {
   const acc = snapshot.accounts.find(
     (a) => a.providerId === row.dataset.providerId && a.uuid === row.dataset.switchUuid
   );
-  if (acc && (acc.quotaDetail || acc.quotaText) && row.querySelector(".wx-quota-strip")) {
+  if (acc && row.querySelector(".wx-quota-strip")) {
     showQuotaHoverPopover(row, acc);
   } else {
     const pop = document.querySelector<HTMLElement>("#wx-quota-hover-popover");
@@ -4786,13 +4890,16 @@ function showQuotaHoverPopover(row: HTMLElement, acc: AccountRecord): void {
         : badgeTone === "low"
           ? t("额度偏低")
           : t("在线可用");
-  const detailHtml = acc.quotaDetail
+  const videoCardHtml = renderMuseVideoQuotaCard(acc);
+  const detailHtml = (acc.quotaDetail
     ? `${renderQuotaDetailPanel(acc.quotaDetail, quotaState.status, quotaState.extraDepleted)}${
         acc.quotaDetail.extraSubtext
           ? `<div class="wx-quota-popover-note">${escapeHtml(tBackend(acc.quotaDetail.extraSubtext))}</div>`
           : ""
       }`
-    : `<div class="wx-quota-popover-fallback">${escapeHtml(tBackend(acc.quotaText || ""))}</div>`;
+    : acc.quotaText
+      ? `<div class="wx-quota-popover-fallback">${escapeHtml(tBackend(acc.quotaText || ""))}</div>`
+      : "") + videoCardHtml;
   const accountEmail = resolveAccountEmail(acc);
 
   const aliasDisplay = localizeAccountAlias(acc.alias);
@@ -4935,8 +5042,38 @@ const SEEN_ANNOUNCEMENTS_KEY = "maam_seen_announcements_v1";
 const SEEN_WINS_KEY = "maam_seen_wins_v1";
 const DISMISSED_LOTTERY_BANNER_KEY = "maam_dismissed_lottery_banner_v1";
 
-let welfareEmailCodeCooldownUntil = 0;
+const WELFARE_EMAIL_COOLDOWN_KEY = "maam_welfare_email_cd_v1";
+const RESET_EMAIL_COOLDOWN_KEY = "maam_reset_email_cd_v1";
+
+function loadPersistedCooldown(key: string): number {
+  try {
+    const raw = Number(localStorage.getItem(key) || "0");
+    return Number.isFinite(raw) && raw > Date.now() ? raw : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function savePersistedCooldown(key: string, untilMs: number): void {
+  try {
+    if (untilMs > Date.now()) {
+      localStorage.setItem(key, String(Math.floor(untilMs)));
+    } else {
+      localStorage.removeItem(key);
+    }
+  } catch {}
+}
+
+let welfareEmailCodeCooldownUntil = loadPersistedCooldown(WELFARE_EMAIL_COOLDOWN_KEY);
 let welfareEmailCodeTimer: number | null = null;
+
+function parseRetrySecondsFromError(err: unknown): number {
+  const s = String(err ?? "");
+  const m = s.match(/(\d{1,3})\s*(?:秒|s\b|sec)/i);
+  if (!m) return 0;
+  const n = Number.parseInt(m[1], 10);
+  return Number.isFinite(n) && n >= 1 && n <= 120 ? n : 0;
+}
 
 function getWelfareEmailCodeCooldownLeftSec(): number {
   return Math.max(0, Math.ceil((welfareEmailCodeCooldownUntil - Date.now()) / 1000));
@@ -4951,6 +5088,9 @@ function clearWelfareEmailCodeTimer(): void {
 
 function syncWelfareEmailCodeCountdownBtn(): void {
   const left = getWelfareEmailCodeCooldownLeftSec();
+  if (left <= 0) {
+    savePersistedCooldown(WELFARE_EMAIL_COOLDOWN_KEY, 0);
+  }
   if (left <= 0 || modal.kind !== "welfare") {
     clearWelfareEmailCodeTimer();
   }
@@ -4971,6 +5111,7 @@ function ensureWelfareEmailCodeTimer(): void {
 
 function startWelfareEmailCodeCooldown(seconds = 60): void {
   welfareEmailCodeCooldownUntil = Date.now() + seconds * 1000;
+  savePersistedCooldown(WELFARE_EMAIL_COOLDOWN_KEY, welfareEmailCodeCooldownUntil);
   clearWelfareEmailCodeTimer();
   syncWelfareEmailCodeCountdownBtn();
   ensureWelfareEmailCodeTimer();
@@ -5057,22 +5198,23 @@ function renderGlobalNoticeStrip(mode: "desktop" | "mobile"): string {
     `;
   }
   const lt = welfareState.lottery;
-  const round = lt?.round;
-  if (round && round.status === "open" && !lt?.joined) {
-    const dismissed = new Set(loadStringSetStorage(DISMISSED_LOTTERY_BANNER_KEY));
-    if (!dismissed.has(round.id)) {
-      const roundTitle = getLanguage() === "en" && round.titleEn?.trim() ? round.titleEn : round.title;
-      return `
-        <div class="global-notice-strip is-lottery ${mode === "mobile" ? "is-mobile" : ""}" role="status">
-          <span class="global-notice-icon">🎁</span>
-          <span class="global-notice-text" title="${escapeHtml(roundTitle)}">${tHtml("新福利抽奖进行中：{0}", escapeHtml(roundTitle))}</span>
-          <div class="global-notice-ops">
-            <button class="global-notice-act" data-open-lottery-from-notice="${escapeHtml(round.id)}" type="button">${tHtml("去报名")}</button>
-            <button class="global-notice-close" data-dismiss-notice-lottery="${escapeHtml(round.id)}" type="button" aria-label="${tHtml("关闭")}">×</button>
-          </div>
+  const dismissed = new Set(loadStringSetStorage(DISMISSED_LOTTERY_BANNER_KEY));
+  const openEntry = getLotteryRounds(lt).find(
+    (e) => e.round.status === "open" && !e.joined && !dismissed.has(e.round.id)
+  );
+  if (openEntry) {
+    const round = openEntry.round;
+    const roundTitle = getLanguage() === "en" && round.titleEn?.trim() ? round.titleEn : round.title;
+    return `
+      <div class="global-notice-strip is-lottery ${mode === "mobile" ? "is-mobile" : ""}" role="status">
+        <span class="global-notice-icon">🎁</span>
+        <span class="global-notice-text" title="${escapeHtml(roundTitle)}">${tHtml("新福利抽奖进行中：{0}", escapeHtml(roundTitle))}</span>
+        <div class="global-notice-ops">
+          <button class="global-notice-act" data-open-lottery-from-notice="${escapeHtml(round.id)}" type="button">${tHtml("去报名")}</button>
+          <button class="global-notice-close" data-dismiss-notice-lottery="${escapeHtml(round.id)}" type="button" aria-label="${tHtml("关闭")}">×</button>
         </div>
-      `;
-    }
+      </div>
+    `;
   }
   return "";
 }
@@ -6037,8 +6179,30 @@ function getUnclaimedWinsCount(): number {
   return Math.max(0, welfareState.unclaimedCount || welfareState.lottery?.unclaimedCount || 0);
 }
 
+function getLotteryRounds(lt: LotteryCurrentPayload | null): LotteryRoundEntry[] {
+  if (!lt) return [];
+  if (Array.isArray(lt.rounds) && lt.rounds.length > 0) {
+    return lt.rounds;
+  }
+  if (lt.round) {
+    return [
+      {
+        round: lt.round,
+        previewMode: lt.previewMode,
+        needEmailBind: lt.needEmailBind,
+        joined: lt.joined,
+        eligible: lt.eligible,
+        ineligibleReason: lt.ineligibleReason,
+        myWin: lt.myWin,
+        winners: lt.winners ?? [],
+      },
+    ];
+  }
+  return [];
+}
+
 function hasActiveLotteryRound(): boolean {
-  return Boolean(welfareState.lottery?.round);
+  return getLotteryRounds(welfareState.lottery).length > 0;
 }
 
 function hasTopbarWelfareEntry(): boolean {
@@ -6046,16 +6210,20 @@ function hasTopbarWelfareEntry(): boolean {
 }
 
 function getLotterySeenToken(lt: LotteryCurrentPayload | null): string {
-  if (!lt?.round) return "";
-  return `${lt.round.id}:${lt.round.status}`;
+  const rounds = getLotteryRounds(lt);
+  if (rounds.length === 0) return "";
+  return rounds.map((e) => `${e.round.id}:${e.round.status}`).join("|");
 }
 
 function isLotteryUnread(): boolean {
   const lt = welfareState.lottery;
-  if (!lt?.round) return false;
-  const shouldNotify =
-    lt.round.status === "open" ||
-    (lt.round.status === "drawn" && (lt.joined || Boolean(lt.myWin)));
+  const rounds = getLotteryRounds(lt);
+  if (rounds.length === 0) return false;
+  const shouldNotify = rounds.some(
+    (e) =>
+      e.round.status === "open" ||
+      (e.round.status === "drawn" && (e.joined || Boolean(e.myWin)))
+  );
   if (!shouldNotify) return false;
   const tok = getLotterySeenToken(lt);
   try {
@@ -6096,22 +6264,21 @@ function getWelfareEntryDisplay(): { text: string; badge: string; badgeKind: "li
   if (!hasRound && unclaimed <= 0) return null;
 
   const lt = welfareState.lottery;
+  const rounds = getLotteryRounds(lt);
   let badge = "";
   let badgeKind: "live" | "win" | "accent" | "" = "";
   if (unclaimed > 0) {
     badge = unclaimed > 1 ? t("待领 {0}", unclaimed) : t("待领奖");
     badgeKind = "win";
-  } else if (lt?.previewMode) {
+  } else if (lt?.previewMode || rounds.some((e) => e.previewMode)) {
     badge = t("预览");
     badgeKind = "accent";
-  } else if (lt?.round) {
-    if (lt.round.status === "open" && !lt.joined) {
-      badge = t("抽奖中");
-      badgeKind = "live";
-    } else if (lt.round.status === "drawn" && lt.joined && isLotteryUnread()) {
-      badge = t("已开奖");
-      badgeKind = "accent";
-    }
+  } else if (rounds.some((e) => e.round.status === "open" && !e.joined)) {
+    badge = t("抽奖中");
+    badgeKind = "live";
+  } else if (rounds.some((e) => e.round.status === "drawn" && e.joined) && isLotteryUnread()) {
+    badge = t("已开奖");
+    badgeKind = "accent";
   }
 
   if (hasRound) {
@@ -6245,23 +6412,55 @@ async function refreshWelfareData(force = false, silent = true): Promise<void> {
   return task;
 }
 
+function orderSponsorsWeighted(items: SponsorItem[]): SponsorItem[] {
+  const pool = items.slice();
+  const out: SponsorItem[] = [];
+  while (pool.length > 0) {
+    const total = pool.reduce((sum, it) => sum + Math.max(1, Number(it.weight) || 100), 0);
+    let r = Math.random() * total;
+    let pick = pool.length - 1;
+    for (let i = 0; i < pool.length; i += 1) {
+      r -= Math.max(1, Number(pool[i].weight) || 100);
+      if (r <= 0) {
+        pick = i;
+        break;
+      }
+    }
+    out.push(pool.splice(pick, 1)[0]);
+  }
+  return out;
+}
+
+function applySponsorOrder(items: SponsorItem[], orderedIds?: string[]): SponsorItem[] {
+  if (!orderedIds || orderedIds.length === 0) return items;
+  const rank = new Map<string, number>();
+  orderedIds.forEach((id, idx) => rank.set(id, idx));
+  return items
+    .map((it, idx) => ({ it, idx, r: rank.has(it.id) ? (rank.get(it.id) as number) : Number.MAX_SAFE_INTEGER }))
+    .sort((a, b) => (a.r !== b.r ? a.r - b.r : a.idx - b.idx))
+    .map((x) => x.it);
+}
+
 async function openSponsorsModal(force = false): Promise<void> {
-  trackSponsorImpressions(getActiveWelfareSponsors(), "welfare");
+  const initialItems = getActiveWelfareSponsors();
+  trackSponsorImpressions(initialItems, "welfare");
   await setModal({
     kind: "sponsors",
     category: "all",
     loading: !welfareState.loaded || force,
+    orderedIds: orderSponsorsWeighted(initialItems).map((it) => it.id),
   });
 
   if (!welfareState.loaded || force) {
     await refreshWelfareData(force, false);
     if (modal.kind === "sponsors") {
-      const nextHasSp = getActiveWelfareSponsors().length > 0;
-      if (!nextHasSp) {
+      const nextItems = getActiveWelfareSponsors();
+      if (nextItems.length === 0) {
         await setModal({ kind: "none" });
         return;
       }
-      trackSponsorImpressions(getActiveWelfareSponsors(), "welfare");
+      trackSponsorImpressions(nextItems, "welfare");
+      modal.orderedIds = orderSponsorsWeighted(nextItems).map((it) => it.id);
       modal.loading = false;
       rerenderPreservingScroll();
     }
@@ -6595,15 +6794,12 @@ function renderSponsorCardsHtml(
               : "";
             return `
               <div class="welfare-sponsor-card is-poster-only ${sp.featured && !compact ? "is-featured" : ""}">
-                <div class="welfare-sponsor-poster-head">
-                  <span class="welfare-sponsor-poster-title">${escapeHtml(sp.name)}${sp.category ? ` · ${escapeHtml(sp.category)}` : ""}</span>
-                  <div class="welfare-sponsor-poster-tags">
-                    ${previewBadgeHtml}
-                    <span class="sp-zone-ad-tag">${tHtml("广告")}</span>
-                  </div>
-                </div>
                 <button class="welfare-sponsor-poster-btn" data-sponsor-visit="${escapeHtml(sp.linkUrl)}" data-sponsor-id="${escapeHtml(sp.id)}" data-sponsor-slot="${slot}" data-sponsor-coupon="${escapeHtml(sp.couponCode || "")}" title="${escapeHtml(sp.name)}${sp.tagline ? ` · ${escapeHtml(sp.tagline)}` : ""}" type="button">
                   <img src="${escapeHtml(cardBannerUrl)}" alt="${escapeHtml(sp.name)}" class="welfare-sponsor-poster-img" draggable="false" />
+                  <div class="welfare-sponsor-poster-overlay-tags">
+                    ${previewBadgeHtml}
+                    <span class="welfare-sponsor-poster-ad-pill">${tHtml("广告")}</span>
+                  </div>
                 </button>
                 ${posterCouponHtml}
               </div>
@@ -7494,6 +7690,62 @@ let groupMuseByPool = (() => {
   }
 })();
 
+const accountIpPurityMap = new Map<string, { loading?: boolean; report?: IpPurityReport; error?: string }>();
+const poolNodePurityMap = new Map<string, { loading?: boolean; report?: IpPurityReport; error?: string }>();
+
+function formatPoolPurityBadgeText(report: IpPurityReport): string {
+  const shortType =
+    report.ipType === "residential"
+      ? t("住宅")
+      : report.ipType === "mobile"
+        ? t("移动")
+        : report.ipType === "business"
+          ? t("商业")
+          : report.ipType === "datacenter"
+            ? t("机房")
+            : t("常规");
+  const nativeSuffix =
+    report.isNative === true
+      ? `·${t("原生")}`
+      : report.isNative === false
+        ? `·${t("广播")}`
+        : "";
+  return `${Math.round(report.score)} ${shortType}${nativeSuffix}`;
+}
+
+function formatPoolPurityTooltip(report: IpPurityReport): string {
+  const isEn = getLanguage() === "en";
+  const lines = [
+    t("纯净度：{0}/100（{1}）", Math.round(report.score), formatIpPurityTierLabel(report.level, isEn)),
+    t("出口 IP：{0}", report.ip),
+  ];
+  const net = [report.asn, report.org || report.isp].filter(Boolean).join(" · ");
+  if (net) lines.push(t("网络：{0}", net));
+  const flags = [
+    report.isProxy || report.isVpn ? "Proxy/VPN" : "",
+    report.isTor ? "Tor" : "",
+    report.isDatacenter ? "Datacenter" : "",
+    typeof report.fraudScore === "number" ? `Risk ${report.fraudScore}/100` : "",
+  ].filter(Boolean);
+  if (flags.length) lines.push(flags.join(" · "));
+  return lines.join("\n");
+}
+
+function renderPoolNodePurityControls(nodeId: string, poolId: string | null | undefined, busy: boolean): string {
+  const entry = poolNodePurityMap.get(nodeId);
+  if (entry?.loading) {
+    return `<span class="pool-node-purity-badge is-loading" title="${tHtml("检测中…")}">···</span>`;
+  }
+  const badgeHtml = entry?.report
+    ? `<span class="pool-node-purity-badge is-${escapeHtml(entry.report.level)}" title="${escapeHtml(formatPoolPurityTooltip(entry.report))}">${escapeHtml(formatPoolPurityBadgeText(entry.report))}</span>`
+    : entry?.error
+      ? `<span class="pool-node-purity-badge is-high_risk" title="${escapeHtml(entry.error)}">!</span>`
+      : "";
+  const disAttr = busy || !poolId ? "disabled" : "";
+  const titleText = poolId ? t("检测该节点 IP 纯净度") : t("请先保存代理池后再检测该节点 IP 纯净度");
+  return `${badgeHtml}<button class="pool-node-purity-btn" data-check-pool-node-purity="${escapeHtml(nodeId)}" data-purity-pool-id="${escapeHtml(poolId || "")}" type="button" title="${escapeHtml(titleText)}" ${disAttr}>🛡</button>`;
+}
+
 function isAccountVideoCooled(acc: AccountRecord): boolean {
   return (
     acc.providerId === "muse" &&
@@ -7513,10 +7765,228 @@ function formatVideoCooldownUntil(ms: number): string {
   return `${d.getMonth() + 1}/${d.getDate()} ${hh}:${mm}`;
 }
 
+function formatVideoCooldownLeft(ms: number): string {
+  const sec = Math.max(0, Math.floor(ms / 1000));
+  if (sec < 60) return "<1m";
+  const h = Math.floor(sec / 3600);
+  const m = Math.ceil((sec % 3600) / 60);
+  return h > 0 ? `${h}h${m}m` : `${m}m`;
+}
+
+type MuseVideoCooldownKind = "daily" | "weekly" | "region";
+type MuseVideoQuotaTone = "normal" | "warn" | "critical" | "cooling";
+
+interface MuseVideoQuotaInfo {
+  count24h: number;
+  count7d: number;
+  nextSlotAtMs: number | null;
+  observedCap: number | null;
+  remainingEst: number | null;
+  cooling: boolean;
+  cooldownUntilMs: number | null;
+  cooldownLeftMs: number;
+  cooldownKind: MuseVideoCooldownKind | null;
+  cooldownReason: string;
+  tone: MuseVideoQuotaTone;
+  isIdle: boolean;
+  stageLabel: string;
+  sidebarCompactLabel: string;
+  statusLabel: string;
+  tooltip: string;
+}
+
+function videoCooldownKindLabel(kind: MuseVideoCooldownKind | null): string {
+  if (kind === "weekly") return t("7天周限额");
+  if (kind === "region") return t("地区受限");
+  return t("24h 滚动限额");
+}
+
+function computeMuseVideoQuotaInfo(acc: AccountRecord): MuseVideoQuotaInfo | null {
+  if (acc.providerId !== "muse" || acc.authState === "logged_out") return null;
+  const now = Date.now();
+  const cutoff24h = now - 86_400_000;
+  const cutoff7d = now - 7 * 86_400_000;
+  const rawTs = Array.isArray(acc.videoCompletedTimestampsMs) ? acc.videoCompletedTimestampsMs : [];
+  let count24h = 0;
+  let count7d = 0;
+  let oldest24h: number | null = null;
+  for (const ts of rawTs) {
+    if (typeof ts !== "number" || !Number.isFinite(ts) || ts <= 0) continue;
+    if (ts > cutoff7d) count7d += 1;
+    if (ts > cutoff24h) {
+      count24h += 1;
+      if (oldest24h === null || ts < oldest24h) oldest24h = ts;
+    }
+  }
+  const nextSlotAtMs = oldest24h !== null ? oldest24h + 86_400_000 : null;
+  const observedCap =
+    typeof acc.videoObservedDailyCap === "number" && acc.videoObservedDailyCap > 0
+      ? Math.floor(acc.videoObservedDailyCap)
+      : null;
+  const remainingEst = observedCap !== null ? Math.max(0, observedCap - count24h) : null;
+  const cooling =
+    typeof acc.videoQuotaCooldownUntilMs === "number" && acc.videoQuotaCooldownUntilMs > now;
+  const cooldownUntilMs = cooling ? acc.videoQuotaCooldownUntilMs! : null;
+  const cooldownLeftMs = cooldownUntilMs !== null ? Math.max(0, cooldownUntilMs - now) : 0;
+  const rawKind = (acc.videoQuotaCooldownKind || "").trim().toLowerCase();
+  const cooldownKind: MuseVideoCooldownKind | null = cooling
+    ? rawKind === "weekly" || rawKind === "region" || rawKind === "daily"
+      ? (rawKind as MuseVideoCooldownKind)
+      : "daily"
+    : null;
+  const cooldownReason = cooling ? (acc.videoQuotaCooldownReason || "").trim() : "";
+
+  let tone: MuseVideoQuotaTone = "normal";
+  if (cooling) {
+    tone = "cooling";
+  } else if ((observedCap !== null && remainingEst === 0) || count24h >= 30) {
+    tone = "critical";
+  } else if (
+    (observedCap !== null && remainingEst !== null && remainingEst / observedCap <= 0.3) ||
+    count24h >= 20
+  ) {
+    tone = "warn";
+  }
+
+  const statusLabel = cooling
+    ? cooldownKind === "weekly"
+      ? t("7天周限额")
+      : cooldownKind === "region"
+        ? t("地区受限")
+        : t("24h 冷却中")
+    : tone === "warn" || tone === "critical"
+      ? t("负载偏高")
+      : t("可用");
+
+  const stageLabel = cooling
+    ? t("⏳ 视频冷却 {0}", formatVideoCooldownLeft(cooldownLeftMs))
+    : observedCap !== null
+      ? t("🎬 视频剩约 {0}/{1}", remainingEst!, observedCap)
+      : count24h === 0
+        ? t("🎬 视频可用 · 24h 0条")
+        : t("🎬 24h视频 {0}条", count24h);
+
+  const sidebarCompactLabel = cooling
+    ? ""
+    : observedCap !== null
+      ? t("🎬 剩{0}/{1}", remainingEst!, observedCap)
+      : count24h > 0
+        ? t("🎬 24h:{0}", count24h)
+        : t("🎬 0");
+
+  const isIdle = !cooling && observedCap === null && count24h === 0;
+
+  const lines: string[] = [];
+  if (cooling && cooldownUntilMs !== null) {
+    lines.push(
+      t(
+        "视频状态：{0}",
+        `${videoCooldownKindLabel(cooldownKind)} · ${formatVideoCooldownUntil(cooldownUntilMs)} (${formatVideoCooldownLeft(cooldownLeftMs)})`
+      )
+    );
+    if (cooldownReason) lines.push(t("原因：{0}", cooldownReason));
+  } else {
+    lines.push(t("视频状态：{0}", statusLabel));
+  }
+  lines.push(t("近 24 小时已出：{0} 条", count24h));
+  lines.push(t("近 7 天累计：{0} 条", count7d));
+  if (observedCap !== null) {
+    lines.push(t("参考上限：约 {0} 条/24h（由上次触发限额观测）", observedCap));
+    if (!cooling && remainingEst !== null) {
+      lines.push(t("预计还剩：约 {0} 条", remainingEst));
+    }
+  }
+  if (nextSlotAtMs !== null) {
+    lines.push(t("最早名额将于 {0} 滚出 24h 窗口", formatVideoCooldownUntil(nextSlotAtMs)));
+  }
+
+  return {
+    count24h,
+    count7d,
+    nextSlotAtMs,
+    observedCap,
+    remainingEst,
+    cooling,
+    cooldownUntilMs,
+    cooldownLeftMs,
+    cooldownKind,
+    cooldownReason,
+    tone,
+    isIdle,
+    stageLabel,
+    sidebarCompactLabel,
+    statusLabel,
+    tooltip: lines.join("\n"),
+  };
+}
+
+function renderStageVideoPillHtml(acc: AccountRecord): string {
+  const info = computeMuseVideoQuotaInfo(acc);
+  if (!info) return "";
+  const extraClass =
+    info.cooling && (info.cooldownKind === "weekly" || info.cooldownKind === "region")
+      ? " cooling-weekly"
+      : "";
+  return `<span class="wx-stage-video-pill ${info.tone}${extraClass}" title="${escapeHtml(info.tooltip)}">${escapeHtml(info.stageLabel)}</span>`;
+}
+
+function renderMuseVideoQuotaCard(acc: AccountRecord): string {
+  const info = computeMuseVideoQuotaInfo(acc);
+  if (!info) return "";
+  const badgeCls =
+    info.cooling && (info.cooldownKind === "weekly" || info.cooldownKind === "region")
+      ? "cooling-weekly"
+      : info.tone;
+  let fillPct = 0;
+  let rightMetric = t("24h 已出 {0} 条", info.count24h);
+  if (info.cooling) {
+    fillPct = 100;
+    rightMetric = t("剩余 {0}", formatVideoCooldownLeft(info.cooldownLeftMs));
+  } else if (info.observedCap !== null && info.remainingEst !== null) {
+    fillPct = Math.max(0, Math.min(100, Math.round((info.count24h / info.observedCap) * 100)));
+    rightMetric = t("剩约 {0}/{1}", info.remainingEst, info.observedCap);
+  } else {
+    fillPct = Math.max(0, Math.min(100, Math.round((info.count24h / 30) * 100)));
+  }
+  const metaRight =
+    info.cooling && info.cooldownUntilMs !== null
+      ? t("至 {0}", formatVideoCooldownUntil(info.cooldownUntilMs))
+      : info.nextSlotAtMs !== null
+        ? t("最早名额 {0} 释放", formatVideoCooldownUntil(info.nextSlotAtMs))
+        : t("24h 滚动统计");
+  return `
+    <div class="wx-video-quota-card ${badgeCls}" title="${escapeHtml(info.tooltip)}">
+      <div class="wx-video-quota-head">
+        <span class="wx-video-quota-title">${tHtml("🎬 视频生成额度")}</span>
+        <span class="wx-video-quota-badge ${badgeCls}">${escapeHtml(info.statusLabel)}</span>
+      </div>
+      <div class="wx-video-quota-bar-row">
+        <div class="wx-video-quota-track ${badgeCls}"><i style="width:${fillPct}%"></i></div>
+        <span class="wx-video-quota-metric">${escapeHtml(rightMetric)}</span>
+      </div>
+      <div class="wx-video-quota-meta">
+        <span>${escapeHtml(t("24h: {0} 条 · 7天: {1} 条", info.count24h, info.count7d))}</span>
+        <span>${escapeHtml(metaRight)}</span>
+      </div>
+      ${
+        info.cooling && info.cooldownReason
+          ? `<div class="wx-video-quota-reason">${escapeHtml(info.cooldownReason)}</div>`
+          : ""
+      }
+    </div>
+  `;
+}
+
 function renderVideoCooldownPillHtml(acc: AccountRecord): string {
-  if (!isAccountVideoCooled(acc) || !acc.videoQuotaCooldownUntilMs) return "";
-  const until = formatVideoCooldownUntil(acc.videoQuotaCooldownUntilMs);
-  return `<span class="wx-video-cooldown-pill" title="${escapeHtml(t("视频冷却至 {0}", until))}">${tHtml("视频冷却")}</span>`;
+  const info = computeMuseVideoQuotaInfo(acc);
+  if (!info || !info.cooling || info.cooldownUntilMs === null) return "";
+  const cls =
+    info.cooldownKind === "weekly"
+      ? " is-weekly"
+      : info.cooldownKind === "region"
+        ? " is-region"
+        : "";
+  return `<span class="wx-video-cooldown-pill${cls}" title="${escapeHtml(info.tooltip)}">${escapeHtml(t("⏳ 冷却 {0}", formatVideoCooldownLeft(info.cooldownLeftMs)))}</span>`;
 }
 
 function pickNextMuseVideoAccountFromState(state: ManagerSnapshot, originUuid: string): AccountRecord | null {
@@ -7538,7 +8008,12 @@ function pickNextMuseVideoAccountFromState(state: ManagerSnapshot, originUuid: s
     if (scope === "specific_group" && specGroup) return g === specGroup;
     return g === originGroup;
   });
-  cands.sort((a, b) => (b.quotaPercent ?? 50) - (a.quotaPercent ?? 50));
+  cands.sort((a, b) => {
+    const a24 = computeMuseVideoQuotaInfo(a)?.count24h ?? 0;
+    const b24 = computeMuseVideoQuotaInfo(b)?.count24h ?? 0;
+    if (a24 !== b24) return a24 - b24;
+    return (b.quotaPercent ?? 50) - (a.quotaPercent ?? 50);
+  });
   return cands[0] ?? null;
 }
 
@@ -7982,7 +8457,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
                 <button class="wx-chat-del-btn ${presence.state === "offline" ? "always-show" : ""}" data-provider-id="${escapeHtml(acc.providerId)}" data-remove-uuid="${escapeHtml(acc.uuid)}" title="${tHtml("移除该账号")}" type="button">${ICON_TRASH}</button>
               </span>
             </div>
-            ${renderSidebarQuotaStrip(sidebarQuota)}
+            ${renderSidebarQuotaStrip(acc, sidebarQuota)}
           </div>
         </div>
       `,
@@ -8198,7 +8673,7 @@ function renderDesktopContactsTab(
                 <span class="wx-contact-name">${escapeHtml(localizeAccountAlias(acc.alias))}</span>
               </div>
               <div class="wx-contact-sub ${presence.state === "limited" ? "limited" : isAlertSub ? "warn" : ""}">${escapeHtml(subParts.join(" · "))}</div>
-              ${renderSidebarQuotaStrip(sidebarQuota)}
+              ${renderSidebarQuotaStrip(acc, sidebarQuota)}
             </div>
             <div class="wx-row-ops row-ops">
               ${allowReorder ? `
@@ -8890,24 +9365,51 @@ function renderDesktopDetailDrawer(
           ${accountEmail ? `<div class="wx-drawer-kv"><span>${tHtml("账号邮箱")}</span><strong title="${escapeHtml(accountEmail)}">${escapeHtml(accountEmail)}</strong></div>` : ""}
           <div class="wx-drawer-kv"><span>${tHtml("运行模式")}</span><strong>${acc.providerId === "cue" || acc.providerId === "dot" || acc.providerId === "gemini" ? t("⚡ 纯原生协议") : lightweight ? t("⚡ 轻量原生协议") : t("网页隔离模式")}</strong></div>
           <div class="wx-drawer-kv"><span>${tHtml("账号状态")}</span><strong class="${presence.state === "offline" || presence.state === "limited" ? "text-warn" : ""}" title="${escapeHtml(`${presence.label}${presence.resetText ? ` (${presence.resetText})` : ""}`)}">${escapeHtml(presence.label)}${presence.resetText ? ` (${escapeHtml(presence.resetText)})` : ""}</strong></div>
-          ${isAccountVideoCooled(acc) && acc.videoQuotaCooldownUntilMs ? `<div class="wx-drawer-kv"><span>${tHtml("视频额度状态")}</span><strong class="text-warn">${escapeHtml(t("冷却至 {0}", formatVideoCooldownUntil(acc.videoQuotaCooldownUntilMs)))}</strong></div>` : ""}
+          ${(() => {
+            const vInfo = computeMuseVideoQuotaInfo(acc);
+            if (!vInfo || !vInfo.cooling || vInfo.cooldownUntilMs === null) return "";
+            return `<div class="wx-drawer-kv"><span>${tHtml("视频额度状态")}</span><strong class="text-warn" title="${escapeHtml(vInfo.tooltip)}">${escapeHtml(`${videoCooldownKindLabel(vInfo.cooldownKind)} · ${formatVideoCooldownLeft(vInfo.cooldownLeftMs)} (${formatVideoCooldownUntil(vInfo.cooldownUntilMs)})`)}</strong></div>`;
+          })()}
           ${cookieExp ? `<div class="wx-drawer-kv"><span>Cookie</span><strong class="${cookieExp.tone === "critical" || cookieExp.tone === "expired" ? "text-warn" : ""}" title="${escapeHtml(cookieExp.tooltip)}">${escapeHtml(cookieExp.shortText)}</strong></div>` : ""}
         </div>
 
         ${
           acc.quotaDetail
             ? `<div class="wx-drawer-section-title">${tHtml("额度与套餐")}</div>
-               <div class="wx-drawer-card">${renderQuotaDetailPanel(acc.quotaDetail, quotaState.status, quotaState.extraDepleted)}</div>`
+               <div class="wx-drawer-card">${renderQuotaDetailPanel(acc.quotaDetail, quotaState.status, quotaState.extraDepleted)}${renderMuseVideoQuotaCard(acc)}</div>`
             : acc.quotaText
               ? `<div class="wx-drawer-section-title">${tHtml("可用额度")}</div>
-                 <div class="wx-drawer-card"><div class="wx-drawer-kv"><span>${tHtml("状态")}</span><strong title="${escapeHtml(tBackend(acc.quotaText))}">${escapeHtml(tBackend(acc.quotaText))}</strong></div></div>`
-              : ""
+                 <div class="wx-drawer-card"><div class="wx-drawer-kv"><span>${tHtml("状态")}</span><strong title="${escapeHtml(tBackend(acc.quotaText))}">${escapeHtml(tBackend(acc.quotaText))}</strong></div>${renderMuseVideoQuotaCard(acc)}</div>`
+              : computeMuseVideoQuotaInfo(acc)
+                ? `<div class="wx-drawer-section-title">${tHtml("额度与套餐")}</div>
+                   <div class="wx-drawer-card">${renderMuseVideoQuotaCard(acc)}</div>`
+                : ""
         }
 
         <div class="wx-drawer-section-title">${tHtml("网络与环境隔离")}</div>
         <div class="wx-drawer-card">
           <div class="wx-drawer-kv"><span>${tHtml("代理路由")}</span><strong title="${escapeHtml(drawerProxyText)}">${escapeHtml(drawerProxyText)}</strong></div>
           <div class="wx-drawer-kv"><span>${tHtml("伪装时区")}</span><strong title="${escapeHtml(acc.timezone || t("跟随系统"))}">${escapeHtml(acc.timezone || t("跟随系统"))}</strong></div>
+          ${(() => {
+            const purityKey = `${acc.providerId}::${acc.uuid}`;
+            const pEntry = accountIpPurityMap.get(purityKey);
+            const btnLabel = pEntry?.loading
+              ? t("检测中…")
+              : pEntry?.report
+                ? t("重新检测")
+                : t("检测 IP 纯净度");
+            const cardHtml = pEntry?.report
+              ? renderIpPurityCardHtml(pEntry.report, getLanguage() === "en", { compact: true })
+              : pEntry?.error
+                ? `<div class="drawer-purity-err">${escapeHtml(pEntry.error)}</div>`
+                : "";
+            return `
+              <div class="drawer-purity-row">
+                <button class="drawer-purity-btn" data-check-account-purity="${escapeHtml(purityKey)}" type="button" ${pEntry?.loading ? "disabled" : ""}>🛡 ${escapeHtml(btnLabel)}</button>
+              </div>
+              ${cardHtml}
+            `;
+          })()}
         </div>
 
         <div class="wx-drawer-section-title">${tHtml("快捷操作")}</div>
@@ -9022,6 +9524,21 @@ function renderDesktopStageArea(
     const prov = state.providers.find((p) => p.id === activeAcc.providerId) ?? provider;
     const quotaState = resolveQuotaState(activeAcc);
     const presence = resolveAccountPresence(state, activeAcc);
+    const stageResetText =
+      formatCompactSidebarReset(activeAcc.quotaDetail?.planSubtext ?? null) ||
+      formatCompactSidebarReset(activeAcc.quotaDetail?.extraSubtext ?? null);
+    const stageResetFull = activeAcc.quotaDetail?.planSubtext
+      ? tBackend(activeAcc.quotaDetail.planSubtext)
+      : activeAcc.quotaDetail?.extraSubtext
+        ? tBackend(activeAcc.quotaDetail.extraSubtext)
+        : stageResetText;
+    const stageQuotaLabel = activeAcc.quotaText ? tBackend(activeAcc.quotaText) : "";
+    const stageQuotaText = stageQuotaLabel
+      ? stageResetText && !stageQuotaLabel.includes(stageResetText)
+        ? `${stageQuotaLabel} · ${stageResetText}`
+        : stageQuotaLabel
+      : stageResetText;
+    const stageQuotaTitle = [stageQuotaLabel, stageResetFull].filter(Boolean).join(" · ");
     const poolSummary = resolveAccountPoolSummary(state, activeAcc);
     const routeLabel = poolSummary
       ? poolSummary.pinnedNodeName
@@ -9053,11 +9570,12 @@ function renderDesktopStageArea(
             ${modeHtml}
             ${
               presence.state === "limited"
-                ? `<button class="wx-limit-switch-btn" data-smart-switch-provider="${escapeHtml(activeAcc.providerId)}" type="button" title="${tHtml("当前账号已达限额，点击智能切到有余量的账号")}">${tHtml("已限额{0} · 智能切号", presence.resetText ? ` · ${escapeHtml(presence.resetText)}` : "")}</button>`
-                : activeAcc.quotaText
-                  ? `<span class="wx-stage-quota-pill ${quotaState.status}">${escapeHtml(tBackend(activeAcc.quotaText))}</span>`
+                ? `<button class="wx-limit-switch-btn" data-smart-switch-provider="${escapeHtml(activeAcc.providerId)}" type="button" title="${tHtml("当前账号已达限额，点击智能切到有余量的账号")}">${tHtml("已限额{0} · 智能切号", presence.resetText || stageResetText ? ` · ${escapeHtml(presence.resetText || stageResetText)}` : "")}</button>`
+                : stageQuotaText
+                  ? `<span class="wx-stage-quota-pill ${quotaState.status}" title="${escapeHtml(stageQuotaTitle)}">${escapeHtml(stageQuotaText)}</span>`
                   : ""
             }
+            ${renderStageVideoPillHtml(activeAcc)}
             ${routeLabel ? `<span class="wx-stage-route-pill">${escapeHtml(routeLabel)}</span>` : ""}
           </div>
           <div class="wx-stage-actions">
@@ -10677,6 +11195,66 @@ function formatProgressSummary(evt: UpdateProgressEvent): string {
   return pct || transferred;
 }
 
+function isCommunityAssetRef(url?: string | null, filename?: string | null): boolean {
+  if (filename && /community/i.test(filename)) return true;
+  const cleanUrl = (url || "").trim();
+  if (!cleanUrl) return false;
+  if (/-community\//i.test(cleanUrl)) return true;
+  return /\/[^/?#]*community[^/?#]*(?:[?#]|$)/i.test(cleanUrl);
+}
+
+function inferCurrentEdition(res?: UpdateCheckResult | null): "official" | "community" {
+  const explicit = (res?.edition || "").trim().toLowerCase();
+  if (explicit === "community") return "community";
+  if (explicit === "official") return "official";
+  if (
+    snapshot?.officialServerUrl?.trim() ||
+    res?.hotUpdateAvailable ||
+    res?.activeHotVersion ||
+    (snapshot && shouldShowProAccountUi(snapshot))
+  ) {
+    return "official";
+  }
+  return "community";
+}
+
+function sanitizeUpdateResultForEdition(res: UpdateCheckResult): {
+  result: UpdateCheckResult;
+  mismatchError: string | null;
+} {
+  const edition = inferCurrentEdition(res);
+  if (res.downloadUrl) {
+    const isCommAsset = isCommunityAssetRef(res.downloadUrl, res.filename);
+    if (edition === "official" && isCommAsset) {
+      return {
+        result: {
+          ...res,
+          edition,
+          downloadUrl: null,
+          filename: null,
+          sha256: null,
+          size: null,
+        },
+        mismatchError: "检测到社区版安装包，已自动拦截以防止覆盖官方版；请点击「发布页」下载官方版安装包。",
+      };
+    }
+    if (edition === "community" && !isCommAsset) {
+      return {
+        result: {
+          ...res,
+          edition,
+          downloadUrl: null,
+          filename: null,
+          sha256: null,
+          size: null,
+        },
+        mismatchError: "检测到非社区版安装包，已自动拦截以防止覆盖社区版；请点击「发布页」下载社区版安装包。",
+      };
+    }
+  }
+  return { result: { ...res, edition }, mismatchError: null };
+}
+
 async function runCheckForUpdates(silent: boolean): Promise<void> {
   if (updateState.checking || updateState.installing) return;
   updateState.checking = true;
@@ -10689,9 +11267,10 @@ async function runCheckForUpdates(silent: boolean): Promise<void> {
     }
   }
   try {
-    const res = await invoke<UpdateCheckResult>("check_for_updates");
+    const rawRes = await invoke<UpdateCheckResult>("check_for_updates");
+    const { result: res, mismatchError } = sanitizeUpdateResultForEdition(rawRes);
     updateState.result = res;
-    updateState.error = null;
+    updateState.error = mismatchError ? t(mismatchError) : null;
     updateState.lastCheckedAt = Date.now();
     updateState.lastFailedAt = 0;
     if (res.forceUpdateRequired && modal.kind !== "update") {
@@ -10735,6 +11314,12 @@ async function maybeAutoCheckForUpdates(): Promise<void> {
 async function runDownloadAndInstall(): Promise<void> {
   const res = updateState.result;
   if (!res?.downloadUrl || updateState.checking || updateState.installing) return;
+  const { mismatchError } = sanitizeUpdateResultForEdition(res);
+  if (mismatchError) {
+    updateState.error = t(mismatchError);
+    rerenderPreservingScroll();
+    return;
+  }
   updateState.installing = true;
   updateState.error = null;
   updateState.outcomeStatus = null;
@@ -11256,10 +11841,13 @@ function renderUpdateModal(): string {
     ? t("发现新版本 v{0}", escapeHtml(res!.latestVersion))
     : t("检查更新");
 
+  const edition = inferCurrentEdition(res);
+  const editionLabel = edition === "community" ? tHtml("社区版") : tHtml("官方版");
   const versionRow = res
     ? `
       <div class="update-version-row">
         <span class="update-version-pill">${tHtml("当前 v{0}", escapeHtml(curVer))}</span>
+        <span class="update-version-pill">${editionLabel}</span>
         ${res.activeHotVersion ? `<span class="update-version-pill">${tHtml("当前热更 {0}", escapeHtml(res.activeHotVersion))}</span>` : ""}
         ${
           hasUpdate
@@ -11395,6 +11983,7 @@ function supportsAccountProxy(platform: ManagerSnapshot["platform"]): boolean {
   return (
     platform === "macos" ||
     platform === "windows" ||
+    platform === "linux" ||
     platform === "ios" ||
     platform === "android"
   );
@@ -11502,7 +12091,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
   }
   if (modal.kind === "sponsors") {
     const spPayload = welfareState.sponsors;
-    const spItems = getActiveWelfareSponsors();
+    const spItems = applySponsorOrder(getActiveWelfareSponsors(), modal.orderedIds);
     const modalTitle = spPayload?.title || t("赞助商");
     const modalSubtitle = (spPayload?.subtitle ?? "").trim();
 
@@ -11541,7 +12130,10 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           <div class="modal-title">${escapeHtml(modalTitle)}${previewPillHtml}</div>
           ${modalSubtitle ? `<div class="modal-desc">${escapeHtml(modalSubtitle)}</div>` : ""}
           ${modal.error ? `<div id="modal-error-box" class="update-error-box" role="alert">${escapeHtml(tBackend(modal.error))}</div>` : ""}
-          <div class="welfare-modal-scroll">${bodyHtml}</div>
+          <div class="welfare-modal-scroll-wrap">
+            <div id="sponsors-modal-scroll" class="welfare-modal-scroll">${bodyHtml}</div>
+            <div id="sponsors-scroll-more-hint" class="welfare-scroll-more-hint" hidden><span>↓ ${tHtml("滑动查看更多")}</span></div>
+          </div>
           <div class="modal-footer">
             <button id="modal-cancel-btn" class="btn" type="button">${tHtml("关闭")}</button>
             <button id="sponsors-refresh-btn" class="btn primary" type="button" ${modal.loading ? "disabled" : ""}>${modal.loading ? t("刷新中...") : t("刷新")}</button>
@@ -11802,14 +12394,16 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           </div>
         `;
       } else {
-        bodyHtml = `
-          <div class="welfare-wins-section">
-            ${myWins.map((w) => renderWinCard(w, Boolean(lt?.round && w.roundId === lt.round.id))).join("")}
-          </div>
-        `;
-      }
+      const rounds = getLotteryRounds(lt);
+      const activeRoundIds = new Set(rounds.map((e) => e.round.id));
+      bodyHtml = `
+        <div class="welfare-wins-section">
+          ${myWins.map((w) => renderWinCard(w, activeRoundIds.has(w.roundId))).join("")}
+        </div>
+      `;
+    }
     } else {
-      const round = lt?.round ?? null;
+      const rounds = getLotteryRounds(lt);
       const statusMap: Record<string, { label: string; cls: string }> = {
         open: { label: t("报名中"), cls: "open" },
         upcoming: { label: t("即将开始"), cls: "warn" },
@@ -11817,8 +12411,9 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
         drawn: { label: t("已开奖"), cls: "drawn" },
       };
 
-      let roundHtml = "";
-      if (round) {
+      let emailBindRendered = false;
+      const cardsHtml = rounds.map((entry) => {
+        const round = entry.round;
         const st = statusMap[round.status] ?? { label: round.status, cls: "drawn" };
         const startText = formatWelfareDateTime(round.startAtMs);
         const drawText = formatWelfareDateTime(round.drawAtMs);
@@ -11843,48 +12438,52 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
 
         let actionHtml = "";
         let emailBindHtml = "";
+        const isJoiningThis = Boolean(wfModal.joining && wfModal.joiningRoundId === round.id);
         if (round.status === "open") {
           if (!loggedIn) {
             actionHtml = `
               <div class="welfare-cta-row">
                 <span class="modal-hint" style="margin:0">${tHtml("登录叠号账号后即可免费报名")}</span>
-                <button id="welfare-open-account-btn" class="btn primary mini-test-btn" type="button">${tHtml("登录后报名")}</button>
+                <button class="btn primary mini-test-btn" data-welfare-open-account="1" type="button">${tHtml("登录后报名")}</button>
               </div>
             `;
-          } else if (lt?.joined) {
+          } else if (entry.joined) {
             actionHtml = `
               <div class="welfare-cta-row">
                 <span class="welfare-ok-text">✓ ${tHtml("你已成功报名，等待开奖结果")}</span>
                 <button class="btn mini-test-btn" type="button" disabled>${tHtml("已报名")}</button>
               </div>
             `;
-          } else if (lt?.needEmailBind) {
-            const emailCdLeft = getWelfareEmailCodeCooldownLeftSec();
+          } else if (entry.needEmailBind) {
             actionHtml = `
               <div class="welfare-cta-row">
-                <span class="welfare-warn-text">${escapeHtml(lt.ineligibleReason ? tBackend(lt.ineligibleReason) : t("请先完善个人信息（绑定并验证邮箱）后再参与抽奖"))}</span>
+                <span class="welfare-warn-text">${escapeHtml(entry.ineligibleReason ? tBackend(entry.ineligibleReason) : t("请先完善个人信息（绑定并验证邮箱）后再参与抽奖"))}</span>
                 <button class="btn mini-test-btn" type="button" disabled>${tHtml("暂不可报名")}</button>
               </div>
             `;
-            emailBindHtml = `
-              <div class="welfare-email-box">
-                <div class="welfare-email-title">${tHtml("请先完善个人信息：绑定并验证邮箱后解锁抽奖")}</div>
-                <div class="sync-inline-row">
-                  <input id="welfare-email-input" class="modal-input" type="email" maxlength="120" placeholder="${tHtml("输入常用邮箱地址")}" value="${escapeHtml(modal.emailDraft)}" ${modal.emailSending || modal.emailBinding ? "disabled" : ""} />
-                  <button id="welfare-send-email-code-btn" class="btn mini-test-btn${modal.emailSending ? " is-busy" : ""}${!modal.emailSending && emailCdLeft > 0 ? " is-countdown" : ""}" type="button" ${modal.emailSending || modal.emailBinding || emailCdLeft > 0 ? "disabled" : ""}>${modal.emailSending ? t("发送中...") : emailCdLeft > 0 ? t("{0}s 后重发", emailCdLeft) : t("发送验证码")}</button>
+            if (!emailBindRendered) {
+              emailBindRendered = true;
+              const emailCdLeft = getWelfareEmailCodeCooldownLeftSec();
+              emailBindHtml = `
+                <div class="welfare-email-box">
+                  <div class="welfare-email-title">${tHtml("请先完善个人信息：绑定并验证邮箱后解锁抽奖")}</div>
+                  <div class="sync-inline-row">
+                    <input id="welfare-email-input" class="modal-input" type="email" maxlength="120" placeholder="${tHtml("输入常用邮箱地址")}" value="${escapeHtml(wfModal.emailDraft)}" ${wfModal.emailSending || wfModal.emailBinding ? "disabled" : ""} />
+                    <button id="welfare-send-email-code-btn" class="btn mini-test-btn${wfModal.emailSending ? " is-busy" : ""}${!wfModal.emailSending && emailCdLeft > 0 ? " is-countdown" : ""}" type="button" ${wfModal.emailSending || wfModal.emailBinding || emailCdLeft > 0 ? "disabled" : ""}>${wfModal.emailSending ? t("发送中...") : emailCdLeft > 0 ? t("{0}s 后重发", emailCdLeft) : t("发送验证码")}</button>
+                  </div>
+                  ${renderTurnstileBlock("welfare_email", "email_send")}
+                  <div class="sync-inline-row">
+                    <input id="welfare-email-code-input" class="modal-input" maxlength="16" placeholder="${tHtml("输入邮件收到的 6 位验证码")}" value="${escapeHtml(wfModal.emailCodeDraft)}" ${wfModal.emailBinding ? "disabled" : ""} />
+                    <button id="welfare-bind-email-btn" class="btn primary mini-test-btn${wfModal.emailBinding ? " is-busy" : ""}" type="button" ${wfModal.emailBinding ? "disabled" : ""}>${wfModal.emailBinding ? t("验证中...") : t("验证并绑定")}</button>
+                  </div>
+                  ${wfModal.emailHint ? `<div class="relay-proxy-status">${escapeHtml(wfModal.emailHint)}</div>` : ""}
                 </div>
-                ${renderTurnstileBlock("welfare_email", "email_send")}
-                <div class="sync-inline-row">
-                  <input id="welfare-email-code-input" class="modal-input" maxlength="16" placeholder="${tHtml("输入邮件收到的 6 位验证码")}" value="${escapeHtml(modal.emailCodeDraft)}" ${modal.emailBinding ? "disabled" : ""} />
-                  <button id="welfare-bind-email-btn" class="btn primary mini-test-btn${modal.emailBinding ? " is-busy" : ""}" type="button" ${modal.emailBinding ? "disabled" : ""}>${modal.emailBinding ? t("验证中...") : t("验证并绑定")}</button>
-                </div>
-                ${modal.emailHint ? `<div class="relay-proxy-status">${escapeHtml(modal.emailHint)}</div>` : ""}
-              </div>
-            `;
-          } else if (!lt?.eligible) {
+              `;
+            }
+          } else if (!entry.eligible) {
             actionHtml = `
               <div class="welfare-cta-row">
-                <span class="welfare-warn-text">${escapeHtml(lt?.ineligibleReason ? tBackend(lt.ineligibleReason) : t("暂不满足本期参与条件"))}</span>
+                <span class="welfare-warn-text">${escapeHtml(entry.ineligibleReason ? tBackend(entry.ineligibleReason) : t("暂不满足本期参与条件"))}</span>
                 <button class="btn mini-test-btn" type="button" disabled>${tHtml("暂不可报名")}</button>
               </div>
             `;
@@ -11892,7 +12491,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             actionHtml = `
               <div class="welfare-cta-row">
                 <span class="modal-hint" style="margin:0">${tHtml("免费参与 · 每账号限报名 1 次")}</span>
-                <button id="welfare-join-lottery-btn" class="btn primary mini-test-btn${modal.joining ? " is-busy" : ""}" type="button" ${modal.joining ? "disabled" : ""}>${modal.joining ? t("报名中...") : t("立即免费报名")}</button>
+                <button class="btn primary mini-test-btn${isJoiningThis ? " is-busy" : ""}" data-join-lottery-round="${escapeHtml(round.id)}" type="button" ${wfModal.joining ? "disabled" : ""}>${isJoiningThis ? t("报名中...") : t("立即免费报名")}</button>
               </div>
             `;
           }
@@ -11906,26 +12505,26 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
         } else if (round.status === "closed") {
           actionHtml = `
             <div class="welfare-cta-row">
-              <span class="modal-hint" style="margin:0">${lt?.joined ? tHtml("你已报名，正在等待开奖") : tHtml("本期报名已截止，等待开奖")}</span>
+              <span class="modal-hint" style="margin:0">${entry.joined ? tHtml("你已报名，正在等待开奖") : tHtml("本期报名已截止，等待开奖")}</span>
               <button class="btn mini-test-btn" type="button" disabled>${tHtml("待开奖")}</button>
             </div>
           `;
         } else {
           actionHtml = `
             <div class="welfare-cta-row">
-              <span class="modal-hint" style="margin:0">${lt?.myWin ? tHtml("恭喜你在本期中奖！") : tHtml("本期已开奖，下期开启后自动提醒")}</span>
-              ${lt?.myWin ? `<button class="btn primary mini-test-btn" data-welfare-tab="wins" type="button">${tHtml("前往领奖")}</button>` : `<button class="btn mini-test-btn" type="button" disabled>${tHtml("已开奖")}</button>`}
+              <span class="modal-hint" style="margin:0">${entry.myWin ? tHtml("恭喜你在本期中奖！") : tHtml("本期已开奖，下期开启后自动提醒")}</span>
+              ${entry.myWin ? `<button class="btn primary mini-test-btn" data-welfare-tab="wins" type="button">${tHtml("前往领奖")}</button>` : `<button class="btn mini-test-btn" type="button" disabled>${tHtml("已开奖")}</button>`}
             </div>
           `;
         }
 
         const winnersHtml =
-          round.status === "drawn" && lt && lt.winners.length > 0
+          round.status === "drawn" && entry.winners.length > 0
             ? `
               <div class="welfare-winners-box">
-                <div class="welfare-section-label">${tHtml("本期中奖公示")} (${lt.winners.length})</div>
+                <div class="welfare-section-label">${tHtml("本期中奖公示")} (${entry.winners.length})</div>
                 <div class="welfare-winners-grid">
-                  ${lt.winners
+                  ${entry.winners
                     .map(
                       (w) => `
                         <div class="welfare-winner-row">
@@ -11940,10 +12539,10 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             `
             : "";
 
-        roundHtml = `
+        return `
           <div class="welfare-lottery-card">
             <div class="welfare-lottery-head">
-              <div class="welfare-lottery-title">${escapeHtml(pickLocalizedText(round.title, round.titleEn))}</div>
+              <div class="welfare-lottery-title">${escapeHtml(pickLocalizedText(round.title, round.titleEn))}${entry.previewMode ? ` <span class="welfare-preview-pill">${tHtml("仅管理员")}</span>` : ""}</div>
               <span class="welfare-status-tag ${st.cls}">${escapeHtml(st.label)}</span>
             </div>
             ${round.description || round.descriptionEn ? `<div class="welfare-sponsor-tagline">${escapeHtml(pickLocalizedText(round.description, round.descriptionEn))}</div>` : ""}
@@ -11956,22 +12555,24 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             ${actionHtml}
             ${emailBindHtml}
           </div>
-          ${lt?.myWin ? renderWinCard(lt.myWin, true) : ""}
+          ${entry.myWin ? renderWinCard(entry.myWin, true) : ""}
           ${winnersHtml}
         `;
-      }
+      }).join("");
 
-      bodyHtml = `<div class="welfare-lottery-wrap">${roundHtml}</div>`;
+      bodyHtml = `<div class="welfare-lottery-wrap">${cardsHtml}</div>`;
     }
 
+    const lotteryRoundsList = getLotteryRounds(lt);
+    const hasOpenUnjoined = lotteryRoundsList.some((e) => e.round.status === "open" && !e.joined);
     const tabsHtml = showTabs
       ? `
         <div class="welfare-tabs" role="tablist">
           ${
             hasRound
               ? `<button class="welfare-tab ${activeTab === "lottery" ? "active" : ""}" data-welfare-tab="lottery" type="button" role="tab" aria-selected="${activeTab === "lottery"}">
-                   <span>${tHtml("福利抽奖")}</span>
-                   ${lt?.round?.status === "open" && !lt.joined ? `<span class="welfare-entry-badge live">${tHtml("进行中")}</span>` : ""}
+                   <span>${tHtml("福利抽奖")}${lotteryRoundsList.length > 1 ? ` (${lotteryRoundsList.length})` : ""}</span>
+                   ${hasOpenUnjoined ? `<span class="welfare-entry-badge live">${tHtml("进行中")}</span>` : ""}
                  </button>`
               : ""
           }
@@ -12028,6 +12629,63 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
         modal.fileExportBusy ||
         modal.fileImportBusy
     );
+    const activeSyncStatusText = modal.selfHostedPullEventsBusy
+      ? t("正在与云端同步实时数据…")
+      : modal.webdavPushBusy
+        ? t("正在端到端加密并上传快照…")
+        : modal.webdavPullBusy
+          ? t("正在拉取并解密合并云端数据…")
+          : modal.webdavTestBusy
+            ? t("正在测试云端同步连接…")
+            : modal.webdavAutoSaving
+              ? t("正在保存自动同步配置…")
+              : modal.selfHostedAuthBusy
+                ? t("正在认证并建立实时同步连接…")
+                : modal.lanShareBusy
+                  ? t("正在加密打包并生成共享通道…")
+                  : modal.lanPullBusy || modal.lanScanBusy
+                    ? t("正在拉取并解密合并数据…")
+                    : modal.cloudConfigQrBusy || modal.cloudConfigImportBusy
+                      ? t("正在处理跨设备配置同步…")
+                      : modal.fileExportBusy
+                        ? t("正在端到端加密导出备份文件…")
+                        : modal.fileImportBusy
+                          ? t("正在解密并合并导入备份文件…")
+                          : modal.resetE2eeBusy
+                            ? t("正在重置端到端加密口令…")
+                            : t("正在执行同步操作…");
+    const syncBtnSpin = `<span class="sync-btn-spinner" aria-hidden="true"></span>`;
+    const syncLiveBannerHtml = busyAny
+      ? `
+        <div class="sync-live-banner is-active" role="status" aria-live="polite">
+          <div class="sync-live-row">
+            <svg class="sync-live-spinner" viewBox="0 0 24 24" width="18" height="18" fill="none" aria-hidden="true">
+              <circle cx="12" cy="12" r="9" stroke="currentColor" stroke-opacity="0.22" stroke-width="2.6"></circle>
+              <path d="M12 3a9 9 0 0 1 9 9" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"></path>
+            </svg>
+            <div class="sync-live-copy">
+              <div class="sync-live-title">${escapeHtml(activeSyncStatusText)}</div>
+              <div class="sync-live-sub">${tHtml("本地 AES-256-GCM 端到端加密处理中，请稍候…")}</div>
+            </div>
+          </div>
+          <div class="sync-progress-track" aria-hidden="true"><div class="sync-progress-bar"></div></div>
+        </div>
+      `
+      : !modal.error && modal.syncDoneMsg
+        ? `
+        <div class="sync-live-banner is-done" role="status">
+          <div class="sync-live-row">
+            <svg class="sync-done-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" aria-hidden="true">
+              <circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="2.2"></circle>
+              <path d="M8 12.4l2.7 2.7L16.3 9.5" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"></path>
+            </svg>
+            <div class="sync-live-copy">
+              <div class="sync-live-title">${escapeHtml(tBackend(modal.syncDoneMsg))}</div>
+            </div>
+          </div>
+        </div>
+      `
+        : "";
     const shareInfo = modal.lanShareInfo;
     const isRelayActive = shareInfo?.mode === "relay";
     const exportRes = modal.fileExportResult;
@@ -12111,14 +12769,14 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               <div class="sync-privacy-note">${tHtml("不收集任何用户数据：每次同步均在本地随机生成一次性 256-bit 密钥进行 AES-256-GCM 端到端加密，密钥仅包含在二维码/同步串中，绝不上传服务端；服务端仅临时暂存纯密文，无法解密，3 分钟或拉取完成后立即销毁。")}</div>
               <div class="sync-inline-row">
                 <input id="sync-relay-url" class="modal-input" maxlength="260" placeholder="${tHtml("官网或自建 Cloudflare Worker 地址（https://...）")}" value="${escapeHtml(modal.relayUrlDraft)}" autocomplete="off" spellcheck="false" ${busyAny ? "disabled" : ""} />
-                <button id="sync-lan-start-btn" class="btn primary" type="button" ${busyAny ? "disabled" : ""}>${modal.lanShareBusy ? t("上传密文中...") : isRelayActive ? t("重新生成") : t("生成随机加密中转码")}</button>
+                <button id="sync-lan-start-btn" class="btn primary${modal.lanShareBusy ? " is-sync-busy" : ""}" type="button" ${busyAny ? "disabled" : ""}>${modal.lanShareBusy ? `${syncBtnSpin}${t("上传密文中...")}` : isRelayActive ? t("重新生成") : t("生成随机加密中转码")}</button>
               </div>
             `
                 : `
               <div class="modal-hint">${tHtml("默认仅通过本地局域网点对点直连（3 分钟或最多 3 次拉取后自动关闭）。")}</div>
               <div class="sync-inline-row">
                 <input id="sync-lan-share-pass" class="modal-input" maxlength="64" placeholder="${tHtml("同步口令（留空自动生成 6 位数字 PIN）")}" value="${escapeHtml(modal.lanSharePassDraft)}" autocomplete="off" spellcheck="false" ${busyAny ? "disabled" : ""} />
-                <button id="sync-lan-start-btn" class="btn primary" type="button" ${busyAny ? "disabled" : ""}>${modal.lanShareBusy ? t("开启中...") : shareInfo && !isRelayActive ? t("重新开启") : t("开启共享")}</button>
+                <button id="sync-lan-start-btn" class="btn primary${modal.lanShareBusy ? " is-sync-busy" : ""}" type="button" ${busyAny ? "disabled" : ""}>${modal.lanShareBusy ? `${syncBtnSpin}${t("开启中...")}` : shareInfo && !isRelayActive ? t("重新开启") : t("开启共享")}</button>
               </div>
             `
             }
@@ -12156,7 +12814,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             <input id="sync-lan-pull-addr" class="modal-input" maxlength="512" placeholder="${tHtml("输入局域网地址或粘贴 maam-sync:// 同步串（支持局域网与中转码）")}" value="${escapeHtml(modal.lanPullAddrDraft)}" autocomplete="off" spellcheck="false" ${busyAny ? "disabled" : ""} />
             <div class="sync-inline-row">
               <input id="sync-lan-pull-pass" class="modal-input" maxlength="128" placeholder="${tHtml("口令或二维码自动填入的端到端密钥片段")}" value="${escapeHtml(modal.lanPullPassDraft)}" autocomplete="off" spellcheck="false" ${busyAny ? "disabled" : ""} />
-              <button id="sync-lan-pull-btn" class="btn primary" type="button" ${busyAny ? "disabled" : ""}>${modal.lanPullBusy ? t("拉取中...") : t("拉取并合并")}</button>
+              <button id="sync-lan-pull-btn" class="btn primary${modal.lanPullBusy ? " is-sync-busy" : ""}" type="button" ${busyAny ? "disabled" : ""}>${modal.lanPullBusy ? `${syncBtnSpin}${t("拉取中...")}` : t("拉取并合并")}</button>
             </div>
           </div>
         `
@@ -12255,9 +12913,9 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                 linkedToOfficial && hasPassphrase
                   ? `
                 <div class="sync-ops-row">
-                  <button id="sync-sh-pull-events-btn" class="btn primary" type="button" ${busyAny ? "disabled" : ""}>${modal.selfHostedPullEventsBusy ? t("同步中...") : t("立即同步")}</button>
-                  <button id="sync-webdav-push-btn" class="btn" type="button" ${busyAny ? "disabled" : ""}>${modal.webdavPushBusy ? t("上传中...") : t("上传快照")}</button>
-                  <button id="sync-webdav-pull-btn" class="btn" type="button" ${busyAny ? "disabled" : ""}>${modal.webdavPullBusy ? t("拉取中...") : t("拉取全量快照")}</button>
+                  <button id="sync-sh-pull-events-btn" class="btn primary${modal.selfHostedPullEventsBusy ? " is-sync-busy" : ""}" type="button" ${busyAny ? "disabled" : ""}>${modal.selfHostedPullEventsBusy ? `${syncBtnSpin}${t("同步中...")}` : t("立即同步")}</button>
+                  <button id="sync-webdav-push-btn" class="btn${modal.webdavPushBusy ? " is-sync-busy" : ""}" type="button" ${busyAny ? "disabled" : ""}>${modal.webdavPushBusy ? `${syncBtnSpin}${t("上传中...")}` : t("上传快照")}</button>
+                  <button id="sync-webdav-pull-btn" class="btn${modal.webdavPullBusy ? " is-sync-busy" : ""}" type="button" ${busyAny ? "disabled" : ""}>${modal.webdavPullBusy ? `${syncBtnSpin}${t("拉取中...")}` : t("拉取全量快照")}</button>
                 </div>
               `
                   : ""
@@ -12277,7 +12935,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             </label>
             <div class="sync-inline-row">
               ${renderPwFieldHtml("sync-webdav-sync-pass", t("设置端到端加密口令（至少 4 位，本机加密不传服务端）"), modal.webdavSyncPassDraft, { maxlength: 128, disabled: busyAny })}
-              <button id="sync-webdav-auto-save-btn" class="btn primary" type="button" ${busyAny ? "disabled" : ""}>${modal.webdavAutoSaving ? t("保存中...") : syncActive ? t("保存设置") : t("开启官方同步")}</button>
+              <button id="sync-webdav-auto-save-btn" class="btn primary${modal.webdavAutoSaving ? " is-sync-busy" : ""}" type="button" ${busyAny ? "disabled" : ""}>${modal.webdavAutoSaving ? `${syncBtnSpin}${t("保存中...")}` : syncActive ? t("保存设置") : t("开启官方同步")}</button>
             </div>
             ${renderSyncE2eeWarnHtml()}
             ${linkedToOfficial ? renderSyncResetE2eeHtml(modal, busyAny) : ""}
@@ -12340,9 +12998,9 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               <div class="modal-hint" data-sync-err ${shStatus?.lastError ? "" : 'style="display:none"'}>${shStatus?.lastError ? escapeHtml(tBackend(shStatus.lastError)) : ""}</div>
               <div class="modal-hint" data-sync-last ${state.settings.webdav?.lastSyncStatus ? "" : 'style="display:none"'}>${state.settings.webdav?.lastSyncStatus ? tHtml("最近同步：{0}{1}", escapeHtml(tBackend(state.settings.webdav.lastSyncStatus)), state.settings.webdav.lastSyncAtMs ? ` (${escapeHtml(formatLocalDateTime(state.settings.webdav.lastSyncAtMs))})` : "") : ""}</div>
               <div class="sync-ops-row">
-                <button id="sync-sh-pull-events-btn" class="btn primary" type="button" ${busyAny ? "disabled" : ""}>${modal.selfHostedPullEventsBusy ? t("同步中...") : t("立即同步")}</button>
-                <button id="sync-webdav-push-btn" class="btn" type="button" ${busyAny ? "disabled" : ""}>${modal.webdavPushBusy ? t("上传中...") : t("上传快照")}</button>
-                <button id="sync-webdav-pull-btn" class="btn" type="button" ${busyAny ? "disabled" : ""}>${modal.webdavPullBusy ? t("拉取中...") : t("拉取全量快照")}</button>
+                <button id="sync-sh-pull-events-btn" class="btn primary${modal.selfHostedPullEventsBusy ? " is-sync-busy" : ""}" type="button" ${busyAny ? "disabled" : ""}>${modal.selfHostedPullEventsBusy ? `${syncBtnSpin}${t("同步中...")}` : t("立即同步")}</button>
+                <button id="sync-webdav-push-btn" class="btn${modal.webdavPushBusy ? " is-sync-busy" : ""}" type="button" ${busyAny ? "disabled" : ""}>${modal.webdavPushBusy ? `${syncBtnSpin}${t("上传中...")}` : t("上传快照")}</button>
+                <button id="sync-webdav-pull-btn" class="btn${modal.webdavPullBusy ? " is-sync-busy" : ""}" type="button" ${busyAny ? "disabled" : ""}>${modal.webdavPullBusy ? `${syncBtnSpin}${t("拉取中...")}` : t("拉取全量快照")}</button>
                 <button id="sync-sh-devices-btn" class="btn" type="button" ${busyAny ? "disabled" : ""}>${modal.selfHostedDevicesBusy ? t("加载中...") : t("已登录设备")}</button>
                 <button id="sync-sh-logout-btn" class="btn danger" type="button" ${busyAny ? "disabled" : ""}>${modal.selfHostedLogoutBusy ? t("退出中...") : t("退出账号")}</button>
               </div>
@@ -12422,8 +13080,8 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             ${renderPwFieldHtml("sync-webdav-sync-pass", t("设置/输入端到端加密口令（至少 4 位，两端需一致）"), modal.webdavSyncPassDraft, { maxlength: 128, disabled: busyAny })}
             ${renderSyncE2eeWarnHtml()}
             <div class="sync-ops-row">
-              <button id="sync-webdav-push-btn" class="btn primary" type="button" ${busyAny ? "disabled" : ""}>${modal.webdavPushBusy ? t("加密上传中...") : t("加密上传到云端")}</button>
-              <button id="sync-webdav-pull-btn" class="btn" type="button" ${busyAny ? "disabled" : ""}>${modal.webdavPullBusy ? t("拉取解密中...") : t("从云端拉取并合并")}</button>
+              <button id="sync-webdav-push-btn" class="btn primary${modal.webdavPushBusy ? " is-sync-busy" : ""}" type="button" ${busyAny ? "disabled" : ""}>${modal.webdavPushBusy ? `${syncBtnSpin}${t("加密上传中...")}` : t("加密上传到云端")}</button>
+              <button id="sync-webdav-pull-btn" class="btn${modal.webdavPullBusy ? " is-sync-busy" : ""}" type="button" ${busyAny ? "disabled" : ""}>${modal.webdavPullBusy ? `${syncBtnSpin}${t("拉取解密中...")}` : t("从云端拉取并合并")}</button>
             </div>
             ${modal.error ? `<div class="update-error-box" role="alert">${escapeHtml(tBackend(modal.error))}</div>` : ""}
             ${summary ? `<div class="modal-hint">${tHtml("同步成功：新增 {0} 个账号，更新 {1} 个账号，写入 {2} 个登录态", summary.addedAccounts, summary.updatedAccounts, summary.importedCookieAccounts)}</div>` : ""}
@@ -12484,7 +13142,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             <div class="modal-hint">${tHtml("AES-256-GCM 端到端加密包含所有账号、时区、群聊与 Cookie 登录态（代理配置按上方开关决定）。")}</div>
             <div class="sync-inline-row">
               ${renderPwFieldHtml("sync-file-export-pass", t("设置加密口令（至少 4 位）"), modal.fileExportPassDraft, { maxlength: 128, disabled: busyAny })}
-              <button id="sync-file-export-btn" class="btn primary" type="button" ${busyAny ? "disabled" : ""}>${modal.fileExportBusy ? t("导出中...") : t("导出备份")}</button>
+              <button id="sync-file-export-btn" class="btn primary${modal.fileExportBusy ? " is-sync-busy" : ""}" type="button" ${busyAny ? "disabled" : ""}>${modal.fileExportBusy ? `${syncBtnSpin}${t("导出中...")}` : t("导出备份")}</button>
             </div>
             ${renderSyncE2eeWarnHtml()}
             ${
@@ -12507,7 +13165,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             <textarea id="sync-file-import-json" class="modal-textarea compact-cookie-textarea" rows="3" placeholder="${modal.fileImportFileName && modal.fileImportJsonDraft.length > 262144 ? tHtml("已从文件载入大体积备份，直接输入口令点击「解密并导入」即可") : tHtml("或直接在此粘贴 .maam 加密备份全文")}" spellcheck="false" ${busyAny ? "disabled" : ""}>${modal.fileImportFileName && modal.fileImportJsonDraft.length > 262144 ? "" : escapeHtml(modal.fileImportJsonDraft)}</textarea>
             <div class="sync-inline-row">
               <input id="sync-file-import-pass" class="modal-input" type="password" maxlength="128" placeholder="${tHtml("输入备份时的解密口令")}" value="${escapeHtml(modal.fileImportPassDraft)}" autocomplete="off" ${busyAny ? "disabled" : ""} />
-              <button id="sync-file-import-btn" class="btn primary" type="button" ${busyAny ? "disabled" : ""}>${modal.fileImportBusy ? t("导入中...") : t("解密并导入")}</button>
+              <button id="sync-file-import-btn" class="btn primary${modal.fileImportBusy ? " is-sync-busy" : ""}" type="button" ${busyAny ? "disabled" : ""}>${modal.fileImportBusy ? `${syncBtnSpin}${t("导入中...")}` : t("解密并导入")}</button>
             </div>
           </div>
         `;
@@ -12523,6 +13181,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             <button id="sync-tab-webdav" class="sync-tab-btn ${modal.tab === "webdav" ? "active" : ""}" type="button" ${busyAny ? "disabled" : ""}>${tHtml("云端自动同步")}</button>
             <button id="sync-tab-file" class="sync-tab-btn ${modal.tab === "file" ? "active" : ""}" type="button" ${busyAny ? "disabled" : ""}>${tHtml("加密备份文件")}</button>
           </div>
+          ${syncLiveBannerHtml}
           <label class="sync-relay-toggle">
             <input id="sync-full-config-toggle" type="checkbox" ${modal.includeFullConfig ? "checked" : ""} ${busyAny ? "disabled" : ""} />
             <span>${tHtml("一键全量备份 / 恢复（总开关：Cookie 登录态 + 内置大脑 + MCP + 网关 / IM + 代理池 + 应用设置）")}</span>
@@ -12767,6 +13426,11 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
         <span class="setting-label">${tHtml("启用协议直连加速（Hark / Muse / Cue / 小豆，失败自动回退 WebView）")}</span>
         <input id="modal-protocol-transport-checkbox" class="setting-checkbox" type="checkbox" ${modal.enableProtocolTransport ? "checked" : ""} ${saving ? "disabled" : ""} />
       </label>
+      <label class="setting-row" for="modal-muse-direct-include-history-checkbox">
+        <span class="setting-label">${tHtml("Muse 单聊发送时拼接本地近期上下文（不开启则原样发送，使用 Muse 服务端记忆）")}</span>
+        <input id="modal-muse-direct-include-history-checkbox" class="setting-checkbox" type="checkbox" ${modal.museDirectIncludeHistory ? "checked" : ""} ${saving ? "disabled" : ""} />
+      </label>
+      <div class="modal-hint">${tHtml("关闭后，通过单聊或 MCP 发送给 Muse 的消息将原样直发，不再附加前 6 条本地历史拼接模板；MCP 调用也可单独传 include_history 覆盖。")}</div>
       <label class="setting-row" for="modal-muse-video-autoswitch-checkbox">
         <span class="setting-label">${tHtml("Muse 视频达上限时自动切号重发")}</span>
         <input id="modal-muse-video-autoswitch-checkbox" class="setting-checkbox" type="checkbox" ${modal.museVideoAutoSwitchEnabled ? "checked" : ""} ${saving ? "disabled" : ""} />
@@ -13056,15 +13720,6 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
         </div>
       </div>
       ` : ""}
-      ${state.officialServerUrl?.trim() ? `
-      <div class="setting-field">
-        <label class="setting-row" for="modal-telemetry-enabled-checkbox">
-          <span class="setting-label">${tHtml("可选使用统计（默认关闭，帮助改进常用功能与稳定性）")}</span>
-          <input id="modal-telemetry-enabled-checkbox" class="setting-checkbox" type="checkbox" ${modal.telemetryEnabled ? "checked" : ""} ${saving ? "disabled" : ""} />
-        </label>
-        <div class="modal-hint">${tHtml("默认关闭。开启后仅上报版本号、平台与功能使用计数，使用临时匿名标识且不携带云账号 Token；不包含账号、Cookie、聊天记录、提示词或代理地址，取消勾选后立即停止。")}</div>
-      </div>
-      ` : ""}
       <div class="setting-field">
         <div class="setting-field-head">
           <span class="modal-desc">${tHtml("一键收集并上报脱敏日志")}</span>
@@ -13099,6 +13754,18 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             : ""
         }
       </div>
+      ${state.officialServerUrl?.trim() ? `
+      <details class="setting-field" style="padding-top:6px;">
+        <summary style="cursor:pointer; font-size:12px; color:var(--text-muted); user-select:none; list-style:none;">${tHtml("隐私与统计选项")}</summary>
+        <div style="margin-top:8px;">
+          <label class="setting-row" for="modal-telemetry-enabled-checkbox">
+            <span class="setting-label">${tHtml("可选使用统计（默认开启，可随时关闭，帮助改进常用功能与稳定性）")}</span>
+            <input id="modal-telemetry-enabled-checkbox" class="setting-checkbox" type="checkbox" ${modal.telemetryEnabled ? "checked" : ""} ${saving ? "disabled" : ""} />
+          </label>
+          <div class="modal-hint">${tHtml("默认开启。仅上报版本号、平台与功能使用计数，使用临时匿名标识且不携带云账号 Token；不包含账号、Cookie、聊天记录、提示词或代理地址，取消勾选后立即停止。")}</div>
+        </div>
+      </details>
+      ` : ""}
     `;
 
     const appearanceTabHtml = `
@@ -13161,13 +13828,18 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             })()}
           </div>
         </div>
+        ${(() => {
+          const blurDisabled = state.platform === "windows" || appearanceConfig.performanceMode;
+          return `
         <div class="notify-sound-row">
           <span class="notify-sound-label">${tHtml("毛玻璃模糊强度")}</span>
           <div class="notify-sound-controls">
-            <input id="appearance-blur-slider" class="notify-volume-slider" type="range" min="0" max="60" step="2" value="${appearanceConfig.glassBlurPx}" />
+            <input id="appearance-blur-slider" class="notify-volume-slider" type="range" min="0" max="60" step="2" value="${appearanceConfig.glassBlurPx}" ${blurDisabled ? "disabled" : ""} />
             <span id="appearance-blur-val" class="notify-volume-pct">${appearanceConfig.glassBlurPx}px</span>
           </div>
         </div>
+        ${blurDisabled ? `<div class="modal-hint" style="margin-top:-2px">${tHtml("Windows 与性能模式已自动关闭毛玻璃模糊以保证流畅")}</div>` : ""}`;
+        })()}
       </div>
       ${!isMobile && findRawSplitExtensionTab() ? `
       <div class="appearance-section">
@@ -13865,19 +14537,53 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       ? selectedPool.proxies.some((p) => /\{session\}|%7bsession%7d/i.test(p))
       : /\{session\}|%7bsession%7d/i.test(modal.proxyDraft);
     const poolNodeOptions = selectedPool ? buildPoolNodeOptions(selectedPool) : [];
-    const poolNodeUsage = new Map<string, number>();
-    if (selectedPool && !selectedPool.dynamicRotating) {
-      for (const a of state.accounts) {
-        if (a.proxyPoolId === selectedPool.id && a.proxyPoolNodeId) {
-          poolNodeUsage.set(
-            a.proxyPoolNodeId,
-            (poolNodeUsage.get(a.proxyPoolNodeId) ?? 0) + 1
-          );
+    const poolNodeUsage =
+      selectedPool && !selectedPool.dynamicRotating
+        ? buildPoolNodeUsageMap(state.accounts, selectedPool.id)
+        : new Map<string, number>();
+    const canBatchBalance =
+      isBatch && Boolean(selectedPool && !selectedPool.dynamicRotating && poolNodeOptions.length >= 2);
+    const isBatchBalancedSelected =
+      canBatchBalance && accountModal.proxyPoolNodeIdDraft === BATCH_BALANCED_NODE_ID;
+    let balancedPreviewText = "";
+    if (isBatchBalancedSelected && selectedPool) {
+      const nodeCount = poolNodeOptions.length;
+      if (batchItems.length === 0) {
+        balancedPreviewText = t(
+          "请先粘贴批量 Cookie 或选择文件以预览各节点均分结果（按负载最少优先固定分配）"
+        );
+      } else {
+        const simUsage = new Map(poolNodeUsage);
+        for (let i = 0; i < batchItems.length; i++) {
+          const picked = pickLeastLoadedPoolNodeId(poolNodeOptions, simUsage);
+          if (picked) simUsage.set(picked, (simUsage.get(picked) ?? 0) + 1);
         }
+        const counts = poolNodeOptions.map((o) => simUsage.get(o.id) ?? 0);
+        const minC = Math.min(...counts);
+        const maxC = Math.max(...counts);
+        balancedPreviewText =
+          minC === maxC
+            ? t(
+                "本次 {0} 个账号将按负载最少优先固定分配到池内 {1} 个节点（导入后每节点约 {2} 个账号，避免同 IP 扎堆）",
+                batchItems.length,
+                nodeCount,
+                minC
+              )
+            : t(
+                "本次 {0} 个账号将按负载最少优先固定分配到池内 {1} 个节点（导入后每节点约 {2}~{3} 个账号，避免同 IP 扎堆）",
+                batchItems.length,
+                nodeCount,
+                minC,
+                maxC
+              );
       }
     }
     const showAccountAutoAssignWarn =
-      Boolean(selectedPool && !selectedPool.dynamicRotating && !accountModal.proxyPoolNodeIdDraft);
+      Boolean(
+        selectedPool &&
+          !selectedPool.dynamicRotating &&
+          !accountModal.proxyPoolNodeIdDraft
+      );
     return `
       <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
         <div class="modal-card">
@@ -13908,9 +14614,14 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             ${
               selectedPool
                 ? `
-                  <label class="modal-desc" for="modal-proxy-pool-node-select">${tHtml("池内指定节点（推荐手动固定，多号可共用）")}</label>
+                  <label class="modal-desc" for="modal-proxy-pool-node-select">${tHtml(isBatch ? "池内节点分配（推荐智能均分，避免多号扎堆同 IP）" : "池内指定节点（推荐手动固定，多号可共用）")}</label>
                   <div class="proxy-input-row">
                     <select id="modal-proxy-pool-node-select" class="modal-input modal-select" ${saving || proxyTesting ? "disabled" : ""}>
+                      ${
+                        canBatchBalance
+                          ? `<option value="${BATCH_BALANCED_NODE_ID}" ${accountModal.proxyPoolNodeIdDraft === BATCH_BALANCED_NODE_ID ? "selected" : ""}>${tHtml("✨ 智能均分池内节点（按当前负载最少优先固定分配，共 {0} 个节点）", poolNodeOptions.length)}</option>`
+                          : ""
+                      }
                       ${poolNodeOptions
                         .map((opt) => {
                           const cnt = poolNodeUsage.get(opt.id) ?? 0;
@@ -13923,6 +14634,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                     ${!creating && hasSessionTemplate ? `<button id="proxy-rotate-session-btn" class="btn mini-test-btn" type="button" ${saving || proxyTesting || proxyRotating ? "disabled" : ""}>${proxyRotating ? t("切换中...") : t("换 IP")}</button>` : ""}
                     <button id="proxy-test-btn" class="btn mini-test-btn" type="button" ${saving || proxyTesting || proxyRotating ? "disabled" : ""}>${proxyTesting ? t("探测中...") : t("测速查IP")}</button>
                   </div>
+                  ${isBatchBalancedSelected && balancedPreviewText ? `<div class="pool-balanced-hint">${escapeHtml(balancedPreviewText)}</div>` : ""}
                   ${showAccountAutoAssignWarn ? `<div class="pool-warn-hint">${tHtml("不建议自动分配，请手动固定节点以防节点变动导致 IP 漂移")}</div>` : ""}
                 `
                 : `
@@ -13967,13 +14679,35 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                             ? `<div class="modal-hint">${tHtml("直连落地代理服务器，不经本机系统代理或前置线路中转。")}</div>`
                             : /^\s*socks5h?:\/\//i.test(modal.proxyDraft || "")
                               ? `<div class="modal-hint">${tHtml("SOCKS5 模式默认先经系统代理连接 SOCKS5 服务器，最终出口 IP 为 SOCKS5 配置；无需系统代理可选择「无」。")}</div>`
-                              : ""
+                              : /^\s*https?:\/\//i.test(modal.proxyDraft || "")
+                                ? `<div class="modal-hint">${tHtml("启用系统代理时将先经系统代理连接落地代理服务器，最终出口 IP 为落地配置；无需系统代理可选择「无」。")}</div>`
+                                : ""
                       }
                     `;
                   })()}
                 `
             }
-            ${testRes ? `<div id="proxy-test-result" class="proxy-test-box ${testRes.ok ? "ok" : "err"}">${escapeHtml(testRes.message)}</div>` : ""}
+            ${(() => {
+              if (!proxyTesting && !testRes && !modal.proxyTestStage) return "";
+              const stageState: ProxyTestStageState = modal.proxyTestStage ?? {
+                testing: Boolean(proxyTesting),
+                stage: testRes ? "done" : "landing",
+                hasRelay: Boolean(testRes?.relayLabel),
+                relayLabel: testRes?.relayLabel,
+                relayIp: testRes?.relayIp,
+                relayLocation: testRes?.relayLocation,
+                landingLabel: testRes?.landingLabel,
+                targetHost: testRes?.targetHost,
+                targetLabel: localizeProviderShortName(targetProvider) || testRes?.targetHost,
+                latencyMs: testRes?.latencyMs,
+                exitIp: testRes?.exitIp,
+                exitLocation: testRes?.exitLocation,
+                exitPurity: testRes?.exitPurity ?? null,
+                ok: testRes?.ok,
+                message: testRes?.message,
+              };
+              return `<div id="proxy-hop-trace-host">${renderProxyHopTraceHtml(stageState, getLanguage() === "en")}</div>`;
+            })()}
             <div class="modal-hint">${
               selectedPool
                 ? tHtml("固定节点后该账号优先走所选节点；若全部池节点挂掉则拦截直连。点击「测速查IP」可实时验证命中节点与出口 IP。")
@@ -15057,15 +15791,38 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     const visibleSubNodes = ppModal.subNodes.filter((n) => matchesSubFilter(n.name));
     const enabledSubCount = ppModal.subNodes.filter((n) => n.enabled).length;
     const hasSubLatencies = Object.keys(ppModal.subTestMap ?? {}).length > 0;
+    const isEnglishUi = getLanguage() === "en";
+    const latencyBarPct = (ms: number): number => {
+      if (!Number.isFinite(ms) || ms <= 0) return 18;
+      if (ms <= 80) return 100;
+      if (ms >= 1500) return 18;
+      return Math.round(100 - ((ms - 80) / (1500 - 80)) * 82);
+    };
+    const renderGeoTag = (raw: string): string => {
+      if (/[\u{1F1E6}-\u{1F1FF}]{2}/u.test(raw)) return "";
+      const geo = parseProxyGeo(raw, isEnglishUi);
+      if (!geo) return "";
+      return `<span class="pool-geo-tag" title="${escapeHtml(geo.shortLabel)}">${geo.flag}</span>`;
+    };
+    let fastestSubId = "";
+    let fastestSubMs = Infinity;
+    for (const n of ppModal.subNodes) {
+      const r = ppModal.subTestMap?.[n.id];
+      if (r?.ok && r.latencyMs > 0 && r.latencyMs < fastestSubMs) {
+        fastestSubMs = r.latencyMs;
+        fastestSubId = n.id;
+      }
+    }
     const renderSubLatency = (n: SubscriptionNode) => {
-      if (testing && n.enabled) {
+      const result = ppModal.subTestMap?.[n.id];
+      if (testing && n.enabled && !result) {
         return `<span class="pool-sub-latency pending">${tHtml("测速中")}</span>`;
       }
-      const result = ppModal.subTestMap?.[n.id];
       if (!result) return "";
       if (result.ok) {
         const cls = result.latencyMs < 300 ? "fast" : result.latencyMs <= 1000 ? "medium" : "slow";
-        return `<span class="pool-sub-latency ${cls}" title="${escapeHtml(result.message || `${result.latencyMs}ms`)}">${result.latencyMs}ms</span>`;
+        const pct = latencyBarPct(result.latencyMs);
+        return `<span class="pool-latency-cell"><span class="pool-latency-bar"><i class="${cls}" style="width:${pct}%"></i></span><span class="pool-sub-latency ${cls}" title="${escapeHtml(result.message || `${result.latencyMs}ms`)}">${result.latencyMs}ms</span></span>`;
       }
       const shortErr = /403|451|受限|封锁|拦截/.test(result.message)
         ? t("受限")
@@ -15096,6 +15853,68 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           })),
         ]
       : [];
+    const relaySummaryLabel = ppModal.relayEnabledDraft
+      ? (() => {
+          if (relayPool) {
+            const matched = ppModal.relayNodeIdDraft
+              ? relayPoolNodeOpts.find((o) => o.id === ppModal.relayNodeIdDraft)
+              : null;
+            return matched ? matched.label : relayPool.name;
+          }
+          const raw = (ppModal.relayManualUrlDraft || "").trim();
+          const hashIdx = raw.indexOf("#");
+          if (hashIdx >= 0 && hashIdx < raw.length - 1) {
+            try {
+              return decodeURIComponent(raw.slice(hashIdx + 1));
+            } catch {
+              return raw.slice(hashIdx + 1);
+            }
+          }
+          const atIdx = raw.lastIndexOf("@");
+          return atIdx >= 0 ? raw.slice(atIdx + 1) : raw;
+        })()
+      : "";
+    const renderPoolTelemetryHtml = (): string => {
+      const hasManualRes = Boolean(ppModal.testResults && ppModal.testResults.length > 0);
+      if (!testing && !hasSubLatencies && !hasManualRes) return "";
+      const items: PoolTelemetryItem[] =
+        activeTab === "sub"
+          ? ppModal.subNodes
+              .filter((n) => n.enabled || Boolean(ppModal.subTestMap?.[n.id]))
+              .map((n) => {
+                const r = ppModal.subTestMap?.[n.id];
+                return {
+                  id: n.id,
+                  label: n.name,
+                  ok: r?.ok,
+                  latencyMs: r?.latencyMs,
+                  message: r?.message,
+                  pending: testing && n.enabled && !r,
+                };
+              })
+          : (ppModal.testResults ?? []).map((r, idx) => ({
+              id: r.nodeId || `manual-${idx}`,
+              label: r.proxy,
+              ok: r.ok,
+              latencyMs: r.latencyMs,
+              message: r.message,
+            }));
+      const total =
+        ppModal.poolTestProgress && ppModal.poolTestProgress.total > 0
+          ? ppModal.poolTestProgress.total
+          : items.length;
+      const completed = ppModal.poolTestProgress?.completed ?? items.filter((i) => typeof i.ok === "boolean").length;
+      return renderPoolTelemetryStripHtml({
+        testing,
+        total,
+        completed,
+        hasRelay: Boolean(ppModal.relayEnabledDraft),
+        relayLabel: relaySummaryLabel,
+        items,
+        activeGeoFilter: activeTab === "sub" ? ppModal.subFilterDraft : "",
+        english: isEnglishUi,
+      });
+    };
     const relayBusy = Boolean(ppModal.relaySaving);
 
     return `
@@ -15107,66 +15926,73 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           </div>
           ${
             isDesktop
-              ? `
-                <div class="relay-proxy-card">
+              ? (() => {
+                  const relayOpen = Boolean(ppModal.relayEnabledDraft);
+                  const relayWasEnabled = Boolean(state.settings.relayProxy?.enabled);
+                  const showRelaySave = relayOpen || relayWasEnabled || Boolean(ppModal.relayError || ppModal.relaySavedMsg);
+                  return `
+                <div class="relay-proxy-card${relayOpen ? "" : " is-collapsed"}">
                   <div class="relay-proxy-head">
                     <label class="relay-proxy-title-row">
-                      <input id="relay-enabled-checkbox" type="checkbox" ${ppModal.relayEnabledDraft ? "checked" : ""} ${relayBusy ? "disabled" : ""} />
-                      <span>${tHtml("全局前置线路代理（二级中转，免开本机系统代理）")}</span>
+                      <input id="relay-enabled-checkbox" type="checkbox" ${relayOpen ? "checked" : ""} ${relayBusy ? "disabled" : ""} />
+                      <span>${tHtml("全局前置线路代理")}</span>
+                      ${!relayOpen ? `<span class="relay-proxy-sub">${tHtml("仅用于账号独立落地 IP 二级中转，普通订阅池无需开启")}</span>` : ""}
                     </label>
-                    <button id="relay-save-btn" class="btn mini-test-btn" type="button" ${relayBusy ? "disabled" : ""}>${relayBusy ? t("保存中...") : t("保存前置线路")}</button>
+                    ${showRelaySave ? `<button id="relay-save-btn" class="btn mini-test-btn" type="button" ${relayBusy ? "disabled" : ""}>${relayBusy ? t("保存中...") : t("保存前置线路")}</button>` : ""}
                   </div>
-                  <div class="relay-proxy-grid">
-                    <div>
-                      <label class="modal-desc" for="relay-pool-select">${tHtml("选择中转代理池或手填节点")}</label>
-                      <select id="relay-pool-select" class="modal-input modal-select" ${relayBusy ? "disabled" : ""}>
-                        <option value="" ${!relayPool ? "selected" : ""}>${tHtml("手填节点地址")}</option>
-                        ${pools
-                          .map(
-                            (p) =>
-                              `<option value="${escapeHtml(p.id)}" ${ppModal.relayPoolIdDraft === p.id ? "selected" : ""}>${tHtml("代理池 · {0}", escapeHtml(p.name))}</option>`
-                          )
-                          .join("")}
-                      </select>
-                    </div>
-                    ${
-                      relayPool
-                        ? `
+                  ${
+                    relayOpen
+                      ? `
+                        <div class="relay-proxy-grid">
                           <div>
-                            <label class="modal-desc" for="relay-node-select">${tHtml("前置池内节点（可选）")}</label>
-                            <select id="relay-node-select" class="modal-input modal-select" ${relayBusy ? "disabled" : ""}>
-                              <option value="" ${!ppModal.relayNodeIdDraft ? "selected" : ""}>${tHtml("自动选择池内首个可用节点")}</option>
-                              ${relayPoolNodeOpts
+                            <label class="modal-desc" for="relay-pool-select">${tHtml("选择中转代理池或手填节点")}</label>
+                            <select id="relay-pool-select" class="modal-input modal-select" ${relayBusy ? "disabled" : ""}>
+                              <option value="" ${!relayPool ? "selected" : ""}>${tHtml("手填节点地址")}</option>
+                              ${pools
                                 .map(
-                                  (opt) =>
-                                    `<option value="${escapeHtml(opt.id)}" ${ppModal.relayNodeIdDraft === opt.id ? "selected" : ""}>${escapeHtml(opt.label)}</option>`
+                                  (p) =>
+                                    `<option value="${escapeHtml(p.id)}" ${ppModal.relayPoolIdDraft === p.id ? "selected" : ""}>${tHtml("代理池 · {0}", escapeHtml(p.name))}</option>`
                                 )
                                 .join("")}
                             </select>
                           </div>
-                        `
-                        : `
-                          <div>
-                            <label class="modal-desc" for="relay-manual-url-input">${tHtml("手填节点地址")}</label>
-                            <input id="relay-manual-url-input" class="modal-input" maxlength="2048" placeholder="http:// / https:// / socks5:// / vless:// / vmess:// / ss:// / trojan:// / hy2://..." value="${escapeHtml(ppModal.relayManualUrlDraft)}" autocomplete="off" spellcheck="false" ${relayBusy ? "disabled" : ""} />
-                          </div>
-                        `
-                    }
-                  </div>
-                  ${state.platform === "ios"
-                    ? `<div class="modal-hint">${tHtml("iOS 沙盒不支持绕过第三方系统 VPN，请在系统代理软件中将叠号设为分流直连。")}</div>`
-                    : `<label class="pool-bypass-tun-row" style="margin-top:0">
-                    <input id="relay-bypass-tun-checkbox" type="checkbox" ${ppModal.relayBypassTunDraft ? "checked" : ""} ${relayBusy ? "disabled" : ""} />
-                    <span>${tHtml("绕过系统 TUN 直连节点（避免与小火箭/Clash 双层代理）")}</span>
-                  </label>`}
-                  <label class="pool-bypass-tun-row" style="margin-top:0">
-                    <input id="relay-enable-ipv6-checkbox" type="checkbox" ${ppModal.relayEnableIpv6Draft ? "checked" : ""} ${relayBusy ? "disabled" : ""} />
-                    <span>${tHtml("开启 IPv6 双栈支持（允许节点与 DNS 解析 IPv6）")}</span>
-                  </label>
+                          ${
+                            relayPool
+                              ? `
+                                <div>
+                                  <label class="modal-desc" for="relay-node-select">${tHtml("前置池内节点（可选）")}</label>
+                                  <select id="relay-node-select" class="modal-input modal-select" ${relayBusy ? "disabled" : ""}>
+                                    <option value="" ${!ppModal.relayNodeIdDraft ? "selected" : ""}>${tHtml("自动选择池内首个可用节点")}</option>
+                                    ${relayPoolNodeOpts
+                                      .map(
+                                        (opt) =>
+                                          `<option value="${escapeHtml(opt.id)}" ${ppModal.relayNodeIdDraft === opt.id ? "selected" : ""}>${escapeHtml(opt.label)}</option>`
+                                      )
+                                      .join("")}
+                                  </select>
+                                </div>
+                              `
+                              : `
+                                <div>
+                                  <label class="modal-desc" for="relay-manual-url-input">${tHtml("手填节点地址")}</label>
+                                  <input id="relay-manual-url-input" class="modal-input" maxlength="2048" placeholder="http:// / https:// / socks5:// / vless:// / vmess:// / ss:// / trojan:// / hy2://..." value="${escapeHtml(ppModal.relayManualUrlDraft)}" autocomplete="off" spellcheck="false" ${relayBusy ? "disabled" : ""} />
+                                </div>
+                              `
+                          }
+                        </div>
+                        <label class="pool-bypass-tun-row" style="margin-top:0">
+                          <input id="relay-bypass-tun-checkbox" type="checkbox" ${ppModal.relayBypassTunDraft ? "checked" : ""} ${relayBusy ? "disabled" : ""} />
+                          <span>${tHtml("前置节点绕过系统 TUN（直连中转节点）")}</span>
+                        </label>
+                        ${relayPool ? `<div class="modal-hint" style="margin-top:0">${tHtml("所选中转代理池也会同时遵循其自身的「绕过系统 TUN」设置。")}</div>` : ""}
+                      `
+                      : ""
+                  }
                   ${ppModal.relayError ? `<div class="update-error-box" role="alert">${escapeHtml(tBackend(ppModal.relayError))}</div>` : ""}
                   ${ppModal.relaySavedMsg ? `<div class="relay-proxy-status">${escapeHtml(tBackend(ppModal.relaySavedMsg))}</div>` : ""}
                 </div>
-              `
+              `;
+                })()
               : ""
           }
           ${
@@ -15191,7 +16017,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               <div class="pool-source-box">
                 <div class="pool-source-header">
                   <div class="pool-source-tabs" role="tablist">
-                    <button class="pool-source-tab ${activeTab === "sub" ? "active" : ""}" data-pool-source-tab="sub" type="button" role="tab" aria-selected="${activeTab === "sub"}" ${busyPool ? "disabled" : ""}>${tHtml("订阅节点")} <span>(${enabledSubCount})</span></button>
+                    <button class="pool-source-tab ${activeTab === "sub" ? "active" : ""}" data-pool-source-tab="sub" type="button" role="tab" aria-selected="${activeTab === "sub"}" ${busyPool ? "disabled" : ""}>${tHtml("订阅节点")} <span>(${ppModal.subNodes.length > 0 && enabledSubCount !== ppModal.subNodes.length ? `${enabledSubCount}/${ppModal.subNodes.length}` : enabledSubCount})</span></button>
                     <button class="pool-source-tab ${activeTab === "manual" ? "active" : ""}" data-pool-source-tab="manual" type="button" role="tab" aria-selected="${activeTab === "manual"}" ${busyPool ? "disabled" : ""}>${tHtml("手动节点")} <span id="pool-manual-count">(${manualCount})</span></button>
                   </div>
                   ${renderInlineProxySponsorTabs("proxy_pool")}
@@ -15223,21 +16049,26 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                               <button id="pool-sub-clear-btn" class="mini-link-btn" type="button" ${busyPool ? "disabled" : ""}>${tHtml("清空")}</button>
                               ${hasSubLatencies ? `<button id="pool-sub-keep-ok-btn" class="mini-link-btn" type="button" ${busyPool ? "disabled" : ""}>${tHtml("仅留可用")}</button><button id="pool-sub-sort-btn" class="mini-link-btn" type="button" ${busyPool ? "disabled" : ""}>${tHtml("按延迟")}</button>` : ""}
                             </div>
+                            <div id="pool-telemetry-host">${renderPoolTelemetryHtml()}</div>
                             <div class="pool-sub-list">
                               ${
                                 visibleSubNodes.length === 0
                                   ? `<div class="modal-hint">${tHtml("无匹配「{0}」的节点", escapeHtml(ppModal.subFilterDraft))}</div>`
                                   : visibleSubNodes
-                                      .map(
-                                        (n) => `
-                                      <label class="pool-sub-item ${n.enabled ? "checked" : ""}">
+                                      .map((n) => {
+                                        const isProbing = testing && n.enabled && !ppModal.subTestMap?.[n.id];
+                                        const isChamp = Boolean(fastestSubId && n.id === fastestSubId);
+                                        return `
+                                      <label class="pool-sub-item ${n.enabled ? "checked" : ""}${isProbing ? " is-probing" : ""}${isChamp ? " is-champion" : ""}" data-sub-row-id="${escapeHtml(n.id)}">
                                         <input type="checkbox" data-sub-node-id="${escapeHtml(n.id)}" ${n.enabled ? "checked" : ""} ${busyPool ? "disabled" : ""} />
+                                        ${renderGeoTag(n.name)}
                                         <span class="pool-proto-tag">${escapeHtml(n.protocol.toUpperCase())}</span>
                                         <span class="pool-sub-name" title="${escapeHtml(`${n.server}:${n.port}`)}">${escapeHtml(n.name)}</span>
-                                        ${renderSubLatency(n)}
+                                        <span class="pool-sub-latency-slot">${renderSubLatency(n)}</span>
+                                        ${n.enabled ? `<span class="pool-node-purity-slot">${renderPoolNodePurityControls(n.id, ppModal.poolId, busyPool)}</span>` : ""}
                                       </label>
-                                    `
-                                      )
+                                    `;
+                                      })
                                       .join("")
                               }
                             </div>
@@ -15249,19 +16080,39 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                       <textarea id="pool-proxies-input" class="modal-input pool-textarea" rows="4" placeholder="http://{account}:TOKEN@127.0.0.1:2260&#10;socks5://user:pass@1.2.3.4:1080&#10;vless://uuid@host:443?security=tls#US-01&#10;http://127.0.0.1:17891-17895" spellcheck="false" ${saving ? "disabled" : ""}>${escapeHtml(ppModal.proxiesDraft)}</textarea>
                       <div class="modal-hint">${tHtml("支持 http / https / socks5 及 vless / vmess / ss / trojan / hy2 / tuic / anytls 混填，也支持模板占位符：{0}（粘性会话）、{1}（按连接换 IP）", "<code>{session}</code>", "<code>{rand}</code>")}</div>
                       ${
+                        testing || (ppModal.testResults && ppModal.testResults.length > 0)
+                          ? `<div id="pool-telemetry-host">${renderPoolTelemetryHtml()}</div>`
+                          : ""
+                      }
+                      ${
                         ppModal.testResults && ppModal.testResults.length > 0
                           ? `<div class="pool-test-list">
                               ${ppModal.testResults
-                                .map(
-                                  (r) =>
-                                    `<div class="pool-test-item ${r.ok ? "ok" : "err"}"><span class="pool-test-url">${escapeHtml(r.proxy)}</span><span>${r.ok ? `${r.latencyMs}ms` : escapeHtml(r.message)}</span></div>`
-                                )
+                                .map((r) => {
+                                  const cls = r.latencyMs < 300 ? "fast" : r.latencyMs <= 1000 ? "medium" : "slow";
+                                  const pct = latencyBarPct(r.latencyMs);
+                                  return `<div class="pool-test-item ${r.ok ? "ok" : "err"}">${renderGeoTag(r.proxy)}<span class="pool-test-url">${escapeHtml(r.proxy)}</span>${r.ok ? `<span class="pool-latency-cell"><span class="pool-latency-bar"><i class="${cls}" style="width:${pct}%"></i></span><span class="pool-sub-latency ${cls}">${r.latencyMs}ms</span></span>` : `<span>${escapeHtml(r.message)}</span>`}</div>`;
+                                })
                                 .join("")}
                             </div>`
                           : ""
                       }
                     `
                 }
+              </div>
+              <div class="pool-net-options">
+                ${isDesktop || state.platform === "android" ? `<label class="pool-bypass-tun-row">
+                  <input id="pool-bypass-tun-checkbox" type="checkbox" ${ppModal.bypassTunDraft ? "checked" : ""} ${saving ? "disabled" : ""} />
+                  <span>${tHtml("当前代理池绕过系统 TUN 直连节点（避免与小火箭/Clash 双层代理）")}</span>
+                </label>` : `<div class="modal-hint" style="margin:0">${tHtml("iOS 沙盒不支持绕过第三方系统 VPN，请在系统代理软件中将叠号设为分流直连。")}</div>`}
+                <label class="pool-bypass-tun-row">
+                  <input id="pool-dynamic-rotating-checkbox" type="checkbox" ${ppModal.dynamicRotatingDraft ? "checked" : ""} ${saving ? "disabled" : ""} />
+                  <span>${tHtml("动态轮换模式（按请求/连接自动换 IP，适配住宅动态代理；同代理保活不冲突）")}</span>
+                </label>
+                <label class="pool-bypass-tun-row">
+                  <input id="pool-enable-ipv6-checkbox" type="checkbox" ${ppModal.relayEnableIpv6Draft ? "checked" : ""} ${saving ? "disabled" : ""} />
+                  <span>${tHtml("开启 IPv6 双栈支持（全局生效：作用于所有订阅池与前置线路）")}</span>
+                </label>
               </div>
               ${ppModal.error ? `<div id="modal-error-box" class="update-error-box" role="alert">${escapeHtml(tBackend(ppModal.error))}</div>` : ""}
               <label class="modal-desc" for="pool-timezone-input">${tHtml("联动默认时区（可选）")}</label>
@@ -15272,18 +16123,6 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                     `<button class="preset-chip" data-pool-timezone-preset="${escapeHtml(p.value)}" type="button" ${saving ? "disabled" : ""}>${escapeHtml(t(p.label))}</button>`
                 ).join("")}
               </div>
-              ${isDesktop || state.platform === "android" ? `<label class="pool-bypass-tun-row">
-                <input id="pool-bypass-tun-checkbox" type="checkbox" ${ppModal.bypassTunDraft ? "checked" : ""} ${saving ? "disabled" : ""} />
-                <span>${tHtml("绕过系统 TUN 直连节点（避免与小火箭/Clash 双层代理）")}</span>
-              </label>` : `<div class="modal-hint">${tHtml("iOS 沙盒不支持绕过第三方系统 VPN，请在系统代理软件中将叠号设为分流直连。")}</div>`}
-              ${!isDesktop ? `<label class="pool-bypass-tun-row">
-                <input id="pool-enable-ipv6-checkbox" type="checkbox" ${ppModal.relayEnableIpv6Draft ? "checked" : ""} ${saving ? "disabled" : ""} />
-                <span>${tHtml("开启 IPv6 双栈支持（允许节点与 DNS 解析 IPv6）")}</span>
-              </label>` : ""}
-              <label class="pool-bypass-tun-row">
-                <input id="pool-dynamic-rotating-checkbox" type="checkbox" ${ppModal.dynamicRotatingDraft ? "checked" : ""} ${saving ? "disabled" : ""} />
-                <span>${tHtml("动态轮换模式（按请求/连接自动换 IP，适配住宅动态代理；同代理保活不冲突）")}</span>
-              </label>
             </div>
             <div class="proxy-pool-col">
               <div class="pool-label-row">
@@ -16617,14 +17456,15 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
   if (modal.kind === "announcements") {
     const items = welfareState.announcements?.items ?? [];
     const unclaimed = getUnclaimedWinsCount();
-    const ltRound = welfareState.lottery?.round;
+    const ltOpenEntry = getLotteryRounds(welfareState.lottery).find((e) => e.round.status === "open" && !e.joined);
+    const ltRound = ltOpenEntry?.round ?? null;
     return `
       <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
         <div class="modal-card acc-group-mgr-card">
           <div class="modal-title">${tHtml("公告中心")}</div>
           <div class="acc-group-mgr-body">
             ${
-              unclaimed > 0 || (ltRound && ltRound.status === "open" && !welfareState.lottery?.joined)
+              unclaimed > 0 || ltRound
                 ? `
                   <div class="global-notice-strip is-lottery in-modal">
                     <span class="global-notice-icon">🎁</span>
@@ -16943,6 +17783,7 @@ function renderAccountRowHtml(
         </div>
       </div>
       ${!isLoggedOut && !hasPageError && acc.quotaDetail ? renderQuotaDetailPanel(acc.quotaDetail, alertStatus, extraDepleted) : ""}
+      ${!isLoggedOut && !hasPageError ? renderMuseVideoQuotaCard(acc) : ""}
       ${hasDetail && cookieInfo ? `<div class="cookie-expiry-line ${cookieInfo.tone}" title="${escapeHtml(cookieInfo.tooltip)}"><span class="cookie-expiry-dot"></span><span>${escapeHtml(cookieInfo.shortText)}</span></div>` : ""}
     </div>
   `;
@@ -17193,7 +18034,7 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
                 }
               </span>
             </div>
-            ${renderSidebarQuotaStrip(sidebarQuota)}
+            ${renderSidebarQuotaStrip(acc, sidebarQuota)}
           </div>
           ${canDragMobChatRow(pinned) ? `<button class="mob-drag-handle" data-mob-chat-drag-id="${escapeHtml(id)}" data-mob-chat-pinned="${pinned ? "1" : "0"}" title="${tHtml("长按拖动排序")}" aria-label="${tHtml("长按拖动排序")}" type="button">${ICON_GRIP_SIX}</button>` : ""}
         </div>
@@ -18374,7 +19215,7 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
                     <div class="group-msg-user-col">
                       <div class="group-bubble user">
                         ${userMediaHtml}
-                        ${msg.content.trim() ? `<div class="group-msg-text md-rendered">${renderMessageTextWithMentions(msg.content, [])}</div>` : ""}
+                        ${msg.content.trim() ? `<div class="group-msg-text md-rendered">${renderCachedMessageTextWithMentions(msg, msg.content, [])}</div>` : ""}
                       </div>
                       ${msg.content.trim() || userMedia.length > 0 ? `<div class="chat-msg-actions user">${msg.content.trim() ? `<button class="mini-link-btn" data-copy-direct-msg-id="${escapeHtml(msg.id)}" type="button">${tHtml("复制")}</button><button class="mini-link-btn" data-save-note-direct-id="${escapeHtml(msg.id)}" type="button">${tHtml("存笔记")}</button>` : ""}<button class="mini-link-btn" data-resend-direct-msg-id="${escapeHtml(msg.id)}" type="button" ${cueDirectSending ? "disabled" : ""}>${tHtml("重发")}</button></div>` : ""}
                     </div>
@@ -18408,7 +19249,7 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
               );
               const bodyContent =
                 displayDirectContent.trim() || mediaHtml
-                  ? `${displayDirectContent.trim() ? `<div class="group-msg-text md-rendered">${renderMessageTextWithMentions(displayDirectContent, [])}</div>` : ""}${mediaHtml}`
+                  ? `${displayDirectContent.trim() ? `<div class="group-msg-text md-rendered">${renderCachedMessageTextWithMentions(msg, displayDirectContent, [])}</div>` : ""}${mediaHtml}`
                   : hasNoteActions
                     ? ""
                     : msg.status === "sending"
@@ -18700,6 +19541,7 @@ function renderNativeDirectStageCard(
   const supportsNativeSheet =
     state.platform === "macos" ||
     state.platform === "windows" ||
+    state.platform === "linux" ||
     state.platform === "ios" ||
     state.platform === "android";
   const isAuthed = acc.authState === "authenticated";
@@ -18824,17 +19666,34 @@ function renderNativeDirectStageCard(
           <button id="direct-switch-webview-btn" class="wx-mode-opt" type="button" title="${tHtml("切换为网页隔离模式")}" ${cueStageBusy ? "disabled" : ""}>${tHtml("网页")}</button>
         </div>
       `;
-    const quotaPillHtml =
-      presence.state === "limited"
-        ? `<span class="wx-stage-quota-pill critical">${tHtml("已限额{0}", presence.resetText ? ` · ${escapeHtml(presence.resetText)}` : "")}</span>`
+    const directResetText =
+      formatCompactSidebarReset(acc.quotaDetail?.planSubtext ?? null) ||
+      formatCompactSidebarReset(acc.quotaDetail?.extraSubtext ?? null);
+    const directResetFull = acc.quotaDetail?.planSubtext
+      ? tBackend(acc.quotaDetail.planSubtext)
+      : acc.quotaDetail?.extraSubtext
+        ? tBackend(acc.quotaDetail.extraSubtext)
+        : directResetText;
+    const directQuotaText = cueQuotaLabel
+      ? directResetText && !cueQuotaLabel.includes(directResetText)
+        ? `${cueQuotaLabel} · ${directResetText}`
         : cueQuotaLabel
-          ? `<span class="wx-stage-quota-pill ${presence.state === "low" ? "low" : ""}" title="${escapeHtml(cueQuotaTitle)}">${escapeHtml(cueQuotaLabel)}</span>`
-          : "";
+      : directResetText;
+    const directQuotaTitle = [cueQuotaTitle, directResetFull]
+      .filter((s, idx, arr) => Boolean(s) && arr.indexOf(s) === idx)
+      .join(" · ");
+    const quotaPillHtml =
+      (presence.state === "limited"
+        ? `<span class="wx-stage-quota-pill critical">${tHtml("已限额{0}", presence.resetText || directResetText ? ` · ${escapeHtml(presence.resetText || directResetText)}` : "")}</span>`
+        : directQuotaText
+          ? `<span class="wx-stage-quota-pill ${presence.state === "low" ? "low" : ""}" title="${escapeHtml(directQuotaTitle)}">${escapeHtml(directQuotaText)}</span>`
+          : "") + renderStageVideoPillHtml(acc);
+    const directVideoInfo = computeMuseVideoQuotaInfo(acc);
     const videoCooldownStripHtml =
-      isAccountVideoCooled(acc) && acc.videoQuotaCooldownUntilMs
+      directVideoInfo && directVideoInfo.cooling && directVideoInfo.cooldownUntilMs !== null
         ? `
-          <div class="muse-video-cooldown-strip">
-            <span>${tHtml("当前账号视频额度冷却中（至 {0}）。", escapeHtml(formatVideoCooldownUntil(acc.videoQuotaCooldownUntilMs)))}</span>
+          <div class="muse-video-cooldown-strip" title="${escapeHtml(directVideoInfo.tooltip)}">
+            <span>${tHtml("当前账号视频冷却中 · {0}（剩余 {1}，至 {2}）。", escapeHtml(videoCooldownKindLabel(directVideoInfo.cooldownKind)), escapeHtml(formatVideoCooldownLeft(directVideoInfo.cooldownLeftMs)), escapeHtml(formatVideoCooldownUntil(directVideoInfo.cooldownUntilMs)))}</span>
             <span class="muse-video-cooldown-strip-actions">
               <button class="wx-limit-switch-btn" data-switch-muse-video-origin="${escapeHtml(acc.uuid)}" type="button">${tHtml("切换可用 Muse 号")}</button>
               <button class="wx-limit-switch-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-clear-video-cooldown="${escapeHtml(acc.uuid)}" type="button">${tHtml("解除冷却")}</button>
@@ -19549,7 +20408,18 @@ function scanTextMentions<T extends { alias: string; providerShort?: string; key
   text: string,
   members: T[]
 ): Array<{ start: number; end: number; isAll: boolean; member?: T }> {
-  const tokenEntries: Array<{ token: string; member: T }> = [];
+  if (!text || text.indexOf("@") === -1) {
+    return [];
+  }
+  const tokenEntries: Array<{ token: string; lower: string; member: T }> = [];
+  let maxTokenLen = 12;
+  const pushEntry = (token: string, member: T) => {
+    const lower = token.toLowerCase();
+    tokenEntries.push({ token, lower, member });
+    if (token.length > maxTokenLen) {
+      maxTokenLen = token.length;
+    }
+  };
   for (const m of members) {
     const trimmed = m.alias.trim();
     if (!trimmed) continue;
@@ -19558,54 +20428,60 @@ function scanTextMentions<T extends { alias: string; providerShort?: string; key
       if (m.key) {
         const shortId = m.key.uuid.slice(0, 6);
         if (shortId) {
-          tokenEntries.push({ token: `${trimmed}(${tag}#${shortId})`, member: m });
-          tokenEntries.push({ token: `${trimmed}#${shortId}`, member: m });
+          pushEntry(`${trimmed}(${tag}#${shortId})`, m);
+          pushEntry(`${trimmed}#${shortId}`, m);
         }
       }
-      tokenEntries.push({ token: `${trimmed}(${tag})`, member: m });
-      tokenEntries.push({ token: `${tag}:${trimmed}`, member: m });
+      pushEntry(`${trimmed}(${tag})`, m);
+      pushEntry(`${tag}:${trimmed}`, m);
     }
-    tokenEntries.push({ token: trimmed, member: m });
+    pushEntry(trimmed, m);
+  }
+  for (const kw of ALL_MENTION_KEYWORDS) {
+    if (kw.length > maxTokenLen) maxTokenLen = kw.length;
   }
   tokenEntries.sort((a, b) => b.token.length - a.token.length);
   const hits: Array<{ start: number; end: number; isAll: boolean; member?: T }> = [];
   let i = 0;
   while (i < text.length) {
-    if (text[i] !== "@" || (i > 0 && isAsciiWordChar(text[i - 1]))) {
+    const atIdx = text.indexOf("@", i);
+    if (atIdx === -1) break;
+    i = atIdx;
+    if (i > 0 && isAsciiWordChar(text[i - 1])) {
       i += 1;
       continue;
     }
-    const rest = text.slice(i + 1);
-    const openChar = rest[0];
+    const nextStart = i + 1;
+    const openChar = text[nextStart];
     if (openChar === "「" || openChar === "『") {
       const closeChar = openChar === "「" ? "」" : "』";
-      const closeIdx = rest.indexOf(closeChar, 1);
-      if (closeIdx > 1 && closeIdx <= 81) {
-        const inner = rest.slice(1, closeIdx);
+      const closePos = text.indexOf(closeChar, nextStart + 1);
+      if (closePos > nextStart + 1 && closePos - nextStart <= 81) {
+        const inner = text.slice(nextStart + 1, closePos);
         if (!inner.includes("\n")) {
           const innerLower = inner.toLowerCase();
           if (ALL_MENTION_KEYWORDS.includes(innerLower)) {
-            hits.push({ start: i, end: i + 1 + closeIdx + 1, isAll: true });
-            i += 1 + closeIdx + 1;
+            hits.push({ start: i, end: closePos + 1, isAll: true });
+            i = closePos + 1;
             continue;
           }
-          const bracketMatch = tokenEntries.find((item) => item.token.toLowerCase() === innerLower);
+          const bracketMatch = tokenEntries.find((item) => item.lower === innerLower);
           if (bracketMatch) {
-            hits.push({ start: i, end: i + 1 + closeIdx + 1, isAll: false, member: bracketMatch.member });
-            i += 1 + closeIdx + 1;
+            hits.push({ start: i, end: closePos + 1, isAll: false, member: bracketMatch.member });
+            i = closePos + 1;
             continue;
           }
         }
       }
     }
-    const restLower = rest.toLowerCase();
+    const windowLower = text.slice(nextStart, nextStart + maxTokenLen + 2).toLowerCase();
     let matched = false;
     for (const kw of ALL_MENTION_KEYWORDS) {
-      if (restLower.startsWith(kw)) {
-        const after = rest[kw.length];
+      if (windowLower.startsWith(kw)) {
+        const after = text[nextStart + kw.length];
         if (!isAsciiWordChar(after)) {
-          hits.push({ start: i, end: i + 1 + kw.length, isAll: true });
-          i += 1 + kw.length;
+          hits.push({ start: i, end: nextStart + kw.length, isAll: true });
+          i = nextStart + kw.length;
           matched = true;
           break;
         }
@@ -19614,12 +20490,12 @@ function scanTextMentions<T extends { alias: string; providerShort?: string; key
     if (matched) continue;
     for (const item of tokenEntries) {
       const alias = item.token;
-      if (restLower.startsWith(alias.toLowerCase())) {
-        const after = rest[alias.length];
+      if (windowLower.startsWith(item.lower)) {
+        const after = text[nextStart + alias.length];
         const lastAliasChar = alias[alias.length - 1];
         if (!(isAsciiWordChar(lastAliasChar) && isAsciiWordChar(after))) {
-          hits.push({ start: i, end: i + 1 + alias.length, isAll: false, member: item.member });
-          i += 1 + alias.length;
+          hits.push({ start: i, end: nextStart + alias.length, isAll: false, member: item.member });
+          i = nextStart + alias.length;
           matched = true;
           break;
         }
@@ -19934,6 +20810,46 @@ function renderPlainTextSegmentWithMuseOptions(segment: string, memberAliases: s
   return out;
 }
 
+const COMPLETED_MARKDOWN_CACHE_MAX = 300;
+const completedMarkdownHtmlCache = new Map<string, string>();
+
+function hashTextFast(s: string): number {
+  let h = 2166136261;
+  for (let i = 0; i < s.length; i += 1) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
+}
+
+function renderCachedMessageTextWithMentions(
+  msg: { id: string; status?: string },
+  content: string,
+  memberAliases: string[]
+): string {
+  const isVolatile =
+    msg.status === "streaming" || msg.status === "sending" || msg.status === "queued";
+  if (isVolatile || content.length === 0) {
+    return renderMessageTextWithMentions(content, memberAliases);
+  }
+  const cacheKey = `${msg.id}\0${content.length}\0${hashTextFast(content)}\0${memberAliases.join(",")}`;
+  const cached = completedMarkdownHtmlCache.get(cacheKey);
+  if (cached !== undefined) {
+    completedMarkdownHtmlCache.delete(cacheKey);
+    completedMarkdownHtmlCache.set(cacheKey, cached);
+    return cached;
+  }
+  const rendered = renderMessageTextWithMentions(content, memberAliases);
+  completedMarkdownHtmlCache.set(cacheKey, rendered);
+  if (completedMarkdownHtmlCache.size > COMPLETED_MARKDOWN_CACHE_MAX) {
+    const oldestKey = completedMarkdownHtmlCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      completedMarkdownHtmlCache.delete(oldestKey);
+    }
+  }
+  return rendered;
+}
+
 function renderMessageTextWithMentions(content: string, memberAliases: string[]): string {
   const normalized = content
     .replace(/\r\n/g, "\n")
@@ -20240,7 +21156,20 @@ function renderGroupRoundStatusBarHtml(state: ManagerSnapshot, group: GroupChatR
         cls = "warn";
         badge = t("已拦截空转");
       }
-      return `<span class="group-round-chip ${cls}"><span class="group-round-name">${escapeHtml(name)}</span><span class="group-round-badge">${escapeHtml(badge)}</span></span>`;
+      const senderKey = m.sender;
+      const meta = senderKey ? resolveMemberMeta(state, senderKey) : null;
+      const errSnippet = m.error ? m.error.trim().slice(0, 120) : "";
+      if (senderKey) {
+        const chipAttrs = meta?.isExternal
+          ? `data-open-ext-agent-id="${escapeHtml(senderKey.uuid)}"`
+          : `data-jump-provider="${escapeHtml(senderKey.providerId)}" data-jump-uuid="${escapeHtml(senderKey.uuid)}"`;
+        const baseTitle = meta?.isExternal
+          ? t("点击编辑「{0}」直连配置", name)
+          : t("点击进入「{0}」聊天界面", name);
+        const fullTitle = errSnippet ? `${baseTitle} · ${errSnippet}` : baseTitle;
+        return `<button class="group-round-chip ${cls} is-clickable" ${chipAttrs} title="${escapeHtml(fullTitle)}" type="button"><span class="group-round-name">${escapeHtml(name)}</span><span class="group-round-badge">${escapeHtml(badge)}</span></button>`;
+      }
+      return `<span class="group-round-chip ${cls}"${errSnippet ? ` title="${escapeHtml(errSnippet)}"` : ""}><span class="group-round-name">${escapeHtml(name)}</span><span class="group-round-badge">${escapeHtml(badge)}</span></span>`;
     })
     .join("");
   const quickStop = renderGroupStopButtonHtml(group, true);
@@ -20282,6 +21211,271 @@ function renderGroupLiveStatusSlotHtml(state: ManagerSnapshot, group: GroupChatR
   return renderGroupTaskSummaryBarHtml(state, group) + renderGroupRoundStatusBarHtml(state, group);
 }
 
+function renderSingleGroupMessageHtml(
+  state: ManagerSnapshot,
+  activeGroup: GroupChatRecord,
+  memberAliases: string[],
+  groupAliasCounts: Map<string, number>,
+  msg: GroupChatMessage,
+  showTimeDivider: boolean
+): string {
+  const timeDividerHtml = showTimeDivider
+    ? `<div class="chat-time-divider"><span>${escapeHtml(formatChatDividerTime(msg.createdAtMs))}</span></div>`
+    : "";
+  if (msg.role === "user") {
+    const targetSummary =
+      !msg.content.includes("@") &&
+      msg.targets.length > 0 &&
+      msg.targets.length < activeGroup.members.length
+        ? `<div class="group-msg-targets">@${msg.targets
+            .map((t) => {
+              const meta = resolveMemberMeta(state, t);
+              const isDup =
+                (groupAliasCounts.get(meta.alias.trim().toLowerCase()) ?? 0) > 1;
+              return isDup
+                ? `${meta.alias}(${memberProviderTag(t.providerId)})`
+                : meta.alias;
+            })
+            .map(escapeHtml)
+            .join(" · @")}</div>`
+        : "";
+    const quotedRefMsg = msg.replyToId
+      ? activeGroup.messages.find((m) => m.id === msg.replyToId)
+      : undefined;
+    const quotedRefHtml =
+      quotedRefMsg && (quotedRefMsg.content.trim() || (quotedRefMsg.media?.length ?? 0) > 0)
+        ? (() => {
+            const qSender =
+              quotedRefMsg.role === "user"
+                ? t("我")
+                : resolveGroupMessageSenderName(state, quotedRefMsg);
+            const qSnippet = quotedRefMsg.content.trim()
+              ? quotedRefMsg.content.replace(/\s+/g, " ").trim().slice(0, 120)
+              : `[${t("媒体")}: ${(quotedRefMsg.media ?? []).map((m) => m.name || m.kind).slice(0, 2).join(", ")}]`;
+            return `<div class="group-msg-quote-ref"><span class="group-msg-quote-sender">${escapeHtml(qSender)}：</span>${escapeHtml(qSnippet)}</div>`;
+          })()
+        : "";
+    const userMediaHtml = renderMessageMediaHtml(msg.media ?? [], { groupId: activeGroup.id });
+    const userTextHtml = msg.content.trim()
+      ? `<div class="group-msg-text md-rendered">${renderCachedMessageTextWithMentions(msg, msg.content, memberAliases)}</div>`
+      : !userMediaHtml
+        ? `<div class="group-msg-text md-rendered"></div>`
+        : "";
+    const quoteUserBtnHtml =
+      msg.content.trim() || (msg.media?.length ?? 0) > 0
+        ? `<button class="group-pin-icon-btn" data-quote-group-msg-id="${escapeHtml(msg.id)}" data-tooltip="${tHtml("引用回复")}" aria-label="${tHtml("引用回复")}" type="button">${ICON_QUOTE}</button>`
+        : "";
+    return `
+      ${timeDividerHtml}
+      <div class="group-msg user" data-msg-id="${escapeHtml(msg.id)}">
+        <div class="group-msg-user-col">
+          <div class="group-bubble user">
+            ${targetSummary}
+            ${quotedRefHtml}
+            ${userTextHtml}
+            ${userMediaHtml}
+            <div class="group-save-ctx-wrap">
+              <button class="group-pin-icon-btn" data-resend-group-msg-id="${escapeHtml(msg.id)}" data-tooltip="${tHtml("重发消息")}" aria-label="${tHtml("重发消息")}" type="button" ${groupSending ? "disabled" : ""}>${ICON_REFRESH}</button>
+              ${quoteUserBtnHtml}
+              <button class="group-pin-icon-btn" data-copy-group-msg-id="${escapeHtml(msg.id)}" data-tooltip="${tHtml("复制消息")}" aria-label="${tHtml("复制消息")}" type="button">${ICON_COPY}</button>
+              <button class="group-pin-icon-btn" data-save-note-group-id="${escapeHtml(msg.id)}" data-tooltip="${tHtml("存到笔记本")}" aria-label="${tHtml("存到笔记本")}" type="button">${ICON_NOTEBOOK_SM}</button>
+              <button class="group-pin-icon-btn" data-pin-msg-id="${escapeHtml(msg.id)}" data-tooltip="${tHtml("沉淀到共享上下文")}" aria-label="${tHtml("沉淀到共享上下文")}" type="button">${ICON_PIN}</button>
+            </div>
+          </div>
+        </div>
+        ${renderUserAvatarHtml()}
+      </div>
+    `;
+  }
+
+  const senderKey = msg.sender;
+  const meta = senderKey ? resolveMemberMeta(state, senderKey) : null;
+  const senderDisplayName = resolveGroupMessageSenderName(state, msg);
+  const isRunning = (message: GroupChatMessage) =>
+    message.status === "queued" || message.status === "sending" || message.status === "streaming";
+  const unconfirmed = Boolean(msg.task?.submissionUnconfirmed);
+  const isDot = senderKey?.providerId === "dot";
+  const waitingDispatch = msg.task?.awaitDispatch && isRunning(msg);
+  const isCommanderSummary = msg.task?.kind === "commander_summary";
+  const canContinueCommander = msg.status === "done" && msg.task?.hasDispatch &&
+    !activeGroup.messages.some((other) =>
+      other.task?.userMsgId === msg.task?.userMsgId &&
+      (other.hopDepth ?? 0) === (msg.hopDepth ?? 0) + 1 &&
+      (other.task?.kind === "commander_summary" || isRunning(other))
+    );
+  const canSummarizeAgain = msg.status === "done" && isCommanderSummary &&
+    !activeGroup.messages.some((other) =>
+      other.task?.userMsgId === msg.task?.userMsgId &&
+      other.hopDepth === msg.hopDepth && isRunning(other)
+    );
+  const jumpAttrs = senderKey
+    ? meta?.isExternal
+      ? `data-open-ext-agent-id="${escapeHtml(senderKey.uuid)}"`
+      : `data-jump-provider="${escapeHtml(senderKey.providerId)}" data-jump-uuid="${escapeHtml(senderKey.uuid)}"`
+    : "";
+  const statusPill =
+    msg.status === "queued"
+      ? `<span class="group-status-pill queued">${tHtml("候场中")}</span>`
+      : msg.status === "sending"
+        ? `<span class="group-status-pill sending">${tHtml("思考中…")}</span>`
+        : msg.status === "streaming"
+          ? `<span class="group-status-pill streaming">${waitingDispatch ? tHtml("等待派单") : tHtml("输入中…")}</span>`
+          : msg.status === "waiting_approval"
+            ? `<span class="group-status-pill warn">${tHtml("待交互确认")}</span>`
+            : msg.status === "needs_auth"
+              ? `<span class="group-status-pill warn">${tHtml("需重新登录")}</span>`
+              : msg.status === "error"
+                ? `<span class="group-status-pill err">${unconfirmed ? tHtml("提交待确认") : tHtml("发送受阻")}</span>`
+                : "";
+  const stagePill = msg.stageLabel
+    ? `<span class="group-stage-pill">${escapeHtml(msg.stageLabel)}</span>`
+    : "";
+
+  const mediaItems = msg.media ?? [];
+  const mediaHtml = renderMessageMediaHtml(mediaItems, {
+    providerId: senderKey?.providerId ?? null,
+    accountUuid: senderKey?.uuid ?? null,
+    groupId: activeGroup.id,
+  });
+
+  const hasNoteActions = (msg.noteActions?.length ?? 0) > 0;
+  const displayGroupContent = hasNoteActions
+    ? stripNoteActionBlocksForDisplay(msg.content)
+    : msg.content;
+  const noteActionsHtml = renderAiNoteActionsHtml(
+    state,
+    "group",
+    activeGroup.id,
+    msg
+  );
+  const bodyContent =
+    displayGroupContent.trim() || mediaHtml
+      ? `${displayGroupContent.trim() ? `<div class="group-msg-text md-rendered">${renderCachedMessageTextWithMentions(msg, displayGroupContent, memberAliases)}</div>` : ""}${mediaHtml}`
+      : hasNoteActions
+        ? ""
+        : msg.status === "queued"
+          ? `<div class="group-msg-pending">${tHtml("正在协调成员次序，稍后接入发言…")}</div>`
+          : msg.status === "sending"
+            ? `<div class="group-msg-pending">${tHtml("已收到问题，正在组织思路…")}</div>`
+            : msg.status === "streaming"
+              ? `<div class="group-msg-pending">${tHtml("正在输入回复内容…")}</div>`
+              : "";
+
+  const canSyncReply = Boolean(
+    senderKey &&
+      !meta?.isExternal &&
+      !isRunning(msg) && msg.status !== "waiting_approval" &&
+      (isDot ? msg.task?.dotReceipt && unconfirmed
+        : senderKey.providerId === "muse" || senderKey.providerId === "xiaodou"
+          || (!isMobilePlatform(state.platform) && senderKey.providerId !== "cue"))
+  );
+  const isSyncing = syncingMsgIds.has(msg.id);
+  const syncBtnHtml = canSyncReply
+    ? `<button class="group-pin-icon-btn ${isSyncing ? "is-spinning" : ""}" data-sync-msg-id="${escapeHtml(msg.id)}" data-tooltip="${tHtml("同步最新回复（不重发）")}" aria-label="${tHtml("同步最新回复")}" type="button" ${isSyncing ? "disabled" : ""}>${ICON_REFRESH}</button>`
+    : "";
+  const pinBtnHtml = msg.content.trim()
+    ? `<button class="group-pin-icon-btn" data-pin-msg-id="${escapeHtml(msg.id)}" data-tooltip="${tHtml("沉淀到共享上下文")}" aria-label="${tHtml("沉淀到共享上下文")}" type="button">${ICON_PIN}</button>`
+    : "";
+  const quoteBtnHtml =
+    msg.content.trim() || mediaItems.length > 0
+      ? `<button class="group-pin-icon-btn" data-quote-group-msg-id="${escapeHtml(msg.id)}" data-tooltip="${tHtml("引用回复")}" aria-label="${tHtml("引用回复")}" type="button">${ICON_QUOTE}</button>`
+      : "";
+  const copyBtnHtml = msg.content.trim()
+    ? `${quoteBtnHtml}<button class="group-pin-icon-btn" data-copy-group-msg-id="${escapeHtml(msg.id)}" data-tooltip="${tHtml("复制消息")}" aria-label="${tHtml("复制消息")}" type="button">${ICON_COPY}</button><button class="group-pin-icon-btn" data-save-note-group-id="${escapeHtml(msg.id)}" data-tooltip="${tHtml("存到笔记本")}" aria-label="${tHtml("存到笔记本")}" type="button">${ICON_NOTEBOOK_SM}</button>`
+    : quoteBtnHtml;
+  const pinHoverAction =
+    syncBtnHtml || pinBtnHtml || copyBtnHtml
+      ? `<div class="group-save-ctx-wrap ${isSyncing ? "is-active" : ""}">${copyBtnHtml}${syncBtnHtml}${pinBtnHtml}</div>`
+      : "";
+
+  const groupApprovalCard =
+    msg.status === "waiting_approval" && msg.pendingApproval
+      ? (() => {
+          const ap = msg.pendingApproval;
+          const inputMode = ap.inputMode;
+          const draftInputVal = groupApprovalInputDrafts[msg.id] ?? "";
+          const defaultPh =
+            inputMode === "password"
+              ? t("请输入密码或口令（不会保存到记录）")
+              : t("请输入内容后继续");
+          const inputHtml = inputMode
+            ? `<input id="group-approval-input-${escapeHtml(msg.id)}" class="modal-input group-approval-input" type="${inputMode === "password" ? "password" : "text"}" data-group-approval-input="${escapeHtml(msg.id)}" placeholder="${escapeHtml(ap.inputPlaceholder ? tBackend(ap.inputPlaceholder) : defaultPh)}" value="${escapeHtml(draftInputVal)}" autocomplete="off" />`
+            : "";
+          return `
+            <div class="direct-approval-card">
+              <div class="direct-approval-title">${inputMode ? tHtml("需要输入信息继续") : tHtml("需要授权确认")}</div>
+              <div class="direct-approval-summary">${escapeHtml(ap.summary)}</div>
+              ${inputHtml}
+              <div class="direct-approval-actions">
+                ${ap.options
+                  .map(
+                    (opt) =>
+                      `<button class="btn mini-test-btn ${opt.destructive ? "danger-outline" : "primary"}" data-group-approve-msg-id="${escapeHtml(msg.id)}" data-group-approve-decision="${escapeHtml(opt.decision)}" type="button">${escapeHtml(opt.label)}</button>`
+                  )
+                  .join("")}
+                ${senderKey && !meta?.isExternal ? `<button class="btn mini-test-btn" type="button" ${jumpAttrs}>${tHtml("切回网页端")}</button>` : ""}
+              </div>
+            </div>
+          `;
+        })()
+      : "";
+
+  const authCard =
+    msg.status === "needs_auth"
+      ? `
+        <div class="group-auth-card">
+          <span>${escapeHtml(msg.error ? tBackend(msg.error) : t("检测到安全授权弹窗，请切到该账号确认后重试"))}</span>
+          <div class="group-error-ops">
+            <button class="mini-btn primary-text" data-retry-msg-id="${escapeHtml(msg.id)}"${unconfirmed ? " data-force-retry" : ""} type="button">${tHtml("重试")}</button>
+            ${canSyncReply ? `<button class="mini-btn" data-sync-msg-id="${escapeHtml(msg.id)}" type="button" ${isSyncing ? "disabled" : ""}>${isSyncing ? t("同步中…") : t("同步回复")}</button>` : ""}
+            ${senderKey ? `<button class="mini-btn warn-btn" type="button" ${jumpAttrs}>${tHtml("前往该账号授权 →")}</button>` : ""}
+          </div>
+        </div>
+      `
+      : msg.status === "error" && msg.error
+        ? `
+          <div class="group-error-box">
+            <span>${escapeHtml(tBackend(msg.error))}</span>
+            <div class="group-error-ops">
+              <button class="mini-btn primary-text" data-retry-msg-id="${escapeHtml(msg.id)}"${unconfirmed ? " data-force-retry" : ""} type="button">${tHtml("重试")}</button>
+              ${canSyncReply ? `<button class="mini-btn" data-sync-msg-id="${escapeHtml(msg.id)}" type="button" ${isSyncing ? "disabled" : ""}>${isSyncing ? t("同步中…") : t("同步回复")}</button>` : ""}
+              ${senderKey ? `<button class="mini-btn" type="button" ${jumpAttrs}>${meta?.isExternal ? t("检查配置") : t("前往查看")}</button>` : ""}
+            </div>
+          </div>
+        `
+        : "";
+
+  return `
+    ${timeDividerHtml}
+    <div class="group-msg assistant" data-msg-id="${escapeHtml(msg.id)}">
+      <button class="group-msg-avatar-btn" type="button" title="${meta?.isExternal ? t("点击编辑「{0}」配置", escapeHtml(senderDisplayName)) : t("点击切换到「{0}」原生会话页", escapeHtml(senderDisplayName))}" ${jumpAttrs}>
+        ${renderMemberAvatarNode(state, meta?.acc, senderDisplayName, "", meta?.ext?.kind, meta?.ext?.avatarUrl)}
+      </button>
+      <div class="group-msg-col">
+        <div class="group-msg-head">
+          <span class="group-msg-name">${escapeHtml(senderDisplayName)}</span>
+          ${meta ? `<span class="group-provider-tag">${escapeHtml(meta.providerShort)}</span>` : ""}
+          ${msg.autoRoutedChannel ? `<span class="group-auto-pill" title="${tHtml("由渠道按剩余额度自动选号")}">${tHtml("自动选号")}</span>` : ""}
+          ${stagePill}
+          ${statusPill}
+        </div>
+        <div class="group-bubble assistant ${msg.status === "needs_auth" || msg.status === "waiting_approval" ? "needs-auth" : msg.status === "error" ? "has-error" : ""}">
+          ${bodyContent}
+          ${noteActionsHtml}
+          ${renderChatWorkflowActionsHtml(msg.content)}
+          ${groupApprovalCard}
+          ${authCard}
+          ${canContinueCommander || canSummarizeAgain ? `<div class="group-error-ops">
+            ${canContinueCommander ? `<button class="mini-btn primary-text" data-retry-msg-id="${escapeHtml(msg.id)}" data-continue-commander type="button">${tHtml("继续指挥")}</button>` : ""}
+            ${canSummarizeAgain ? `<button class="mini-btn" data-retry-msg-id="${escapeHtml(msg.id)}" type="button">${tHtml("重新汇总")}</button>` : ""}
+          </div>` : ""}
+          ${pinHoverAction}
+        </div>
+      </div>
+    </div>
+  `;
+}
+
 function renderGroupMessagesHtml(
   state: ManagerSnapshot,
   activeGroup: GroupChatRecord,
@@ -20313,261 +21507,14 @@ function renderGroupMessagesHtml(
           .map((msg: GroupChatMessage) => {
             const showTimeDivider = shouldShowChatTimeDivider(prevGroupMsgMs, msg.createdAtMs);
             prevGroupMsgMs = msg.createdAtMs;
-            const timeDividerHtml = showTimeDivider
-              ? `<div class="chat-time-divider"><span>${escapeHtml(formatChatDividerTime(msg.createdAtMs))}</span></div>`
-              : "";
-            if (msg.role === "user") {
-              const targetSummary =
-                !msg.content.includes("@") &&
-                msg.targets.length > 0 &&
-                msg.targets.length < activeGroup.members.length
-                  ? `<div class="group-msg-targets">@${msg.targets
-                      .map((t) => {
-                        const meta = resolveMemberMeta(state, t);
-                        const isDup =
-                          (groupAliasCounts.get(meta.alias.trim().toLowerCase()) ?? 0) > 1;
-                        return isDup
-                          ? `${meta.alias}(${memberProviderTag(t.providerId)})`
-                          : meta.alias;
-                      })
-                      .map(escapeHtml)
-                      .join(" · @")}</div>`
-                  : "";
-              const quotedRefMsg = msg.replyToId
-                ? activeGroup.messages.find((m) => m.id === msg.replyToId)
-                : undefined;
-              const quotedRefHtml =
-                quotedRefMsg && (quotedRefMsg.content.trim() || (quotedRefMsg.media?.length ?? 0) > 0)
-                  ? (() => {
-                      const qSender =
-                        quotedRefMsg.role === "user"
-                          ? t("我")
-                          : resolveGroupMessageSenderName(state, quotedRefMsg);
-                      const qSnippet = quotedRefMsg.content.trim()
-                        ? quotedRefMsg.content.replace(/\s+/g, " ").trim().slice(0, 120)
-                        : `[${t("媒体")}: ${(quotedRefMsg.media ?? []).map((m) => m.name || m.kind).slice(0, 2).join(", ")}]`;
-                      return `<div class="group-msg-quote-ref"><span class="group-msg-quote-sender">${escapeHtml(qSender)}：</span>${escapeHtml(qSnippet)}</div>`;
-                    })()
-                  : "";
-              const userMediaHtml = renderMessageMediaHtml(msg.media ?? [], { groupId: activeGroup.id });
-              const userTextHtml = msg.content.trim()
-                ? `<div class="group-msg-text md-rendered">${renderMessageTextWithMentions(msg.content, memberAliases)}</div>`
-                : !userMediaHtml
-                  ? `<div class="group-msg-text md-rendered"></div>`
-                  : "";
-              const quoteUserBtnHtml =
-                msg.content.trim() || (msg.media?.length ?? 0) > 0
-                  ? `<button class="group-pin-icon-btn" data-quote-group-msg-id="${escapeHtml(msg.id)}" data-tooltip="${tHtml("引用回复")}" aria-label="${tHtml("引用回复")}" type="button">${ICON_QUOTE}</button>`
-                  : "";
-              return `
-                ${timeDividerHtml}
-                <div class="group-msg user" data-msg-id="${escapeHtml(msg.id)}">
-                  <div class="group-msg-user-col">
-                    <div class="group-bubble user">
-                      ${targetSummary}
-                      ${quotedRefHtml}
-                      ${userTextHtml}
-                      ${userMediaHtml}
-                      <div class="group-save-ctx-wrap">
-                        <button class="group-pin-icon-btn" data-resend-group-msg-id="${escapeHtml(msg.id)}" data-tooltip="${tHtml("重发消息")}" aria-label="${tHtml("重发消息")}" type="button" ${groupSending ? "disabled" : ""}>${ICON_REFRESH}</button>
-                        ${quoteUserBtnHtml}
-                        <button class="group-pin-icon-btn" data-copy-group-msg-id="${escapeHtml(msg.id)}" data-tooltip="${tHtml("复制消息")}" aria-label="${tHtml("复制消息")}" type="button">${ICON_COPY}</button>
-                        <button class="group-pin-icon-btn" data-save-note-group-id="${escapeHtml(msg.id)}" data-tooltip="${tHtml("存到笔记本")}" aria-label="${tHtml("存到笔记本")}" type="button">${ICON_NOTEBOOK_SM}</button>
-                        <button class="group-pin-icon-btn" data-pin-msg-id="${escapeHtml(msg.id)}" data-tooltip="${tHtml("沉淀到共享上下文")}" aria-label="${tHtml("沉淀到共享上下文")}" type="button">${ICON_PIN}</button>
-                      </div>
-                    </div>
-                  </div>
-                  ${renderUserAvatarHtml()}
-                </div>
-              `;
-            }
-
-            const senderKey = msg.sender;
-            const meta = senderKey ? resolveMemberMeta(state, senderKey) : null;
-            const senderDisplayName = resolveGroupMessageSenderName(state, msg);
-            const isRunning = (message: GroupChatMessage) =>
-              message.status === "queued" || message.status === "sending" || message.status === "streaming";
-            const unconfirmed = Boolean(msg.task?.submissionUnconfirmed);
-            const isDot = senderKey?.providerId === "dot";
-            const waitingDispatch = msg.task?.awaitDispatch && isRunning(msg);
-            const isCommanderSummary = msg.task?.kind === "commander_summary";
-            const canContinueCommander = msg.status === "done" && msg.task?.hasDispatch &&
-              !activeGroup.messages.some((other) =>
-                other.task?.userMsgId === msg.task?.userMsgId &&
-                (other.hopDepth ?? 0) === (msg.hopDepth ?? 0) + 1 &&
-                (other.task?.kind === "commander_summary" || isRunning(other))
-              );
-            const canSummarizeAgain = msg.status === "done" && isCommanderSummary &&
-              !activeGroup.messages.some((other) =>
-                other.task?.userMsgId === msg.task?.userMsgId &&
-                other.hopDepth === msg.hopDepth && isRunning(other)
-              );
-            const jumpAttrs = senderKey
-              ? meta?.isExternal
-                ? `data-open-ext-agent-id="${escapeHtml(senderKey.uuid)}"`
-                : `data-jump-provider="${escapeHtml(senderKey.providerId)}" data-jump-uuid="${escapeHtml(senderKey.uuid)}"`
-              : "";
-            const statusPill =
-              msg.status === "queued"
-                ? `<span class="group-status-pill queued">${tHtml("候场中")}</span>`
-                : msg.status === "sending"
-                  ? `<span class="group-status-pill sending">${tHtml("思考中…")}</span>`
-                  : msg.status === "streaming"
-                    ? `<span class="group-status-pill streaming">${waitingDispatch ? tHtml("等待派单") : tHtml("输入中…")}</span>`
-                    : msg.status === "waiting_approval"
-                      ? `<span class="group-status-pill warn">${tHtml("待交互确认")}</span>`
-                      : msg.status === "needs_auth"
-                        ? `<span class="group-status-pill warn">${tHtml("需重新登录")}</span>`
-                        : msg.status === "error"
-                          ? `<span class="group-status-pill err">${unconfirmed ? tHtml("提交待确认") : tHtml("发送受阻")}</span>`
-                          : "";
-            const stagePill = msg.stageLabel
-              ? `<span class="group-stage-pill">${escapeHtml(msg.stageLabel)}</span>`
-              : "";
-
-            const mediaItems = msg.media ?? [];
-            const mediaHtml = renderMessageMediaHtml(mediaItems, {
-              providerId: senderKey?.providerId ?? null,
-              accountUuid: senderKey?.uuid ?? null,
-              groupId: activeGroup.id,
-            });
-
-            const hasNoteActions = (msg.noteActions?.length ?? 0) > 0;
-            const displayGroupContent = hasNoteActions
-              ? stripNoteActionBlocksForDisplay(msg.content)
-              : msg.content;
-            const noteActionsHtml = renderAiNoteActionsHtml(
+            return renderSingleGroupMessageHtml(
               state,
-              "group",
-              activeGroup.id,
-              msg
+              activeGroup,
+              memberAliases,
+              groupAliasCounts,
+              msg,
+              showTimeDivider
             );
-            const bodyContent =
-              displayGroupContent.trim() || mediaHtml
-                ? `${displayGroupContent.trim() ? `<div class="group-msg-text md-rendered">${renderMessageTextWithMentions(displayGroupContent, memberAliases)}</div>` : ""}${mediaHtml}`
-                : hasNoteActions
-                  ? ""
-                  : msg.status === "queued"
-                    ? `<div class="group-msg-pending">${tHtml("正在协调成员次序，稍后接入发言…")}</div>`
-                    : msg.status === "sending"
-                      ? `<div class="group-msg-pending">${tHtml("已收到问题，正在组织思路…")}</div>`
-                      : msg.status === "streaming"
-                        ? `<div class="group-msg-pending">${tHtml("正在输入回复内容…")}</div>`
-                        : "";
-
-            const canSyncReply = Boolean(
-              senderKey &&
-                !meta?.isExternal &&
-                !isRunning(msg) && msg.status !== "waiting_approval" &&
-                (isDot ? msg.task?.dotReceipt && unconfirmed
-                  : senderKey.providerId === "muse" || senderKey.providerId === "xiaodou"
-                    || (!isMobilePlatform(state.platform) && senderKey.providerId !== "cue"))
-            );
-            const isSyncing = syncingMsgIds.has(msg.id);
-            const syncBtnHtml = canSyncReply
-              ? `<button class="group-pin-icon-btn ${isSyncing ? "is-spinning" : ""}" data-sync-msg-id="${escapeHtml(msg.id)}" data-tooltip="${tHtml("同步最新回复（不重发）")}" aria-label="${tHtml("同步最新回复")}" type="button" ${isSyncing ? "disabled" : ""}>${ICON_REFRESH}</button>`
-              : "";
-            const pinBtnHtml = msg.content.trim()
-              ? `<button class="group-pin-icon-btn" data-pin-msg-id="${escapeHtml(msg.id)}" data-tooltip="${tHtml("沉淀到共享上下文")}" aria-label="${tHtml("沉淀到共享上下文")}" type="button">${ICON_PIN}</button>`
-              : "";
-            const quoteBtnHtml =
-              msg.content.trim() || mediaItems.length > 0
-                ? `<button class="group-pin-icon-btn" data-quote-group-msg-id="${escapeHtml(msg.id)}" data-tooltip="${tHtml("引用回复")}" aria-label="${tHtml("引用回复")}" type="button">${ICON_QUOTE}</button>`
-                : "";
-            const copyBtnHtml = msg.content.trim()
-              ? `${quoteBtnHtml}<button class="group-pin-icon-btn" data-copy-group-msg-id="${escapeHtml(msg.id)}" data-tooltip="${tHtml("复制消息")}" aria-label="${tHtml("复制消息")}" type="button">${ICON_COPY}</button><button class="group-pin-icon-btn" data-save-note-group-id="${escapeHtml(msg.id)}" data-tooltip="${tHtml("存到笔记本")}" aria-label="${tHtml("存到笔记本")}" type="button">${ICON_NOTEBOOK_SM}</button>`
-              : quoteBtnHtml;
-            const pinHoverAction =
-              syncBtnHtml || pinBtnHtml || copyBtnHtml
-                ? `<div class="group-save-ctx-wrap ${isSyncing ? "is-active" : ""}">${copyBtnHtml}${syncBtnHtml}${pinBtnHtml}</div>`
-                : "";
-
-            const groupApprovalCard =
-              msg.status === "waiting_approval" && msg.pendingApproval
-                ? (() => {
-                    const ap = msg.pendingApproval;
-                    const inputMode = ap.inputMode;
-                    const draftInputVal = groupApprovalInputDrafts[msg.id] ?? "";
-                    const defaultPh =
-                      inputMode === "password"
-                        ? t("请输入密码或口令（不会保存到记录）")
-                        : t("请输入内容后继续");
-                    const inputHtml = inputMode
-                      ? `<input id="group-approval-input-${escapeHtml(msg.id)}" class="modal-input group-approval-input" type="${inputMode === "password" ? "password" : "text"}" data-group-approval-input="${escapeHtml(msg.id)}" placeholder="${escapeHtml(ap.inputPlaceholder ? tBackend(ap.inputPlaceholder) : defaultPh)}" value="${escapeHtml(draftInputVal)}" autocomplete="off" />`
-                      : "";
-                    return `
-                      <div class="direct-approval-card">
-                        <div class="direct-approval-title">${inputMode ? tHtml("需要输入信息继续") : tHtml("需要授权确认")}</div>
-                        <div class="direct-approval-summary">${escapeHtml(ap.summary)}</div>
-                        ${inputHtml}
-                        <div class="direct-approval-actions">
-                          ${ap.options
-                            .map(
-                              (opt) =>
-                                `<button class="btn mini-test-btn ${opt.destructive ? "danger-outline" : "primary"}" data-group-approve-msg-id="${escapeHtml(msg.id)}" data-group-approve-decision="${escapeHtml(opt.decision)}" type="button">${escapeHtml(opt.label)}</button>`
-                            )
-                            .join("")}
-                          ${senderKey && !meta?.isExternal ? `<button class="btn mini-test-btn" type="button" ${jumpAttrs}>${tHtml("切回网页端")}</button>` : ""}
-                        </div>
-                      </div>
-                    `;
-                  })()
-                : "";
-
-            const authCard =
-              msg.status === "needs_auth"
-                ? `
-                  <div class="group-auth-card">
-                    <span>${escapeHtml(msg.error ? tBackend(msg.error) : t("检测到安全授权弹窗，请切到该账号确认后重试"))}</span>
-                    <div class="group-error-ops">
-                      <button class="mini-btn primary-text" data-retry-msg-id="${escapeHtml(msg.id)}"${unconfirmed ? " data-force-retry" : ""} type="button">${tHtml("重试")}</button>
-                      ${canSyncReply ? `<button class="mini-btn" data-sync-msg-id="${escapeHtml(msg.id)}" type="button" ${isSyncing ? "disabled" : ""}>${isSyncing ? t("同步中…") : t("同步回复")}</button>` : ""}
-                      ${senderKey ? `<button class="mini-btn warn-btn" type="button" ${jumpAttrs}>${tHtml("前往该账号授权 →")}</button>` : ""}
-                    </div>
-                  </div>
-                `
-                : msg.status === "error" && msg.error
-                  ? `
-                    <div class="group-error-box">
-                      <span>${escapeHtml(tBackend(msg.error))}</span>
-                      <div class="group-error-ops">
-                        <button class="mini-btn primary-text" data-retry-msg-id="${escapeHtml(msg.id)}"${unconfirmed ? " data-force-retry" : ""} type="button">${tHtml("重试")}</button>
-                        ${canSyncReply ? `<button class="mini-btn" data-sync-msg-id="${escapeHtml(msg.id)}" type="button" ${isSyncing ? "disabled" : ""}>${isSyncing ? t("同步中…") : t("同步回复")}</button>` : ""}
-                        ${senderKey ? `<button class="mini-btn" type="button" ${jumpAttrs}>${meta?.isExternal ? t("检查配置") : t("前往查看")}</button>` : ""}
-                      </div>
-                    </div>
-                  `
-                  : "";
-
-            return `
-              ${timeDividerHtml}
-              <div class="group-msg assistant" data-msg-id="${escapeHtml(msg.id)}">
-                <button class="group-msg-avatar-btn" type="button" title="${meta?.isExternal ? t("点击编辑「{0}」配置", escapeHtml(senderDisplayName)) : t("点击切换到「{0}」原生会话页", escapeHtml(senderDisplayName))}" ${jumpAttrs}>
-                  ${renderMemberAvatarNode(state, meta?.acc, senderDisplayName, "", meta?.ext?.kind, meta?.ext?.avatarUrl)}
-                </button>
-                <div class="group-msg-col">
-                  <div class="group-msg-head">
-                    <span class="group-msg-name">${escapeHtml(senderDisplayName)}</span>
-                    ${meta ? `<span class="group-provider-tag">${escapeHtml(meta.providerShort)}</span>` : ""}
-                    ${msg.autoRoutedChannel ? `<span class="group-auto-pill" title="${tHtml("由渠道按剩余额度自动选号")}">${tHtml("自动选号")}</span>` : ""}
-                    ${stagePill}
-                    ${statusPill}
-                  </div>
-                  <div class="group-bubble assistant ${msg.status === "needs_auth" || msg.status === "waiting_approval" ? "needs-auth" : msg.status === "error" ? "has-error" : ""}">
-                    ${bodyContent}
-                    ${noteActionsHtml}
-                    ${renderChatWorkflowActionsHtml(msg.content)}
-                    ${groupApprovalCard}
-                    ${authCard}
-                    ${canContinueCommander || canSummarizeAgain ? `<div class="group-error-ops">
-                      ${canContinueCommander ? `<button class="mini-btn primary-text" data-retry-msg-id="${escapeHtml(msg.id)}" data-continue-commander type="button">${tHtml("继续指挥")}</button>` : ""}
-                      ${canSummarizeAgain ? `<button class="mini-btn" data-retry-msg-id="${escapeHtml(msg.id)}" type="button">${tHtml("重新汇总")}</button>` : ""}
-                    </div>` : ""}
-                    ${pinHoverAction}
-                  </div>
-                </div>
-              </div>
-            `;
           })
           .join(""));
 }
@@ -21359,7 +22306,7 @@ function render(): void {
       ? buildDesktopExtensionContext(snapshot)
       : null;
     root.innerHTML = `
-      <div class="desktop-shell wx-desktop ${snapshot.platform === "windows" ? "is-windows" : snapshot.platform === "macos" ? "is-macos" : ""}">
+      <div class="desktop-shell wx-desktop ${snapshot.platform === "windows" ? "is-windows" : snapshot.platform === "macos" ? "is-macos" : snapshot.platform === "linux" ? "is-linux" : ""}">
         <div class="lg-blobs" aria-hidden="true">
           <div class="lg-blob lg-blob-1"></div>
           <div class="lg-blob lg-blob-2"></div>
@@ -21602,6 +22549,51 @@ function bindGroupLiveStatusEvents(): void {
       }
     });
   });
+
+  const liveSlotEl = document.querySelector<HTMLElement>("#group-live-status-slot");
+  if (liveSlotEl) {
+    liveSlotEl.querySelectorAll<HTMLElement>("[data-open-ext-agent-id]").forEach((btn) => {
+      if (btn.dataset.liveBound === "1") return;
+      btn.dataset.liveBound = "1";
+      btn.addEventListener("click", async () => {
+        if (modal.kind !== "none" || !snapshot) return;
+        const eid = btn.dataset.openExtAgentId;
+        const ext = (snapshot.externalAgents ?? []).find((a) => a.id === eid);
+        if (ext) {
+          await openExternalAgentsModal(ext);
+        }
+      });
+    });
+
+    liveSlotEl.querySelectorAll<HTMLElement>("[data-jump-provider]").forEach((btn) => {
+      if (btn.dataset.liveBound === "1") return;
+      btn.dataset.liveBound = "1";
+      btn.addEventListener("click", async () => {
+        if (modal.kind !== "none" || !snapshot) return;
+        const pid = btn.dataset.jumpProvider;
+        const rawUuid = btn.dataset.jumpUuid;
+        if (!pid || !rawUuid) return;
+        const uuid = pid === "cue" ? parseCueRoleUuid(rawUuid).baseUuid : rawUuid;
+        viewMode = "provider";
+        const alreadyWarm = snapshot.warmAccounts.some(
+          (k) => k.providerId === pid && k.uuid === uuid
+        );
+        const ok = await callCommand(
+          "switch_account",
+          { providerId: pid, uuid },
+          alreadyWarm ? null : { providerId: pid, uuid }
+        );
+        if (ok && isMobilePlatform(snapshot.platform)) {
+          const refreshed = snapshot.accounts.find(
+            (a) => a.providerId === pid && a.uuid === uuid
+          );
+          if (usesNativeDirectStage(refreshed)) {
+            await setModal({ kind: "cue-auth", providerId: pid as ProviderId, uuid });
+          }
+        }
+      });
+    });
+  }
 }
 
 function bindGroupMessageRegionEvents(
@@ -22604,6 +23596,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const measuredW = paneEl.getBoundingClientRect().width;
       const startWidth = measuredW > 0 ? measuredW : computeDesktopSplitLayout().splitWidth;
       document.body.classList.add("wx-split-dragging");
+      void invoke<void>("set_desktop_resizing", { active: true }).catch(() => {});
       let cleaned = false;
       const onMove = (moveEv: PointerEvent) => {
         const delta = startX - moveEv.clientX;
@@ -22628,6 +23621,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           }
         } catch {}
         document.body.classList.remove("wx-split-dragging");
+        void invoke<void>("set_desktop_resizing", { active: false }).catch(() => {});
         saveDesktopSplitSocialState();
         lastSyncedDesktopLayoutKey = "";
         syncDesktopLeftPaneWidthToBackend(true);
@@ -23404,7 +24398,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   const attachColResizer = (
     el: HTMLElement | null,
     onMove: (dx: number, startRail: number, startList: number) => void,
-    onReset: () => void
+    onReset: () => void,
+    onEnd?: () => void
   ) => {
     if (!el) return;
     el.addEventListener("dblclick", (ev) => {
@@ -23425,31 +24420,49 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       if (ev.button !== 0 || modal.kind !== "none") return;
       ev.preventDefault();
       ev.stopPropagation();
-      el.setPointerCapture(ev.pointerId);
+      const pointerId = ev.pointerId;
+      try {
+        el.setPointerCapture(pointerId);
+      } catch {}
       el.classList.add("dragging");
       document.body.classList.add("wx-col-resizing");
+      void invoke<void>("set_desktop_resizing", { active: true }).catch(() => {});
       const startX = ev.clientX;
       const startRail = desktopSidebarLayout.railWidth;
-      const startList = desktopSidebarLayout.listWidth;
+      const startList = getEffectiveListWidth() || desktopSidebarLayout.listWidth;
+      let cleaned = false;
       const handleMove = (mv: PointerEvent) => {
         onMove(mv.clientX - startX, startRail, startList);
         applyDesktopSidebarDom(false);
+        lastSyncedDesktopLayoutKey = "";
         syncDesktopLeftPaneWidthToBackend(false);
       };
       const handleUp = () => {
+        if (cleaned) return;
+        cleaned = true;
         el.classList.remove("dragging");
         document.body.classList.remove("wx-col-resizing");
         el.removeEventListener("pointermove", handleMove);
         el.removeEventListener("pointerup", handleUp);
         el.removeEventListener("pointercancel", handleUp);
+        window.removeEventListener("blur", handleUp);
+        try {
+          if (el.hasPointerCapture(pointerId)) {
+            el.releasePointerCapture(pointerId);
+          }
+        } catch {}
+        onEnd?.();
+        void invoke<void>("set_desktop_resizing", { active: false }).catch(() => {});
         saveDesktopSidebarLayout();
         applyDesktopSidebarDom(false);
+        lastSyncedDesktopLayoutKey = "";
         syncDesktopLeftPaneWidthToBackend(true);
         syncDrawerIfNeeded();
       };
       el.addEventListener("pointermove", handleMove);
       el.addEventListener("pointerup", handleUp);
       el.addEventListener("pointercancel", handleUp);
+      window.addEventListener("blur", handleUp);
     });
   };
 
@@ -23473,23 +24486,45 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     }
   );
 
+  let pendingListCollapse = false;
   attachColResizer(
     document.querySelector<HTMLElement>("#wx-list-resizer"),
     (dx, _startRail, startList) => {
       const raw = startList + dx;
+      const listCol = document.querySelector<HTMLElement>(".wx-middle-col");
       if (raw < DESKTOP_LIST_COLLAPSE_THRESHOLD) {
-        desktopSidebarLayout.listVisible = false;
-      } else {
+        pendingListCollapse = true;
         desktopSidebarLayout.listVisible = true;
+        desktopSidebarLayout.listWidth = DESKTOP_LIST_MIN_W;
+        listCol?.classList.add("is-collapsing");
+      } else {
+        pendingListCollapse = false;
+        desktopSidebarLayout.listVisible = true;
+        listCol?.classList.remove("is-collapsing");
+        const vw = window.innerWidth;
+        const rw = getEffectiveRailWidth();
+        const dynamicMax =
+          Number.isFinite(vw) && vw > 460
+            ? Math.min(DESKTOP_LIST_MAX_W, Math.max(DESKTOP_LIST_MIN_W, Math.floor(vw - rw - 280)))
+            : DESKTOP_LIST_MAX_W;
         desktopSidebarLayout.listWidth = Math.max(
           DESKTOP_LIST_MIN_W,
-          Math.min(DESKTOP_LIST_MAX_W, Math.round(raw))
+          Math.min(dynamicMax, Math.round(raw))
         );
       }
     },
     () => {
+      pendingListCollapse = false;
       desktopSidebarLayout.listVisible = true;
       desktopSidebarLayout.listWidth = DESKTOP_LIST_DEFAULT_W;
+      document.querySelector<HTMLElement>(".wx-middle-col")?.classList.remove("is-collapsing");
+    },
+    () => {
+      document.querySelector<HTMLElement>(".wx-middle-col")?.classList.remove("is-collapsing");
+      if (pendingListCollapse) {
+        pendingListCollapse = false;
+        desktopSidebarLayout.listVisible = false;
+      }
     }
   );
 
@@ -23849,6 +24884,19 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   }
 
   if (modal.kind === "sponsors") {
+    const scrollEl = document.querySelector<HTMLElement>("#sponsors-modal-scroll");
+    const hintEl = document.querySelector<HTMLElement>("#sponsors-scroll-more-hint");
+    const updateScrollHint = () => {
+      if (!scrollEl || !hintEl) return;
+      const hasMore = scrollEl.scrollHeight - scrollEl.clientHeight - scrollEl.scrollTop > 12;
+      hintEl.hidden = !hasMore;
+    };
+    if (scrollEl && hintEl) {
+      scrollEl.addEventListener("scroll", updateScrollHint, { passive: true });
+      requestAnimationFrame(updateScrollHint);
+      updateScrollHint();
+    }
+
     document.querySelectorAll<HTMLButtonElement>("[data-sponsors-cat]").forEach((btn) => {
       btn.addEventListener("click", () => {
         if (modal.kind !== "sponsors") return;
@@ -23865,11 +24913,13 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       try {
         await refreshWelfareData(true, false);
         if (modal === cur) {
-          if (getActiveWelfareSponsors().length === 0) {
+          const nextItems = getActiveWelfareSponsors();
+          if (nextItems.length === 0) {
             await setModal({ kind: "none" });
             return;
           }
-          trackSponsorImpressions(getActiveWelfareSponsors(), "welfare");
+          trackSponsorImpressions(nextItems, "welfare");
+          cur.orderedIds = orderSponsorsWeighted(nextItems).map((it) => it.id);
         }
       } finally {
         if (modal === cur) {
@@ -23925,6 +24975,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     document.querySelector("#welfare-open-account-btn")?.addEventListener("click", () => {
       void openAccountModal();
     });
+    document.querySelectorAll<HTMLButtonElement>("[data-welfare-open-account]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        void openAccountModal();
+      });
+    });
 
     document.querySelector<HTMLInputElement>("#welfare-email-input")?.addEventListener("input", (ev) => {
       if (modal.kind === "welfare") {
@@ -23973,6 +25028,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           cur.emailHint = msg || t("验证码已发送，请查收邮件");
         }
       } catch (err) {
+        const retrySec = parseRetrySecondsFromError(err);
+        if (retrySec > 0) startWelfareEmailCodeCooldown(retrySec);
         if (modal === cur) {
           cur.error = String(err);
         }
@@ -24002,6 +25059,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       try {
         const msg = await invoke<string>("bind_account_email", { email, code });
         welfareEmailCodeCooldownUntil = 0;
+        savePersistedCooldown(WELFARE_EMAIL_COOLDOWN_KEY, 0);
         clearWelfareEmailCodeTimer();
         await refreshWelfareData(true, false);
         if (modal === cur) {
@@ -24020,31 +25078,36 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       }
     });
 
-    document.querySelector("#welfare-join-lottery-btn")?.addEventListener("click", async () => {
-      const cur = modal;
-      if (cur.kind !== "welfare" || cur.joining) return;
-      const roundId = welfareState.lottery?.round?.id ?? null;
-      cur.joining = true;
-      cur.error = undefined;
-      cur.message = undefined;
-      rerenderPreservingScroll();
-      try {
-        const res = await invoke<LotteryJoinResult>("join_lottery", { roundId });
-        trackFeature("lottery.join");
-        await refreshWelfareData(true, false);
-        if (modal === cur) {
-          cur.message = res.alreadyJoined ? t("你已报名本期抽奖") : t("报名成功，祝你好运！");
+    document.querySelectorAll<HTMLButtonElement>("[data-join-lottery-round]").forEach((btn) => {
+      btn.addEventListener("click", async (ev) => {
+        const cur = modal;
+        if (cur.kind !== "welfare" || cur.joining) return;
+        const roundId = (ev.currentTarget as HTMLButtonElement).dataset.joinLotteryRound ?? null;
+        if (!roundId) return;
+        cur.joining = true;
+        cur.joiningRoundId = roundId;
+        cur.error = undefined;
+        cur.message = undefined;
+        rerenderPreservingScroll();
+        try {
+          const res = await invoke<LotteryJoinResult>("join_lottery", { roundId });
+          trackFeature("lottery.join");
+          await refreshWelfareData(true, false);
+          if (modal === cur) {
+            cur.message = res.alreadyJoined ? t("你已报名本期抽奖") : t("报名成功，祝你好运！");
+          }
+        } catch (err) {
+          if (modal === cur) {
+            cur.error = String(err);
+          }
+        } finally {
+          if (modal === cur) {
+            cur.joining = false;
+            cur.joiningRoundId = null;
+            rerenderPreservingScroll();
+          }
         }
-      } catch (err) {
-        if (modal === cur) {
-          cur.error = String(err);
-        }
-      } finally {
-        if (modal === cur) {
-          cur.joining = false;
-          rerenderPreservingScroll();
-        }
-      }
+      });
     });
 
     document.querySelectorAll<HTMLButtonElement>("[data-welfare-copy]").forEach((btn) => {
@@ -24979,6 +26042,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   });
 
   document.querySelectorAll<HTMLElement>("[data-jump-provider]").forEach((btn) => {
+    if (btn.closest("#group-live-status-slot")) return;
     btn.addEventListener("click", async () => {
       if (modal.kind !== "none") return;
       const pid = btn.dataset.jumpProvider;
@@ -25926,7 +26990,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       tab: resolvedTab,
       minimizeToTray: state.settings.minimizeToTray,
       preventSleep: Boolean(state.settings.preventSleep),
-      telemetryEnabled: state.settings.telemetryEnabled ?? false,
+      telemetryEnabled: state.settings.telemetryEnabled ?? true,
       diagSummary: "",
       diagPreview: null,
       diagBusy: false,
@@ -25947,6 +27011,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       silentSyncIntervalMins: state.settings.silentSyncIntervalMins ?? 15,
       enableProtocolTransport: state.settings.enableProtocolTransport ?? true,
       museVideoAutoSwitchEnabled: Boolean(state.settings.museVideoAutoSwitchEnabled),
+      museDirectIncludeHistory: Boolean(state.settings.museDirectIncludeHistory),
       museVideoSwitchScope:
         state.settings.museVideoSwitchScope === "specific_group" ||
         state.settings.museVideoSwitchScope === "all"
@@ -26427,6 +27492,14 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         !hasOfficial || cur.showAdvancedServer
           ? cur.serverUrl.trim() || null
           : snapshot?.officialServerUrl?.trim() || null;
+      const savedResetCd = loadPersistedCooldown(RESET_EMAIL_COOLDOWN_KEY);
+      if (cur.resetCooldownUntilMs < savedResetCd) {
+        cur.resetCooldownUntilMs = savedResetCd;
+      }
+      if (cur.resetCooldownUntilMs > Date.now()) {
+        startAccountResetCodeTimer(cur);
+        return;
+      }
       cur.resetSending = true;
       cur.error = undefined;
       cur.hint = undefined;
@@ -26438,12 +27511,20 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           turnstileToken: tsToken || null,
         });
         if (needTs) resetTurnstileSlot("password_reset");
+        const until = Date.now() + Math.max(10, Number(cooldownSecs) || 60) * 1000;
+        savePersistedCooldown(RESET_EMAIL_COOLDOWN_KEY, until);
         if (modal === cur) {
-          cur.resetCooldownUntilMs = Date.now() + Math.max(10, Number(cooldownSecs) || 60) * 1000;
+          cur.resetCooldownUntilMs = until;
           cur.hint = t("验证码已发送至邮箱，请注意查收");
         }
       } catch (err) {
         if (needTs) resetTurnstileSlot("password_reset");
+        const retrySec = parseRetrySecondsFromError(err);
+        if (retrySec > 0) {
+          const until = Date.now() + retrySec * 1000;
+          savePersistedCooldown(RESET_EMAIL_COOLDOWN_KEY, until);
+          if (modal === cur) cur.resetCooldownUntilMs = until;
+        }
         if (modal === cur) cur.error = String(err);
       } finally {
         if (modal === cur) {
@@ -26995,6 +28076,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     modal.error = undefined;
     modal.copyHint = undefined;
     modal.webdavHint = undefined;
+    modal.syncDoneMsg = undefined;
     modal.resetE2eeOpen = false;
     modal.resetE2eePassDraft = "";
     modal.resetE2eeConfirmDraft = "";
@@ -27007,6 +28089,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     modal.error = undefined;
     modal.copyHint = undefined;
     modal.webdavHint = undefined;
+    modal.syncDoneMsg = undefined;
     modal.resetE2eeOpen = false;
     modal.resetE2eePassDraft = "";
     modal.resetE2eeConfirmDraft = "";
@@ -27019,6 +28102,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     modal.error = undefined;
     modal.copyHint = undefined;
     modal.webdavHint = undefined;
+    modal.syncDoneMsg = undefined;
     modal.resetE2eeOpen = false;
     modal.resetE2eePassDraft = "";
     modal.resetE2eeConfirmDraft = "";
@@ -27425,12 +28509,16 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     cur.selfHostedPullEventsBusy = true;
     cur.error = undefined;
     cur.webdavHint = undefined;
+    cur.syncDoneMsg = undefined;
     render();
     try {
       snapshot = await invoke<ManagerSnapshot>("self_hosted_sync_pull_events_now");
       syncViewModeFromSnapshot(snapshot);
       if (modal === cur) {
-        cur.webdavHint = snapshot.settings.webdav?.lastSyncStatus || t("实时消息同步完成");
+        const msg = snapshot.settings.webdav?.lastSyncStatus || t("实时消息同步完成");
+        cur.webdavHint = msg;
+        cur.syncDoneMsg = msg;
+        cur.syncDoneAtMs = Date.now();
       }
     } catch (err) {
       if (modal === cur) cur.error = String(err);
@@ -27566,6 +28654,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     cur.webdavPushBusy = true;
     cur.error = undefined;
     cur.webdavHint = undefined;
+    cur.syncDoneMsg = undefined;
     cur.importSummary = null;
     render();
     try {
@@ -27585,9 +28674,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         if (res.resolvedGistId) {
           cur.cloudGistIdDraft = res.resolvedGistId;
         }
-        cur.webdavHint =
+        const msg =
           t("已加密上传 {0} 个账号（含 {1} 个登录态，约 {2} KB）", res.accountCount, res.cookieAccountCount, kb) +
           gistNote;
+        cur.webdavHint = msg;
+        cur.syncDoneMsg = msg;
+        cur.syncDoneAtMs = Date.now();
       }
     } catch (err) {
       if (modal === cur) cur.error = String(err);
@@ -27608,6 +28700,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     cur.webdavPullBusy = true;
     cur.error = undefined;
     cur.webdavHint = undefined;
+    cur.syncDoneMsg = undefined;
     cur.importSummary = null;
     render();
     try {
@@ -27621,6 +28714,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       syncViewModeFromSnapshot(snapshot);
       if (modal === cur) {
         cur.importSummary = res.summary;
+        cur.syncDoneMsg = t("云端数据拉取并合并完成");
+        cur.syncDoneAtMs = Date.now();
       }
     } catch (err) {
       if (modal === cur) cur.error = String(err);
@@ -27694,6 +28789,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     cur.webdavAutoSaving = true;
     cur.error = undefined;
     cur.webdavHint = undefined;
+    cur.syncDoneMsg = undefined;
     render();
     try {
       const isSelfHosted = cur.cloudMode !== "webdav";
@@ -27711,6 +28807,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       syncViewModeFromSnapshot(snapshot);
       if (modal === cur) {
         cur.webdavHint = t("同步设置已保存");
+        cur.syncDoneMsg = t("同步设置已保存");
+        cur.syncDoneAtMs = Date.now();
       }
     } catch (err) {
       if (modal === cur) cur.error = String(err);
@@ -27795,6 +28893,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         cur.cloudConfigImportDraft = "";
         syncCloudModalDrafts(cur, snapshot);
         cur.webdavHint = t("已导入云端同步配置并完成首轮同步");
+        cur.syncDoneMsg = t("已导入云端同步配置并完成首轮同步");
+        cur.syncDoneAtMs = Date.now();
       }
     } catch (err) {
       if (modal === cur) cur.error = String(err);
@@ -28060,6 +29160,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       syncViewModeFromSnapshot(snapshot);
       if (modal === cur) {
         cur.importSummary = res.summary;
+        cur.syncDoneMsg = t("数据拉取并合并完成");
+        cur.syncDoneAtMs = Date.now();
       }
     } catch (err) {
       if (modal === cur) cur.error = String(err);
@@ -28082,6 +29184,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     cur.fileExportBusy = true;
     cur.error = undefined;
     cur.copyHint = undefined;
+    cur.syncDoneMsg = undefined;
     render();
     try {
       const res = await invoke<ExportSyncBundleResponse>("export_sync_bundle", {
@@ -28092,6 +29195,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       });
       if (modal === cur) {
         cur.fileExportResult = res;
+        cur.syncDoneMsg = t("加密备份文件已生成");
+        cur.syncDoneAtMs = Date.now();
       }
     } catch (err) {
       if (modal === cur) cur.error = String(err);
@@ -28141,6 +29246,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     if (cur.kind !== "sync" || cur.fileImportBusy) return;
     cur.fileImportBusy = true;
     cur.error = undefined;
+    cur.syncDoneMsg = undefined;
     cur.importSummary = null;
     render();
     try {
@@ -28154,6 +29260,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       syncViewModeFromSnapshot(snapshot);
       if (modal === cur) {
         cur.importSummary = res.summary;
+        cur.syncDoneMsg = t("备份文件解密并合并导入完成");
+        cur.syncDoneAtMs = Date.now();
       }
     } catch (err) {
       if (modal === cur) cur.error = String(err);
@@ -28265,12 +29373,6 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     document.querySelector<HTMLInputElement>("#relay-bypass-tun-checkbox")?.addEventListener("change", (ev) => {
       if (modal.kind !== "proxy-pool" || modal.relaySaving) return;
       modal.relayBypassTunDraft = (ev.currentTarget as HTMLInputElement).checked;
-      modal.relayError = undefined;
-      modal.relaySavedMsg = undefined;
-    });
-    document.querySelector<HTMLInputElement>("#relay-enable-ipv6-checkbox")?.addEventListener("change", (ev) => {
-      if (modal.kind !== "proxy-pool" || modal.relaySaving) return;
-      modal.relayEnableIpv6Draft = (ev.currentTarget as HTMLInputElement).checked;
       modal.relayError = undefined;
       modal.relaySavedMsg = undefined;
     });
@@ -28433,12 +29535,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           .split(/[|,，\s]+/)
           .map((s) => s.trim().toLowerCase())
           .filter(Boolean);
-        const mapped = fetched.map((n, idx) => ({
+        const mapped = fetched.map((n) => ({
           ...n,
           enabled:
             terms.length > 0
               ? terms.some((t) => n.name.toLowerCase().includes(t))
-              : idx < 40,
+              : true,
         }));
         if (modal === cur) {
           cur.subNodes = mapped;
@@ -28506,6 +29608,33 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           node.enabled = cb.checked;
         }
         render();
+      });
+    });
+    document.querySelectorAll<HTMLButtonElement>("[data-check-pool-node-purity]").forEach((btn) => {
+      btn.addEventListener("click", async (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        const nodeId = btn.dataset.checkPoolNodePurity;
+        const poolId = btn.dataset.purityPoolId;
+        if (!nodeId || !poolId) return;
+        if (poolNodePurityMap.get(nodeId)?.loading) return;
+        poolNodePurityMap.set(nodeId, { loading: true });
+        render();
+        try {
+          const report = await invoke<IpPurityReport>("check_ip_purity", {
+            ip: null,
+            providerId: "muse",
+            accountUuid: null,
+            proxyPoolId: poolId,
+            proxyPoolNodeId: nodeId,
+          });
+          poolNodePurityMap.set(nodeId, { report });
+        } catch (err) {
+          poolNodePurityMap.set(nodeId, { error: t("节点纯净度检测失败：{0}", String(err)) });
+        }
+        if (modal.kind === "proxy-pool") {
+          render();
+        }
       });
     });
 
@@ -28683,6 +29812,16 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       modal.testTargetProviderId = (ev.currentTarget as HTMLSelectElement).value || "generic";
     });
 
+    document.querySelectorAll<HTMLButtonElement>("[data-pool-geo-filter]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        if (modal.kind !== "proxy-pool" || modal.sourceTab !== "sub") return;
+        const key = (btn.dataset.poolGeoFilter ?? "").trim();
+        modal.subFilterDraft =
+          modal.subFilterDraft.trim().toLowerCase() === key.toLowerCase() ? "" : key;
+        render();
+      });
+    });
+
     document.querySelector("#pool-test-btn")?.addEventListener("click", async () => {
       const cur = modal;
       if (cur.kind !== "proxy-pool" || cur.testing || cur.subFetching) return;
@@ -28716,6 +29855,21 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       cur.error = undefined;
       if (targetTab === "sub") {
         cur.subError = undefined;
+        cur.subTestMap = {};
+        cur.poolTestProgress = {
+          total: cur.subNodes.filter((n) => n.enabled).length,
+          completed: 0,
+        };
+      } else {
+        cur.testResults = [];
+        const manualLines = cur.proxiesDraft
+          .split(/\r?\n/)
+          .map((s) => s.trim())
+          .filter((s) => s && !s.startsWith("#"));
+        cur.poolTestProgress = {
+          total: manualLines.length,
+          completed: 0,
+        };
       }
       render();
       try {
@@ -29911,6 +31065,34 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
   });
 
+  document.querySelectorAll<HTMLButtonElement>("[data-check-account-purity]").forEach((btn) => {
+    btn.addEventListener("click", async (ev) => {
+      ev.stopPropagation();
+      const purityKey = btn.dataset.checkAccountPurity;
+      if (!purityKey) return;
+      const sep = purityKey.indexOf("::");
+      if (sep <= 0) return;
+      const pid = purityKey.slice(0, sep);
+      const uuid = purityKey.slice(sep + 2);
+      if (accountIpPurityMap.get(purityKey)?.loading) return;
+      accountIpPurityMap.set(purityKey, { loading: true });
+      rerenderPreservingScroll();
+      try {
+        const report = await invoke<IpPurityReport>("check_ip_purity", {
+          ip: null,
+          providerId: pid,
+          accountUuid: uuid,
+          proxyPoolId: null,
+          proxyPoolNodeId: null,
+        });
+        accountIpPurityMap.set(purityKey, { report });
+      } catch (err) {
+        accountIpPurityMap.set(purityKey, { error: t("IP 纯净度检测失败：{0}", String(err)) });
+      }
+      rerenderPreservingScroll();
+    });
+  });
+
   document.querySelectorAll<HTMLElement>("[data-switch-muse-video-origin]").forEach((btn) => {
     btn.addEventListener("click", async (ev) => {
       ev.stopPropagation();
@@ -30422,10 +31604,19 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     const targetPool = nextPoolId
       ? (state.proxyPools ?? []).find((p) => p.id === nextPoolId)
       : undefined;
-    modal.proxyPoolNodeIdDraft =
-      targetPool && !targetPool.dynamicRotating
-        ? (buildPoolNodeOptions(targetPool)[0]?.id ?? "")
-        : "";
+    if (targetPool && !targetPool.dynamicRotating) {
+      const opts = buildPoolNodeOptions(targetPool);
+      if (modal.kind === "add" && modal.batchMode && opts.length >= 2) {
+        modal.proxyPoolNodeIdDraft = BATCH_BALANCED_NODE_ID;
+      } else {
+        modal.proxyPoolNodeIdDraft = pickLeastLoadedPoolNodeId(
+          opts,
+          buildPoolNodeUsageMap(state.accounts, targetPool.id)
+        );
+      }
+    } else {
+      modal.proxyPoolNodeIdDraft = "";
+    }
     modal.proxyTestResult = null;
     modal.error = undefined;
     render();
@@ -30502,28 +31693,102 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     currentModal.proxyTesting = true;
     currentModal.proxyTestResult = null;
     currentModal.error = undefined;
+    const relayModeInit =
+      isMobilePlatform(state.platform) && currentModal.proxyRelayModeDraft === "relay"
+        ? "system"
+        : (currentModal.proxyRelayModeDraft ?? "system");
+    const draftRaw = currentModal.proxyDraft.trim();
+    const draftPool = currentModal.proxyPoolIdDraft
+      ? (state.proxyPools ?? []).find((pl) => pl.id === currentModal.proxyPoolIdDraft) ?? null
+      : null;
+    const initHasRelay = !draftPool && relayModeInit === "relay";
+    const initRelayLabel = initHasRelay
+      ? (currentModal.proxyRelayUrlDraft ?? "").trim() ||
+        (state.settings.relayProxy?.enabled ? t("全局前置线路") : "")
+      : "";
+    const initLandingLabel = draftPool
+      ? draftPool.name
+      : (() => {
+          const atIdx = draftRaw.lastIndexOf("@");
+          const clean = atIdx >= 0 ? draftRaw.slice(atIdx + 1) : draftRaw.replace(/^[a-z0-9+.-]+:\/\//i, "");
+          return clean.split(/[/?#]/)[0] || clean;
+        })();
+    const initProvSpec = state.providers.find((p) => p.id === pid);
+    currentModal.proxyTestStage = {
+      testing: true,
+      stage: initHasRelay ? "relay" : "landing",
+      hasRelay: initHasRelay,
+      relayLabel: initRelayLabel || undefined,
+      landingLabel: initLandingLabel || undefined,
+      targetLabel: initProvSpec ? localizeProviderShortName(initProvSpec) : pid,
+    };
     render();
     try {
-      const relayMode =
-        isMobilePlatform(state.platform) && currentModal.proxyRelayModeDraft === "relay"
-          ? "system"
-          : (currentModal.proxyRelayModeDraft ?? "system");
+      const relayMode = relayModeInit;
+      const testPoolId = currentModal.proxyPoolIdDraft.trim() || null;
+      let testPoolNodeId = currentModal.proxyPoolNodeIdDraft.trim() || null;
+      if (testPoolId && testPoolNodeId === BATCH_BALANCED_NODE_ID) {
+        const tp = (state.proxyPools ?? []).find((p) => p.id === testPoolId);
+        testPoolNodeId = tp
+          ? pickLeastLoadedPoolNodeId(
+              buildPoolNodeOptions(tp),
+              buildPoolNodeUsageMap(state.accounts, tp.id)
+            ) || null
+          : null;
+      }
       const res = await invoke<ProxyTestResult>("test_account_proxy", {
         providerId: pid,
         proxyUrl: currentModal.proxyDraft.trim(),
         accountUuid: currentModal.kind === "rename" ? currentModal.account.uuid : null,
-        proxyPoolId: currentModal.proxyPoolIdDraft.trim() || null,
-        proxyPoolNodeId: currentModal.proxyPoolNodeIdDraft.trim() || null,
+        proxyPoolId: testPoolId,
+        proxyPoolNodeId: testPoolNodeId,
         proxyViaRelay: relayMode === "relay",
         proxyRelayUrl: relayMode === "relay" ? (currentModal.proxyRelayUrlDraft ?? "").trim() || null : null,
         proxySkipSystemProxy: relayMode === "none",
       });
       if (modal === currentModal) {
         currentModal.proxyTestResult = res;
+        const prev = currentModal.proxyTestStage;
+        currentModal.proxyTestStage = {
+          testing: false,
+          stage: "done",
+          hasRelay: Boolean(res.relayLabel || prev?.hasRelay),
+          relayLabel: res.relayLabel ?? prev?.relayLabel,
+          relayIp: res.relayIp ?? prev?.relayIp,
+          relayLocation: res.relayLocation ?? prev?.relayLocation,
+          landingLabel: res.landingLabel ?? prev?.landingLabel,
+          targetHost: res.targetHost,
+          targetLabel: initProvSpec ? localizeProviderShortName(initProvSpec) : res.targetHost,
+          latencyMs: res.latencyMs,
+          exitIp: res.exitIp,
+          exitLocation: res.exitLocation,
+          exitPurity: res.exitPurity ?? null,
+          ok: res.ok,
+          message: res.message,
+        };
+        if (currentModal.kind === "rename" && res.exitPurity) {
+          accountIpPurityMap.set(`${currentModal.account.providerId}::${currentModal.account.uuid}`, {
+            report: res.exitPurity,
+          });
+        }
       }
     } catch (err) {
       if (modal === currentModal) {
         currentModal.error = String(err);
+        const prev = currentModal.proxyTestStage;
+        currentModal.proxyTestStage = {
+          testing: false,
+          stage: "error",
+          hasRelay: Boolean(prev?.hasRelay),
+          relayLabel: prev?.relayLabel,
+          relayIp: prev?.relayIp,
+          relayLocation: prev?.relayLocation,
+          landingLabel: prev?.landingLabel,
+          targetHost: prev?.targetHost,
+          targetLabel: prev?.targetLabel,
+          ok: false,
+          message: String(err),
+        };
       }
     } finally {
       currentModal.proxyTesting = false;
@@ -30817,6 +32082,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   document.querySelector<HTMLInputElement>("#modal-muse-video-autoswitch-checkbox")?.addEventListener("change", (ev) => {
     if (modal.kind === "settings") {
       modal.museVideoAutoSwitchEnabled = (ev.currentTarget as HTMLInputElement).checked;
+    }
+  });
+  document.querySelector<HTMLInputElement>("#modal-muse-direct-include-history-checkbox")?.addEventListener("change", (ev) => {
+    if (modal.kind === "settings") {
+      modal.museDirectIncludeHistory = (ev.currentTarget as HTMLInputElement).checked;
     }
   });
   document.querySelector<HTMLSelectElement>("#modal-muse-video-scope-select")?.addEventListener("change", (ev) => {
@@ -31235,7 +32505,23 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   document.querySelectorAll<HTMLButtonElement>("[data-add-mode]").forEach((btn) => {
     btn.addEventListener("click", () => {
       if (modal.kind !== "add" || modal.saving) return;
-      modal.batchMode = btn.dataset.addMode === "batch";
+      const nextBatch = btn.dataset.addMode === "batch";
+      modal.batchMode = nextBatch;
+      const addPoolId = modal.proxyPoolIdDraft;
+      const targetPool = addPoolId
+        ? (state.proxyPools ?? []).find((p) => p.id === addPoolId)
+        : undefined;
+      if (targetPool && !targetPool.dynamicRotating) {
+        const opts = buildPoolNodeOptions(targetPool);
+        if (nextBatch && opts.length >= 2) {
+          modal.proxyPoolNodeIdDraft = BATCH_BALANCED_NODE_ID;
+        } else if (!nextBatch && modal.proxyPoolNodeIdDraft === BATCH_BALANCED_NODE_ID) {
+          modal.proxyPoolNodeIdDraft = pickLeastLoadedPoolNodeId(
+            opts,
+            buildPoolNodeUsageMap(state.accounts, targetPool.id)
+          );
+        }
+      }
       modal.error = undefined;
       render();
     });
@@ -33307,6 +34593,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         const proxyRelayUrl =
           proxyViaRelay ? (currentModal.proxyRelayUrlDraft ?? "").trim() || undefined : undefined;
         let done = false;
+        const distributePoolNodes =
+          Boolean(proxyPoolId && proxyPoolNodeId === BATCH_BALANCED_NODE_ID);
         try {
           const res = await invoke<BatchImportAccountsUiResult & { snapshot: ManagerSnapshot }>(
             "plugin:pro|batch_import_accounts",
@@ -33316,7 +34604,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
               proxyUrl: proxyUrl ?? "",
               timezone,
               proxyPoolId: proxyPoolId || undefined,
-              proxyPoolNodeId: proxyPoolNodeId || undefined,
+              proxyPoolNodeId: distributePoolNodes ? undefined : proxyPoolNodeId || undefined,
+              distributePoolNodes: distributePoolNodes || undefined,
               proxyViaRelay,
               proxyRelayUrl,
               proxySkipSystemProxy,
@@ -33493,6 +34782,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           translationSecondaryLang: currentModal.translationSecondaryLang,
           translationMuseUuids: currentModal.translationMuseUuids,
           museVideoAutoSwitchEnabled: currentModal.museVideoAutoSwitchEnabled,
+          museDirectIncludeHistory: currentModal.museDirectIncludeHistory,
           museVideoSwitchScope: currentModal.museVideoSwitchScope,
           museVideoSwitchGroup: currentModal.museVideoSwitchGroup,
           museVideoCooldownHours: currentModal.museVideoCooldownHours,
@@ -35257,8 +36547,40 @@ async function bootstrap(): Promise<void> {
     activeComposerPasteHandler(ev);
   });
 
-  const STREAM_RENDER_INTERVAL_MS = 100;
+  const getStreamRenderIntervalMs = (contentLen: number): number => {
+    const base = contentLen <= 4000 ? 100 : contentLen <= 15000 ? 180 : 320;
+    return streamRenderStates.size >= 4 ? Math.max(base, 180) : base;
+  };
+  let snapshotRenderRaf: number | null = null;
+  let snapshotRenderTimer: number | null = null;
+  let lastSnapshotRenderMs = 0;
+  const SNAPSHOT_RENDER_MIN_INTERVAL_MS = 120;
+  const flushCoalescedSnapshotRender = (): void => {
+    snapshotRenderRaf = null;
+    snapshotRenderTimer = null;
+    lastSnapshotRenderMs = Date.now();
+    render();
+    restoreScrollPosition();
+  };
+  const scheduleCoalescedSnapshotRender = (): void => {
+    if (snapshotRenderRaf !== null || snapshotRenderTimer !== null) return;
+    const elapsed = Date.now() - lastSnapshotRenderMs;
+    if (elapsed >= SNAPSHOT_RENDER_MIN_INTERVAL_MS) {
+      snapshotRenderRaf = requestAnimationFrame(flushCoalescedSnapshotRender);
+    } else {
+      snapshotRenderTimer = window.setTimeout(() => {
+        snapshotRenderTimer = null;
+        if (snapshotRenderRaf === null) {
+          snapshotRenderRaf = requestAnimationFrame(flushCoalescedSnapshotRender);
+        }
+      }, SNAPSHOT_RENDER_MIN_INTERVAL_MS - elapsed);
+    }
+  };
   const streamRenderStates = new Map<string, { timer: number | null; lastPaintMs: number }>();
+  const rafDirtyStreams = new Map<string, { key: string; id: string }>();
+  let streamBatchRaf: number | null = null;
+  let groupPatchStatusRaf: number | null = null;
+  const groupPatchScrollContainers = new Set<HTMLElement>();
   const clearPendingStreamRenders = (): void => {
     for (const st of streamRenderStates.values()) {
       if (st.timer !== null) {
@@ -35267,9 +36589,14 @@ async function bootstrap(): Promise<void> {
       }
     }
     streamRenderStates.clear();
+    rafDirtyStreams.clear();
+    if (streamBatchRaf !== null) {
+      cancelAnimationFrame(streamBatchRaf);
+      streamBatchRaf = null;
+    }
   };
-  const paintStreamMessageNow = (key: string, id: string): void => {
-    if (!snapshot) return;
+  const paintStreamMessageDomOnly = (key: string, id: string): HTMLElement | null => {
+    if (!snapshot) return null;
     const group = snapshot.groupChats.find((entry) => `group:${entry.id}` === key);
     const chat = group
       ? undefined
@@ -35279,25 +36606,76 @@ async function bootstrap(): Promise<void> {
     const message =
       (group ?? chat)?.messages.find((entry) => entry.id === id) ??
       chat?.archivedTopics?.flatMap((topic) => topic.messages).find((entry) => entry.id === id);
-    if (!message || !["streaming", "queued", "sending"].includes(message.status)) return;
+    if (!message || !["streaming", "queued", "sending"].includes(message.status)) return null;
+    if (group ? groupSearchQuery : directSearchQuery) return null;
     const container = document.querySelector<HTMLElement>(
       `.group-messages[data-chat-scroll-key="${CSS.escape(key)}"]`
     );
-    if (!container) return;
-    const body = container.querySelector<HTMLElement>(
-      `.group-msg[data-msg-id="${CSS.escape(id)}"] .group-msg-text`
+    if (!container) return null;
+    const msgEl = container.querySelector<HTMLElement>(
+      `.group-msg[data-msg-id="${CSS.escape(id)}"]`
     );
-    if (!body || (group ? groupSearchQuery : directSearchQuery)) {
-      if (imeComposing) pendingRenderAfterComposition = true;
-      else rerenderPreservingScroll();
-      return;
+    if (!msgEl) return null;
+    let body = msgEl.querySelector<HTMLElement>(".group-msg-text");
+    if (!body) {
+      const pending = msgEl.querySelector<HTMLElement>(".group-msg-pending");
+      if (!pending) return null;
+      body = document.createElement("div");
+      body.className = "group-msg-text md-rendered";
+      pending.replaceWith(body);
     }
-    const atBottom = chatScrollStates[key]?.atBottom ?? true;
     body.innerHTML = renderMessageTextWithMentions(
       message.content,
       group ? computeGroupMemberAliasesForRender(snapshot, group) : []
     );
-    if (atBottom) setChatScrollTopProgrammatically(container, container.scrollHeight, true);
+    return (chatScrollStates[key]?.atBottom ?? true) ? container : null;
+  };
+  const flushDirtyStreamBatch = (): void => {
+    streamBatchRaf = null;
+    const containersToScroll = new Set<HTMLElement>();
+    const items = Array.from(rafDirtyStreams.values());
+    rafDirtyStreams.clear();
+    for (const { key, id } of items) {
+      const container = paintStreamMessageDomOnly(key, id);
+      if (container) containersToScroll.add(container);
+    }
+    for (const container of containersToScroll) {
+      setChatScrollTopProgrammatically(container, container.scrollHeight, true);
+    }
+  };
+  const enqueueStreamPaint = (key: string, id: string): void => {
+    rafDirtyStreams.set(`${key}:${id}`, { key, id });
+    if (streamBatchRaf === null) {
+      streamBatchRaf = requestAnimationFrame(flushDirtyStreamBatch);
+    }
+  };
+  const scheduleGroupPatchStatusFlush = (scrollContainer?: HTMLElement | null): void => {
+    if (scrollContainer) groupPatchScrollContainers.add(scrollContainer);
+    if (groupPatchStatusRaf !== null) return;
+    groupPatchStatusRaf = requestAnimationFrame(() => {
+      groupPatchStatusRaf = null;
+      if (snapshot && modal.kind === "none" && viewMode === "groups") {
+        const activeGroup = resolveEffectiveActiveGroup(snapshot);
+        if (activeGroup) {
+          const liveSlot = document.querySelector<HTMLElement>("#group-live-status-slot");
+          if (liveSlot) {
+            liveSlot.innerHTML = renderGroupLiveStatusSlotHtml(snapshot, activeGroup);
+          }
+          const stopWrap = document.querySelector<HTMLElement>(".wx-toolbar-stop-wrap");
+          if (stopWrap) {
+            stopWrap.innerHTML = renderGroupStopButtonHtml(activeGroup);
+          }
+          bindGroupLiveStatusEvents();
+        }
+      }
+      const containers = Array.from(groupPatchScrollContainers);
+      groupPatchScrollContainers.clear();
+      for (const container of containers) {
+        if (container.isConnected) {
+          setChatScrollTopProgrammatically(container, container.scrollHeight, true);
+        }
+      }
+    });
   };
 
   await Promise.allSettled([
@@ -35317,19 +36695,20 @@ async function bootstrap(): Promise<void> {
     message.content = content;
     const stateKey = `${key}:${id}`;
     const now = Date.now();
+    const minInterval = getStreamRenderIntervalMs(content.length);
     let st = streamRenderStates.get(stateKey);
     if (!st) {
       st = { timer: null, lastPaintMs: 0 };
       streamRenderStates.set(stateKey, st);
     }
     const elapsed = now - st.lastPaintMs;
-    if (elapsed >= STREAM_RENDER_INTERVAL_MS) {
+    if (elapsed >= minInterval) {
       if (st.timer !== null) {
         window.clearTimeout(st.timer);
         st.timer = null;
       }
       st.lastPaintMs = now;
-      paintStreamMessageNow(key, id);
+      enqueueStreamPaint(key, id);
     } else if (st.timer === null) {
       st.timer = window.setTimeout(() => {
         const cur = streamRenderStates.get(stateKey);
@@ -35337,12 +36716,78 @@ async function bootstrap(): Promise<void> {
           cur.timer = null;
           cur.lastPaintMs = Date.now();
         }
-        paintStreamMessageNow(key, id);
-      }, STREAM_RENDER_INTERVAL_MS - elapsed);
+        enqueueStreamPaint(key, id);
+      }, minInterval - elapsed);
     }
       }, { target: "manager" }),
       3000,
       "listen:manager-stream-text"
+    ),
+    withBootTimeout(
+      listen<{ groupId: string; message: GroupChatMessage }>("manager-group-message-patch", ({ payload: { groupId, message } }) => {
+    if (!snapshot) return;
+    const group = snapshot.groupChats.find((g) => g.id === groupId);
+    if (!group) return;
+    const idx = group.messages.findIndex((m) => m.id === message.id);
+    if (idx >= 0) {
+      group.messages[idx] = message;
+    } else {
+      group.messages.push(message);
+    }
+    const streamKey = `group:${groupId}:${message.id}`;
+    const pendingSt = streamRenderStates.get(streamKey);
+    if (pendingSt?.timer !== null && pendingSt?.timer !== undefined) {
+      window.clearTimeout(pendingSt.timer);
+    }
+    streamRenderStates.delete(streamKey);
+    rafDirtyStreams.delete(streamKey);
+
+    const canPatchInPlace =
+      modal.kind === "none" &&
+      !hasActiveExtensionModal() &&
+      viewMode === "groups" &&
+      resolveEffectiveActiveGroup(snapshot)?.id === groupId &&
+      !groupSearchQuery.trim() &&
+      !findDesktopExtensionTab(desktopTab)?.fullWidthStage;
+    if (canPatchInPlace && idx >= 0) {
+      const scrollKey = `group:${groupId}`;
+      const container = document.querySelector<HTMLElement>(
+        `.group-messages[data-chat-scroll-key="${CSS.escape(scrollKey)}"]`
+      );
+      const existingEl = container?.querySelector<HTMLElement>(
+        `.group-msg[data-msg-id="${CSS.escape(message.id)}"]`
+      );
+      if (container && existingEl) {
+        const atBottom = chatScrollStates[scrollKey]?.atBottom ?? true;
+        const memberAliases = computeGroupMemberAliasesForRender(snapshot, group);
+        const groupAliasCounts = new Map<string, number>();
+        for (const m of group.members) {
+          const meta = resolveMemberMeta(snapshot, m);
+          const k = meta.alias.trim().toLowerCase();
+          groupAliasCounts.set(k, (groupAliasCounts.get(k) ?? 0) + 1);
+        }
+        const tpl = document.createElement("div");
+        tpl.innerHTML = renderSingleGroupMessageHtml(
+          snapshot,
+          group,
+          memberAliases,
+          groupAliasCounts,
+          message,
+          false
+        );
+        const nextEl = tpl.querySelector<HTMLElement>(".group-msg");
+        if (nextEl) {
+          existingEl.replaceWith(nextEl);
+          bindGroupMessageRegionEvents(snapshot, nextEl);
+          scheduleGroupPatchStatusFlush(atBottom ? container : null);
+          return;
+        }
+      }
+    }
+    scheduleCoalescedSnapshotRender();
+      }, { target: "manager" }),
+      3000,
+      "listen:manager-group-message-patch"
     ),
     withBootTimeout(
       listen<ManagerSnapshot>("manager-state-changed", (event) => {
@@ -35451,8 +36896,7 @@ async function bootstrap(): Promise<void> {
     if (snapshot!.activeAccount || !snapshot!.switchingAccount) {
       optimisticSwitching = null;
     }
-    render();
-    restoreScrollPosition();
+    scheduleCoalescedSnapshotRender();
       }),
       3000,
       "listen:manager-state-changed"
@@ -35662,7 +37106,10 @@ async function bootstrap(): Promise<void> {
       groupRoundExpanded = !groupRoundExpanded;
       const liveSlot = document.querySelector<HTMLElement>("#group-live-status-slot");
       const grp = snapshot?.groupChats.find((g) => g.id === snapshot?.activeGroupId);
-      if (liveSlot && snapshot && grp) liveSlot.innerHTML = renderGroupLiveStatusSlotHtml(snapshot, grp);
+      if (liveSlot && snapshot && grp) {
+        liveSlot.innerHTML = renderGroupLiveStatusSlotHtml(snapshot, grp);
+        bindGroupLiveStatusEvents();
+      }
       return;
     }
     const choiceBtn = target?.closest<HTMLButtonElement>(".muse-choice-btn");
@@ -35940,6 +37387,183 @@ async function bootstrap(): Promise<void> {
 
   void listen<string>("welfare-refresh", () => {
     void refreshWelfareData(true, true);
+  });
+
+  let poolTelemetryPatchTimer: number | null = null;
+  const patchPoolTelemetryDom = () => {
+    poolTelemetryPatchTimer = null;
+    if (modal.kind !== "proxy-pool") return;
+    const curModal = modal;
+    const isEn = getLanguage() === "en";
+    const host = document.querySelector<HTMLElement>("#pool-telemetry-host");
+    if (host) {
+      const items: PoolTelemetryItem[] =
+        curModal.sourceTab === "sub"
+          ? curModal.subNodes
+              .filter((n) => n.enabled || Boolean(curModal.subTestMap?.[n.id]))
+              .map((n) => {
+                const r = curModal.subTestMap?.[n.id];
+                return {
+                  id: n.id,
+                  label: n.name,
+                  ok: r?.ok,
+                  latencyMs: r?.latencyMs,
+                  message: r?.message,
+                  pending: Boolean(curModal.testing) && n.enabled && !r,
+                };
+              })
+          : (curModal.testResults ?? []).map((r, idx) => ({
+              id: r.nodeId || `manual-${idx}`,
+              label: r.proxy,
+              ok: r.ok,
+              latencyMs: r.latencyMs,
+              message: r.message,
+            }));
+      const total =
+        curModal.poolTestProgress && curModal.poolTestProgress.total > 0
+          ? curModal.poolTestProgress.total
+          : items.length;
+      const completed =
+        curModal.poolTestProgress?.completed ?? items.filter((i) => typeof i.ok === "boolean").length;
+      const poolsList = snapshot?.proxyPools ?? [];
+      const rp = curModal.relayPoolIdDraft
+        ? poolsList.find((p) => p.id === curModal.relayPoolIdDraft) ?? null
+        : null;
+      const relayLbl = curModal.relayEnabledDraft
+        ? rp
+          ? rp.name
+          : (curModal.relayManualUrlDraft || "").trim()
+        : "";
+      host.innerHTML = renderPoolTelemetryStripHtml({
+        testing: Boolean(curModal.testing),
+        total,
+        completed,
+        hasRelay: Boolean(curModal.relayEnabledDraft),
+        relayLabel: relayLbl,
+        items,
+        activeGeoFilter: curModal.sourceTab === "sub" ? curModal.subFilterDraft : "",
+        english: isEn,
+      });
+      host.querySelectorAll<HTMLButtonElement>("[data-pool-geo-filter]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          if (modal.kind !== "proxy-pool" || modal.sourceTab !== "sub") return;
+          const key = (btn.dataset.poolGeoFilter ?? "").trim();
+          modal.subFilterDraft =
+            modal.subFilterDraft.trim().toLowerCase() === key.toLowerCase() ? "" : key;
+          render();
+        });
+      });
+    }
+    if (curModal.sourceTab === "sub") {
+      let bestId = "";
+      let bestMs = Infinity;
+      for (const n of curModal.subNodes) {
+        const r = curModal.subTestMap?.[n.id];
+        if (r?.ok && r.latencyMs > 0 && r.latencyMs < bestMs) {
+          bestMs = r.latencyMs;
+          bestId = n.id;
+        }
+      }
+      document.querySelectorAll<HTMLElement>("[data-sub-row-id]").forEach((row) => {
+        const id = row.dataset.subRowId ?? "";
+        const r = curModal.subTestMap?.[id];
+        row.classList.toggle("is-champion", Boolean(bestId && id === bestId));
+        if (!r) return;
+        row.classList.remove("is-probing");
+        const slot = row.querySelector<HTMLElement>(".pool-sub-latency-slot");
+        if (!slot) return;
+        if (r.ok) {
+          const cls = r.latencyMs < 300 ? "fast" : r.latencyMs <= 1000 ? "medium" : "slow";
+          const pct =
+            r.latencyMs <= 80
+              ? 100
+              : r.latencyMs >= 1500
+                ? 18
+                : Math.round(100 - ((r.latencyMs - 80) / (1500 - 80)) * 82);
+          slot.innerHTML = `<span class="pool-latency-cell"><span class="pool-latency-bar"><i class="${cls}" style="width:${pct}%"></i></span><span class="pool-sub-latency ${cls}" title="${escapeHtml(r.message || `${r.latencyMs}ms`)}">${r.latencyMs}ms</span></span>`;
+        } else {
+          const shortErr = /403|451|受限|封锁|拦截/.test(r.message)
+            ? t("受限")
+            : /429|限流/.test(r.message)
+              ? t("限流")
+              : /407|鉴权/.test(r.message)
+                ? t("鉴权")
+                : /\btimeout\b(?!\s*=)|超时/i.test(r.message)
+                  ? t("超时")
+                  : t("失败");
+          slot.innerHTML = `<span class="pool-sub-latency err" title="${escapeHtml(r.message)}">${shortErr}</span>`;
+        }
+      });
+    }
+  };
+  void listen<{
+    stage: "relay" | "landing" | "exit_ip";
+    hasRelay?: boolean;
+    relayLabel?: string;
+    relayIp?: string;
+    relayLocation?: string;
+    landingLabel?: string;
+    targetHost?: string;
+    latencyMs?: number;
+  }>("proxy-test-stage", (event) => {
+    if (modal.kind !== "add" && modal.kind !== "rename") return;
+    if (!modal.proxyTesting) return;
+    const p = event.payload;
+    const prev = modal.proxyTestStage;
+    modal.proxyTestStage = {
+      testing: true,
+      stage: p.stage,
+      hasRelay: Boolean(p.hasRelay ?? prev?.hasRelay),
+      relayLabel: p.relayLabel ?? prev?.relayLabel,
+      relayIp: p.relayIp ?? prev?.relayIp,
+      relayLocation: p.relayLocation ?? prev?.relayLocation,
+      landingLabel: p.landingLabel ?? prev?.landingLabel,
+      targetHost: p.targetHost || prev?.targetHost,
+      targetLabel: prev?.targetLabel || p.targetHost,
+      latencyMs: typeof p.latencyMs === "number" ? p.latencyMs : prev?.latencyMs,
+    };
+    const host = document.querySelector<HTMLElement>("#proxy-hop-trace-host");
+    if (host) {
+      host.innerHTML = renderProxyHopTraceHtml(modal.proxyTestStage, getLanguage() === "en");
+    }
+  });
+  void listen<{
+    runId?: string;
+    phase: "start" | "item" | "done";
+    total: number;
+    completed: number;
+    nodeId?: string | null;
+    proxy?: string;
+    ok?: boolean;
+    latencyMs?: number;
+    message?: string;
+  }>("proxy-pool-test-progress", (event) => {
+    if (modal.kind !== "proxy-pool" || !modal.testing) return;
+    const p = event.payload;
+    modal.poolTestProgress = {
+      runId: p.runId,
+      total: p.total,
+      completed: p.completed,
+    };
+    if (p.phase === "item" && p.nodeId && modal.sourceTab === "sub") {
+      modal.subTestMap = modal.subTestMap ?? {};
+      modal.subTestMap[p.nodeId] = {
+        ok: Boolean(p.ok),
+        latencyMs: Number(p.latencyMs ?? 0),
+        message: p.message ?? "",
+      };
+    } else if (p.phase === "item" && !p.nodeId && modal.sourceTab === "manual" && p.proxy) {
+      modal.testResults = modal.testResults ?? [];
+      modal.testResults.push({
+        proxy: p.proxy,
+        ok: Boolean(p.ok),
+        latencyMs: Number(p.latencyMs ?? 0),
+        message: p.message ?? "",
+      });
+    }
+    if (poolTelemetryPatchTimer === null) {
+      poolTelemetryPatchTimer = window.setTimeout(patchPoolTelemetryDom, 90);
+    }
   });
 
   void listen<ProLicenseStatusSnapshot>("pro-license-updated", (event) => {

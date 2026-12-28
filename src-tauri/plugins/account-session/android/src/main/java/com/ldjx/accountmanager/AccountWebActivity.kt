@@ -85,6 +85,7 @@ class AccountWebActivity : AppCompatActivity() {
     private lateinit var popupOverlayRoot: LinearLayout
     private lateinit var popupDomainLabel: TextView
     private lateinit var popupWebContainer: FrameLayout
+    private lateinit var popupLoadingView: ProgressBar
     private lateinit var downloadBannerRoot: LinearLayout
     private lateinit var downloadBannerText: TextView
     private lateinit var downloadOpenBtn: Button
@@ -99,6 +100,7 @@ class AccountWebActivity : AppCompatActivity() {
     private var popupWebView: WebView? = null
     private var mainInputEnabled: Boolean = false
     private var popupInputEnabled: Boolean = false
+    private var popupCommitted: Boolean = false
     private var isConnectorOAuthPopup: Boolean = false
     private var isConnectorOAuthMain: Boolean = false
     private var closingFromManager: Boolean = false
@@ -554,30 +556,34 @@ class AccountWebActivity : AppCompatActivity() {
                 const recent = new Map();
                 window.__maamObjectUrls = objectUrls;
                 window.__maamBlobDownloads = downloads;
-                const createObjectURL = URL.createObjectURL.bind(URL);
-                const revokeObjectURL = URL.revokeObjectURL.bind(URL);
-                URL.createObjectURL = (object) => {
-                  const url = createObjectURL(object);
-                  if (object instanceof Blob && object.size <= 67108864) {
-                    if (objectUrls.size >= 32) {
-                      const oldest = objectUrls.keys().next().value;
-                      if (oldest) objectUrls.delete(oldest);
+                const dlHost = (location.hostname || '').toLowerCase();
+                const skipObjectUrlHook = ['metaaivm.com', 'novnc.com', 'livekit.cloud', 'browserbase.com', 'e2b.dev', 'e2b.app', 'daytona.io'].some((d) => dlHost === d || dlHost.endsWith('.' + d));
+                if (!skipObjectUrlHook) {
+                  const createObjectURL = URL.createObjectURL.bind(URL);
+                  const revokeObjectURL = URL.revokeObjectURL.bind(URL);
+                  URL.createObjectURL = (object) => {
+                    const url = createObjectURL(object);
+                    if (object instanceof Blob && object.size <= 67108864) {
+                      if (objectUrls.size >= 32) {
+                        const oldest = objectUrls.keys().next().value;
+                        if (oldest) objectUrls.delete(oldest);
+                      }
+                      objectUrls.set(url, object);
                     }
-                    objectUrls.set(url, object);
-                  }
-                  return url;
-                };
-                URL.revokeObjectURL = (url) => {
-                  const key = String(url);
-                  if (objectUrls.has(key)) {
-                    setTimeout(() => {
-                      objectUrls.delete(key);
-                      try { revokeObjectURL(key); } catch (_) {}
-                    }, 15000);
-                    return;
-                  }
-                  return revokeObjectURL(url);
-                };
+                    return url;
+                  };
+                  URL.revokeObjectURL = (url) => {
+                    const key = String(url);
+                    if (objectUrls.has(key)) {
+                      setTimeout(() => {
+                        objectUrls.delete(key);
+                        try { revokeObjectURL(key); } catch (_) {}
+                      }, 15000);
+                      return;
+                    }
+                    return revokeObjectURL(url);
+                  };
+                }
                 const shouldSkipDuplicate = (key) => {
                   const now = Date.now();
                   const prev = recent.get(key) || 0;
@@ -1484,7 +1490,7 @@ class AccountWebActivity : AppCompatActivity() {
         popupHeader.addView(popupDomainLabel)
         popupHeader.addView(closePopupBtn)
 
-        popupWebContainer = FrameLayout(this).apply {
+        val popupContentFrame = FrameLayout(this).apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 0,
@@ -1492,8 +1498,27 @@ class AccountWebActivity : AppCompatActivity() {
             )
         }
 
+        popupWebContainer = FrameLayout(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            )
+        }
+
+        popupLoadingView = ProgressBar(this).apply {
+            visibility = View.GONE
+            layoutParams = FrameLayout.LayoutParams(
+                dp(36),
+                dp(36),
+                Gravity.CENTER,
+            )
+        }
+
+        popupContentFrame.addView(popupWebContainer)
+        popupContentFrame.addView(popupLoadingView)
+
         popupOverlayRoot.addView(popupHeader)
-        popupOverlayRoot.addView(popupWebContainer)
+        popupOverlayRoot.addView(popupContentFrame)
 
         downloadBannerRoot = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -1597,7 +1622,7 @@ class AccountWebActivity : AppCompatActivity() {
                 dp(6),
             )
             contentFrame.setPadding(sysBars.left, 0, sysBars.right, bottomInset)
-            popupWebContainer.setPadding(sysBars.left, 0, sysBars.right, bottomInset)
+            popupContentFrame.setPadding(sysBars.left, 0, sysBars.right, bottomInset)
             val lp = downloadBannerRoot.layoutParams as FrameLayout.LayoutParams
             lp.setMargins(sysBars.left + dp(10), 0, sysBars.right + dp(10), bottomInset + dp(10))
             downloadBannerRoot.layoutParams = lp
@@ -1645,7 +1670,7 @@ class AccountWebActivity : AppCompatActivity() {
         isConnectorOAuthMain = false
         backBtn.text = AccountSessionLanguage.text("← 账号", "← Accounts")
         refreshBtn.text = AccountSessionLanguage.text("刷新", "Refresh")
-        closePopupBtn.text = AccountSessionLanguage.text("关闭认证", "Close")
+        closePopupBtn.text = AccountSessionLanguage.text("关闭", "Close")
         downloadOpenBtn.text = AccountSessionLanguage.text("打开", "Open")
         downloadDirBtn.text = AccountSessionLanguage.text("下载目录", "Downloads")
         headerTitleView.text = AccountSessionLanguage.text("正在核验会话…", "Verifying session…")
@@ -1811,10 +1836,12 @@ class AccountWebActivity : AppCompatActivity() {
                     isUserGesture: Boolean,
                     resultMsg: Message?,
                 ): Boolean {
-                    if (!isUserGesture || resultMsg == null || popupWebView != null) {
+                    if (resultMsg == null || !ownsMainView(view, spec)) {
                         return false
                     }
-                    if (!ownsMainView(view, spec)) return false
+                    if (popupWebView != null) {
+                        destroyPopupWebView()
+                    }
                     return createBoundAuthPopup(spec, resultMsg)
                 }
 
@@ -2011,6 +2038,9 @@ class AccountWebActivity : AppCompatActivity() {
         spec: AndroidAccountSessionSpec,
         resultMsg: Message,
     ): Boolean {
+        if (popupWebView != null) {
+            destroyPopupWebView()
+        }
         val popup = WebView(this)
         if (supportsMultiProfile()) {
             try {
@@ -2025,6 +2055,7 @@ class AccountWebActivity : AppCompatActivity() {
             }
         }
 
+        popupCommitted = false
         popupInputEnabled = false
         popup.visibility = View.INVISIBLE
         popup.isFocusable = false
@@ -2067,6 +2098,17 @@ class AccountWebActivity : AppCompatActivity() {
                 spec.timezoneInitScript?.takeIf { it.isNotBlank() }?.let { tzScript ->
                     view.evaluateJavascript(tzScript, null)
                 }
+                if (!url.isNullOrBlank() && url != "about:blank") {
+                    val uri = Uri.parse(url)
+                    val connectorAllowed = spec.providerId == "muse" && isConnectorOAuthPopup
+                    if (AccountSessionCoordinator.hostMatchesAllowed(uri, spec.allowedHosts) || connectorAllowed) {
+                        popupDomainLabel.text = uri.host?.takeIf { it.isNotBlank() }?.let { "🔒 $it" }
+                            ?: AccountSessionLanguage.text("正在加载…", "Loading…")
+                        popupOverlayRoot.visibility = View.VISIBLE
+                        popupLoadingView.visibility = View.VISIBLE
+                        view.visibility = View.VISIBLE
+                    }
+                }
             }
 
             override fun onPageCommitVisible(view: WebView, url: String) {
@@ -2089,13 +2131,77 @@ class AccountWebActivity : AppCompatActivity() {
                     destroyPopupWebView()
                     return
                 }
-                val host = uri.host ?: ""
-                popupDomainLabel.text = AccountSessionLanguage.text("认证域名 · $host", "Sign-in domain · $host")
+                val host = uri.host.orEmpty()
+                popupCommitted = true
+                popupLoadingView.visibility = View.GONE
+                popupDomainLabel.text = if (host.isNotEmpty()) "🔒 $host" else ""
                 popupOverlayRoot.visibility = View.VISIBLE
                 view.visibility = View.VISIBLE
                 view.isFocusable = true
                 view.isFocusableInTouchMode = true
                 popupInputEnabled = true
+            }
+
+            override fun onPageFinished(view: WebView, url: String?) {
+                if (view !== popupWebView || !AccountSessionCoordinator.isCurrent(spec.switchSeq, spec.viewInstanceId)) {
+                    return
+                }
+                runCatching { view.evaluateJavascript(BLOB_DOWNLOAD_INIT_SCRIPT, null) }
+                if (popupCommitted) {
+                    popupLoadingView.visibility = View.GONE
+                } else if (url == "about:blank") {
+                    uiHandler.postDelayed({
+                        if (view !== popupWebView || popupCommitted ||
+                            !AccountSessionCoordinator.isCurrent(spec.switchSeq, spec.viewInstanceId)
+                        ) {
+                            return@postDelayed
+                        }
+                        runCatching {
+                            view.evaluateJavascript("Boolean(document.body && document.body.children.length > 0)") { res ->
+                                if (view !== popupWebView || popupCommitted ||
+                                    !AccountSessionCoordinator.isCurrent(spec.switchSeq, spec.viewInstanceId)
+                                ) {
+                                    return@evaluateJavascript
+                                }
+                                if (res == "true") {
+                                    popupCommitted = true
+                                    popupLoadingView.visibility = View.GONE
+                                    popupOverlayRoot.visibility = View.VISIBLE
+                                    view.visibility = View.VISIBLE
+                                    view.isFocusable = true
+                                    view.isFocusableInTouchMode = true
+                                    popupInputEnabled = true
+                                }
+                            }
+                        }
+                    }, 600L)
+                }
+            }
+
+            override fun onReceivedError(
+                view: WebView,
+                request: WebResourceRequest,
+                error: WebResourceError,
+            ) {
+                if (view === popupWebView && request.isForMainFrame) {
+                    popupLoadingView.visibility = View.GONE
+                    if (!popupCommitted) {
+                        destroyPopupWebView()
+                    }
+                }
+            }
+
+            override fun onReceivedHttpError(
+                view: WebView,
+                request: WebResourceRequest,
+                errorResponse: WebResourceResponse,
+            ) {
+                if (view === popupWebView && request.isForMainFrame) {
+                    popupLoadingView.visibility = View.GONE
+                    if (!popupCommitted && popupOverlayRoot.visibility != View.VISIBLE && errorResponse.statusCode >= 400) {
+                        destroyPopupWebView()
+                    }
+                }
             }
 
             override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
@@ -2118,6 +2224,61 @@ class AccountWebActivity : AppCompatActivity() {
                     pendingWebPermissionRequest = null
                     pendingWebPermissionAllowedResources = null
                 }
+            }
+
+            override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
+                if (view == null) {
+                    callback?.onCustomViewHidden()
+                    return
+                }
+                hideFullscreenCustomView()
+                customView = view
+                customViewCallback = callback
+                fullscreenContainer.removeAllViews()
+                fullscreenContainer.addView(
+                    view,
+                    FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                    ),
+                )
+                fullscreenContainer.visibility = View.VISIBLE
+            }
+
+            override fun onHideCustomView() {
+                hideFullscreenCustomView()
+            }
+
+            override fun onShowFileChooser(
+                webView: WebView,
+                filePathCallback: ValueCallback<Array<Uri>>,
+                fileChooserParams: FileChooserParams?,
+            ): Boolean {
+                if (webView !== popupWebView || !AccountSessionCoordinator.isCurrent(spec.switchSeq, spec.viewInstanceId)) {
+                    filePathCallback.onReceiveValue(null)
+                    return true
+                }
+                cancelPendingFileChooser()
+                pendingFilePathCallback = filePathCallback
+                val allowMultiple = fileChooserParams?.mode == FileChooserParams.MODE_OPEN_MULTIPLE
+                val primaryIntent = runCatching {
+                    fileChooserParams?.createIntent()?.apply {
+                        if (allowMultiple) putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                    }
+                }.getOrNull()
+                if (primaryIntent != null && runCatching { fileChooserLauncher.launch(primaryIntent) }.isSuccess) {
+                    return true
+                }
+                val fallbackIntent = Intent(Intent.ACTION_GET_CONTENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = "*/*"
+                    if (allowMultiple) putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                }
+                if (runCatching { fileChooserLauncher.launch(fallbackIntent) }.isSuccess) {
+                    return true
+                }
+                cancelPendingFileChooser()
+                return false
             }
         }
 
@@ -2328,8 +2489,23 @@ class AccountWebActivity : AppCompatActivity() {
             return true
         }
         val path = uri.path?.lowercase() ?: ""
-        val oauthPaths = listOf("/oauth", "/authorize", "/consent", "/connect/", "/connectors/", "/mcp/oauth", "/sso", "/login/oauth", "/dialog/oauth")
+        val oauthPaths = listOf(
+            "/oauth", "/authorize", "/consent", "/connect/", "/connectors/", "/mcp/oauth",
+            "/sso", "/login/oauth", "/dialog/oauth", "/installations", "/login/device",
+            "/sessions/two-factor", "/sessions/verified-device",
+        )
         if (oauthPaths.any { path.contains(it) }) return true
+        val hasGithubFlowParam = keys.any { it in setOf("state", "setup_action", "installation_id", "return_to") }
+        if (host == "github.com" || host.endsWith(".github.com")) {
+            if (path == "/login" || path.startsWith("/login/") ||
+                path == "/session" || path.startsWith("/sessions/") ||
+                path.startsWith("/settings/installations") || path.startsWith("/settings/connections") ||
+                (path.startsWith("/apps/") && path.contains("/installations")) ||
+                (hasGithubFlowParam && (path.startsWith("/apps/") || path.startsWith("/login")))
+            ) {
+                return true
+            }
+        }
         val brokerHosts = listOf(
             "pipedream.com", "composio.dev", "nango.dev", "merge.dev", "paragon.com", "smithery.ai",
             "login.microsoftonline.com", "login.live.com", "auth.atlassian.com", "api.notion.com",
@@ -2342,8 +2518,10 @@ class AccountWebActivity : AppCompatActivity() {
     private fun destroyPopupWebView() {
         val popup = popupWebView
         popupWebView = null
+        popupCommitted = false
         popupInputEnabled = false
         isConnectorOAuthPopup = false
+        popupLoadingView.visibility = View.GONE
         popupOverlayRoot.visibility = View.GONE
         popupDomainLabel.text = ""
         popupWebContainer.removeAllViews()
@@ -2416,7 +2594,7 @@ class AccountWebActivity : AppCompatActivity() {
                 domStorageEnabled = true
                 databaseEnabled = true
                 setSupportMultipleWindows(supportMultipleWindows)
-                javaScriptCanOpenWindowsAutomatically = false
+                javaScriptCanOpenWindowsAutomatically = true
                 allowFileAccess = false
                 allowContentAccess = false
                 mediaPlaybackRequiresUserGesture = false
@@ -2608,7 +2786,7 @@ class AccountWebActivity : AppCompatActivity() {
         val isHttpExternal = !allowed && (uri.scheme.equals("http", ignoreCase = true) || uri.scheme.equals("https", ignoreCase = true))
         val userInitiatedExternal = isHttpExternal && (request.hasGesture() || isPopup)
         val downloadHint = shouldInterceptUrlAsDownload(uri, checkExtension = request.isRedirect || !allowed || isPopup)
-        val sourceUrl = if (isPopup && popupOverlayRoot.visibility != View.VISIBLE) mainWebView?.url else view.url
+        val sourceUrl = if (isPopup && !popupCommitted) mainWebView?.url else view.url
         val probeAttachment = !allowed && !downloadHint && uri.scheme.equals("https", ignoreCase = true) &&
             request.method == "GET" && (request.hasGesture() || request.isRedirect || isPopup) &&
             AccountSessionCoordinator.hostMatchesAllowed(sourceUrl?.let(Uri::parse), spec.allowedHosts)
@@ -2666,7 +2844,7 @@ class AccountWebActivity : AppCompatActivity() {
             return
         }
         val gen = activeSessionGeneration.get()
-        val hiddenPopup = isPopup && popupOverlayRoot.visibility != View.VISIBLE
+        val hiddenPopup = isPopup && !popupCommitted
         when {
             url.startsWith("blob:", ignoreCase = true) -> {
                 val defaultName = sanitizeDownloadFilename(
@@ -2715,7 +2893,7 @@ class AccountWebActivity : AppCompatActivity() {
         }
         if (hiddenPopup && (!url.startsWith("blob:", ignoreCase = true) || mainWebView != null)) {
             uiHandler.post {
-                if (view === popupWebView && popupOverlayRoot.visibility != View.VISIBLE) destroyPopupWebView()
+                if (view === popupWebView && !popupCommitted) destroyPopupWebView()
             }
         }
     }

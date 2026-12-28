@@ -20,6 +20,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   desktop:
     name: ${{ matrix.name }}
@@ -30,7 +34,7 @@ jobs:
       matrix:
         include:
           - name: macOS
-            runner: macos-15
+            runner: macos-15-intel
             targets: aarch64-apple-darwin,x86_64-apple-darwin
             build: --target universal-apple-darwin --bundles app
             artifact: macos-universal-dmg
@@ -43,10 +47,48 @@ jobs:
             build: --target x86_64-pc-windows-msvc --bundles nsis
             artifact: windows-x64-nsis
             path: src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*-setup.exe
+          - name: Ubuntu
+            runner: ubuntu-24.04
+            targets: x86_64-unknown-linux-gnu
+            build: --target x86_64-unknown-linux-gnu --bundles deb,appimage
+            artifact: linux-x64-bundles
+            path: |
+              src-tauri/target/x86_64-unknown-linux-gnu/release/bundle/deb/*.deb
+              src-tauri/target/x86_64-unknown-linux-gnu/release/bundle/appimage/*.AppImage
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - name: Install Linux system dependencies
+        if: matrix.name == 'Ubuntu'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            file \
+            xdg-utils \
+            libssl-dev \
+            libxdo-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libxcb1-dev \
+            libxcb-randr0-dev \
+            libxcb-shm0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libgbm-dev \
+            libdrm-dev \
+            libwayland-dev \
+            libdbus-1-dev \
+            libpipewire-0.3-dev \
+            libspa-0.2-dev \
+            libclang-dev \
+            pkg-config
+          sudo apt-get install -y libfuse2t64 || sudo apt-get install -y libfuse2 || true
       - name: Check optional private extension overlay
         id: pro_overlay
         env:
@@ -107,12 +149,47 @@ jobs:
       - name: Build social-bridge sidecar binaries
         if: steps.pro_overlay.outputs.enabled == 'true'
         run: node .pro-overlay/scripts/build-social-bridge.mjs --targets ${{ matrix.targets }} --out-dir src-tauri/binaries
-      - env:
+      - if: matrix.name != 'Ubuntu'
+        env:
+          DIEHAO_EDITION: official
           DIEHAO_SERVER_URL: ${{ secrets.DIEHAO_SERVER_URL }}
           DIEHAO_PRO_PUBLIC_KEY_B64: ${{ secrets.DIEHAO_PRO_PUBLIC_KEY_B64 }}
           MAAM_RELAY_URL: ${{ secrets.MAAM_RELAY_URL }}
           MACOSX_DEPLOYMENT_TARGET: ${{ matrix.name == 'macOS' && '13.0' || '' }}
         run: npm run tauri -- build ${{ matrix.build }} --config ${{ steps.pro_overlay.outputs.enabled == 'true' && 'src-tauri/tauri.desktop.pro.conf.json' || 'src-tauri/tauri.desktop.conf.json' }} --ci
+      - name: Build official Linux desktop package
+        if: matrix.name == 'Ubuntu'
+        shell: bash
+        env:
+          DIEHAO_EDITION: official
+          DIEHAO_SERVER_URL: ${{ secrets.DIEHAO_SERVER_URL }}
+          DIEHAO_PRO_PUBLIC_KEY_B64: ${{ secrets.DIEHAO_PRO_PUBLIC_KEY_B64 }}
+          MAAM_RELAY_URL: ${{ secrets.MAAM_RELAY_URL }}
+          APPIMAGE_EXTRACT_AND_RUN: '1'
+          NO_STRIP: 'true'
+          CARGO_TERM_COLOR: never
+        run: |
+          set -o pipefail
+          if ! npm run tauri -- build ${{ matrix.build }} --config ${{ steps.pro_overlay.outputs.enabled == 'true' && 'src-tauri/tauri.desktop.pro.conf.json' || 'src-tauri/tauri.desktop.conf.json' }} --ci 2>&1 | tee /tmp/tauri-linux-build.log; then
+            python3 - <<'PY'
+          import re
+          raw = open("/tmp/tauri-linux-build.log", errors="replace").read()
+          clean = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", raw)
+          lines = clean.splitlines()
+          err_chunks = []
+          for i, l in enumerate(lines):
+            if re.match(r"^\s*error(\[E\d+\])?:", l) or "failed to bundle" in l.lower() or "dpkg-deb" in l.lower() or "linuxdeploy" in l.lower():
+              err_chunks.append("\n".join(lines[i:min(len(lines), i + 6)]))
+          def emit(title, text):
+            msg = text.strip()[:3500].replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+            if msg:
+              print(f"::error title={title}::{msg}")
+          if err_chunks:
+            emit("Linux Build Errors", "\n---\n".join(err_chunks[:12]))
+          emit("Linux Build Tail", "\n".join(lines[-40:]))
+          PY
+            exit 1
+          fi
       - name: Pack macOS DMG and update archive
         if: matrix.name == 'macOS'
         run: |
@@ -155,6 +232,7 @@ jobs:
 
   desktop-community:
     name: ${{ matrix.name }} (Community)
+    needs: [ios]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 70
     strategy:
@@ -162,21 +240,61 @@ jobs:
       matrix:
         include:
           - name: macOS
-            runner: macos-15
+            runner: macos-15-intel
             targets: aarch64-apple-darwin,x86_64-apple-darwin
             build: --target universal-apple-darwin --bundles app
             artifact: community-macos-universal-dmg
-            path: src-tauri/target/universal-apple-darwin/release/bundle/dmg/account-manager-community-macos-universal.dmg
+            path: |
+              src-tauri/target/universal-apple-darwin/release/bundle/dmg/community-macos-universal.dmg
+              src-tauri/target/universal-apple-darwin/release/bundle/macos/community-macos-universal.app.tar.gz
           - name: Windows
             runner: windows-2025
             targets: x86_64-pc-windows-msvc
             build: --target x86_64-pc-windows-msvc --bundles nsis
             artifact: community-windows-x64-nsis
             path: src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*-setup.exe
+          - name: Ubuntu
+            runner: ubuntu-24.04
+            targets: x86_64-unknown-linux-gnu
+            build: --target x86_64-unknown-linux-gnu --bundles deb,appimage
+            artifact: community-linux-x64-bundles
+            path: |
+              src-tauri/target/x86_64-unknown-linux-gnu/release/bundle/deb/*.deb
+              src-tauri/target/x86_64-unknown-linux-gnu/release/bundle/appimage/*.AppImage
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - name: Install Linux system dependencies
+        if: matrix.name == 'Ubuntu'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            file \
+            xdg-utils \
+            libssl-dev \
+            libxdo-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libxcb1-dev \
+            libxcb-randr0-dev \
+            libxcb-shm0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libgbm-dev \
+            libdrm-dev \
+            libwayland-dev \
+            libdbus-1-dev \
+            libpipewire-0.3-dev \
+            libspa-0.2-dev \
+            libclang-dev \
+            pkg-config
+          sudo apt-get install -y libfuse2t64 || sudo apt-get install -y libfuse2 || true
       - uses: actions/setup-node@v6
         with:
           node-version: 22
@@ -191,10 +309,42 @@ jobs:
       - name: Fetch sing-box sidecar binaries
         run: node scripts/fetch-sing-box.mjs --targets ${{ matrix.targets }}
       - name: Build pure open-source desktop package
+        if: matrix.name != 'Ubuntu'
         env:
+          DIEHAO_EDITION: community
           MACOSX_DEPLOYMENT_TARGET: ${{ matrix.name == 'macOS' && '13.0' || '' }}
         run: npm run tauri -- build ${{ matrix.build }} --config src-tauri/tauri.desktop.conf.json --ci
-      - name: Pack macOS Community DMG
+      - name: Build pure open-source Linux desktop package
+        if: matrix.name == 'Ubuntu'
+        shell: bash
+        env:
+          DIEHAO_EDITION: community
+          APPIMAGE_EXTRACT_AND_RUN: '1'
+          NO_STRIP: 'true'
+          CARGO_TERM_COLOR: never
+        run: |
+          set -o pipefail
+          if ! npm run tauri -- build ${{ matrix.build }} --config src-tauri/tauri.desktop.conf.json --ci 2>&1 | tee /tmp/tauri-linux-build.log; then
+            python3 - <<'PY'
+          import re
+          raw = open("/tmp/tauri-linux-build.log", errors="replace").read()
+          clean = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", raw)
+          lines = clean.splitlines()
+          err_chunks = []
+          for i, l in enumerate(lines):
+            if re.match(r"^\s*error(\[E\d+\])?:", l) or "failed to bundle" in l.lower() or "dpkg-deb" in l.lower() or "linuxdeploy" in l.lower():
+              err_chunks.append("\n".join(lines[i:min(len(lines), i + 6)]))
+          def emit(title, text):
+            msg = text.strip()[:3500].replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+            if msg:
+              print(f"::error title={title}::{msg}")
+          if err_chunks:
+            emit("Linux Build Errors", "\n---\n".join(err_chunks[:12]))
+          emit("Linux Build Tail", "\n".join(lines[-40:]))
+          PY
+            exit 1
+          fi
+      - name: Pack macOS Community DMG and update archive
         if: matrix.name == 'macOS'
         run: |
           macos_dir="src-tauri/target/universal-apple-darwin/release/bundle/macos"
@@ -205,6 +355,8 @@ jobs:
             exit 1
           fi
           app_name=$(basename "$app_path")
+          COPYFILE_DISABLE=1 tar -czf "$macos_dir/community-macos-universal.app.tar.gz" -C "$macos_dir" "$app_name"
+
           dmg_stage="$RUNNER_TEMP/dmg-stage-community"
           rm -rf "$dmg_stage" "$dmg_dir"
           mkdir -p "$dmg_stage" "$dmg_dir"
@@ -212,7 +364,7 @@ jobs:
           ln -s /Applications "$dmg_stage/Applications"
           touch "$dmg_stage/.metadata_never_index"
 
-          dmg_out="$dmg_dir/account-manager-community-macos-universal.dmg"
+          dmg_out="$dmg_dir/community-macos-universal.dmg"
           ok=0
           for attempt in 1 2 3 4 5; do
             if hdiutil create -volname "叠号社区版" -srcfolder "$dmg_stage" -ov -format UDZO "$dmg_out"; then
@@ -385,6 +537,7 @@ jobs:
       - name: Build test APK
         if: env.APK_VARIANT == 'debug'
         env:
+          DIEHAO_EDITION: official
           DIEHAO_SERVER_URL: ${{ secrets.DIEHAO_SERVER_URL }}
           DIEHAO_PRO_PUBLIC_KEY_B64: ${{ secrets.DIEHAO_PRO_PUBLIC_KEY_B64 }}
           MAAM_RELAY_URL: ${{ secrets.MAAM_RELAY_URL }}
@@ -407,6 +560,7 @@ jobs:
       - name: Build release APK
         if: env.APK_VARIANT == 'release'
         env:
+          DIEHAO_EDITION: official
           DIEHAO_SERVER_URL: ${{ secrets.DIEHAO_SERVER_URL }}
           DIEHAO_PRO_PUBLIC_KEY_B64: ${{ secrets.DIEHAO_PRO_PUBLIC_KEY_B64 }}
           MAAM_RELAY_URL: ${{ secrets.MAAM_RELAY_URL }}
@@ -601,6 +755,8 @@ jobs:
           PY
       - name: Build Community test APK
         if: env.APK_VARIANT == 'debug'
+        env:
+          DIEHAO_EDITION: community
         run: |
           ok=0
           for attempt in 1 2 3; do
@@ -619,6 +775,8 @@ jobs:
           cp "$debug_apk" "$RUNNER_TEMP/account-manager-community-debug.apk"
       - name: Build Community release APK
         if: env.APK_VARIANT == 'release'
+        env:
+          DIEHAO_EDITION: community
         run: |
           ok=0
           for attempt in 1 2 3; do
@@ -698,10 +856,12 @@ jobs:
 
   ios:
     name: iOS (Unsigned IPA)
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 60
     env:
       HOMEBREW_NO_AUTO_UPDATE: 1
+      HOMEBREW_NO_INSTALL_CLEANUP: 1
+      HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: 1
       IPHONEOS_DEPLOYMENT_TARGET: "16.0"
     steps:
       - uses: actions/checkout@v7
@@ -761,12 +921,27 @@ jobs:
           workspaces: ./src-tauri -> target
       - name: Ensure iOS CLI dependencies
         run: |
-          for pkg in xcodegen libimobiledevice cocoapods; do
-            brew list "$pkg" >/dev/null 2>&1 || brew install "$pkg"
-          done
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            tmp_xg="$(mktemp -d)"
+            if curl -fsSL "https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip" -o "$tmp_xg/xcodegen.zip"; then
+              unzip -q "$tmp_xg/xcodegen.zip" -d "$tmp_xg"
+              sudo install -m 0755 "$tmp_xg/xcodegen/bin/xcodegen" /usr/local/bin/xcodegen
+              if [ -d "$tmp_xg/xcodegen/share/xcodegen" ]; then
+                sudo mkdir -p /usr/local/share
+                sudo rm -rf /usr/local/share/xcodegen
+                sudo cp -R "$tmp_xg/xcodegen/share/xcodegen" /usr/local/share/xcodegen
+              fi
+            else
+              brew install xcodegen
+            fi
+            rm -rf "$tmp_xg"
+          fi
+          xcodegen --version
+          command -v pod >/dev/null 2>&1 || brew install cocoapods
       - run: npm ci
       - name: Build unsigned iOS IPA
         env:
+          DIEHAO_EDITION: official
           DIEHAO_SERVER_URL: ${{ secrets.DIEHAO_SERVER_URL }}
           DIEHAO_PRO_PUBLIC_KEY_B64: ${{ secrets.DIEHAO_PRO_PUBLIC_KEY_B64 }}
           MAAM_RELAY_URL: ${{ secrets.MAAM_RELAY_URL }}
@@ -799,6 +974,10 @@ jobs:
           path: ${{ runner.temp }}/artifacts/windows
       - uses: actions/download-artifact@v7
         with:
+          name: linux-x64-bundles
+          path: ${{ runner.temp }}/artifacts/linux
+      - uses: actions/download-artifact@v7
+        with:
           name: android-universal-release
           path: ${{ runner.temp }}/artifacts/android
       - uses: actions/download-artifact@v7
@@ -815,35 +994,53 @@ jobs:
           path: ${{ runner.temp }}/artifacts/community-windows
       - uses: actions/download-artifact@v7
         with:
+          name: community-linux-x64-bundles
+          path: ${{ runner.temp }}/artifacts/community-linux
+      - uses: actions/download-artifact@v7
+        with:
           name: community-android-universal-release
           path: ${{ runner.temp }}/artifacts/community-android
-      - name: Prepare release assets and latest.json
+      - name: Prepare release assets and manifests (Official + Community separated)
         run: |
           pub_dir="$RUNNER_TEMP/publish"
-          mkdir -p "$pub_dir"
+          cpub_dir="$RUNNER_TEMP/publish-community"
+          mkdir -p "$pub_dir" "$cpub_dir"
 
           mac_tar=$(find "$RUNNER_TEMP/artifacts/macos" -name '*.app.tar.gz' -type f | head -n 1)
           mac_dmg=$(find "$RUNNER_TEMP/artifacts/macos" -name '*.dmg' -type f | head -n 1)
           win_exe=$(find "$RUNNER_TEMP/artifacts/windows" -name '*-setup.exe' -type f | head -n 1)
+          linux_deb=$(find "$RUNNER_TEMP/artifacts/linux" -name '*.deb' -type f | head -n 1)
+          linux_appimage=$(find "$RUNNER_TEMP/artifacts/linux" -name '*.AppImage' -type f | head -n 1)
           android_apk=$(find "$RUNNER_TEMP/artifacts/android" -name '*-release.apk' -type f | head -n 1)
           ios_ipa=$(find "$RUNNER_TEMP/artifacts/ios" -name '*.ipa' -type f | head -n 1)
+          cmac_tar=$(find "$RUNNER_TEMP/artifacts/community-macos" -name '*.app.tar.gz' -type f | head -n 1)
           cmac_dmg=$(find "$RUNNER_TEMP/artifacts/community-macos" -name '*.dmg' -type f | head -n 1)
           cwin_exe=$(find "$RUNNER_TEMP/artifacts/community-windows" -name '*-setup.exe' -type f | head -n 1)
+          clinux_deb=$(find "$RUNNER_TEMP/artifacts/community-linux" -name '*.deb' -type f | head -n 1)
+          clinux_appimage=$(find "$RUNNER_TEMP/artifacts/community-linux" -name '*.AppImage' -type f | head -n 1)
           candroid_apk=$(find "$RUNNER_TEMP/artifacts/community-android" -name '*-release.apk' -type f | head -n 1)
 
-          if [ -z "$mac_tar" ] || [ -z "$mac_dmg" ] || [ -z "$win_exe" ] || [ -z "$android_apk" ] || [ -z "$ios_ipa" ] || [ -z "$cmac_dmg" ] || [ -z "$cwin_exe" ] || [ -z "$candroid_apk" ]; then
+          if [ -z "$mac_tar" ] || [ -z "$mac_dmg" ] || [ -z "$win_exe" ] || [ -z "$linux_deb" ] || [ -z "$linux_appimage" ] || [ -z "$android_apk" ] || [ -z "$ios_ipa" ] || [ -z "$cmac_tar" ] || [ -z "$cmac_dmg" ] || [ -z "$cwin_exe" ] || [ -z "$clinux_deb" ] || [ -z "$clinux_appimage" ] || [ -z "$candroid_apk" ]; then
             echo "Missing required build artifact(s)" >&2
             exit 1
           fi
 
+          # Official edition assets (published on main /releases/latest)
           cp "$mac_tar" "$pub_dir/account-manager-macos-universal.app.tar.gz"
           cp "$mac_dmg" "$pub_dir/account-manager-macos-universal.dmg"
           cp "$win_exe" "$pub_dir/account-manager-windows-x64-setup.exe"
+          cp "$linux_deb" "$pub_dir/account-manager-linux-x64.deb"
+          cp "$linux_appimage" "$pub_dir/account-manager-linux-x64.AppImage"
           cp "$android_apk" "$pub_dir/account-manager-android-universal-release.apk"
           cp "$ios_ipa" "$pub_dir/account-manager-ios-unsigned.ipa"
-          cp "$cmac_dmg" "$pub_dir/account-manager-community-macos-universal.dmg"
-          cp "$cwin_exe" "$pub_dir/account-manager-community-windows-x64-setup.exe"
-          cp "$candroid_apk" "$pub_dir/account-manager-community-android-universal-release.apk"
+
+          # Community edition assets (published on separate non-latest tag vX.Y.Z-community)
+          cp "$cmac_tar" "$cpub_dir/community-macos-universal.app.tar.gz"
+          cp "$cmac_dmg" "$cpub_dir/community-macos-universal.dmg"
+          cp "$cwin_exe" "$cpub_dir/community-windows-x64-setup.exe"
+          cp "$clinux_deb" "$cpub_dir/community-linux-x64.deb"
+          cp "$clinux_appimage" "$cpub_dir/community-linux-x64.AppImage"
+          cp "$candroid_apk" "$cpub_dir/community-android-universal-release.apk"
 
           if [ ! -f browser-extension/manifest.json ]; then
             echo "Missing browser-extension/manifest.json" >&2
@@ -860,19 +1057,32 @@ jobs:
             version="$cfg_version"
             tag="v${version}"
           fi
+          ctag="${tag}-community"
 
           mac_sha=$(sha256sum "$pub_dir/account-manager-macos-universal.app.tar.gz" | awk '{print $1}')
           mac_size=$(stat -c%s "$pub_dir/account-manager-macos-universal.app.tar.gz")
           win_sha=$(sha256sum "$pub_dir/account-manager-windows-x64-setup.exe" | awk '{print $1}')
           win_size=$(stat -c%s "$pub_dir/account-manager-windows-x64-setup.exe")
+          linux_sha=$(sha256sum "$pub_dir/account-manager-linux-x64.AppImage" | awk '{print $1}')
+          linux_size=$(stat -c%s "$pub_dir/account-manager-linux-x64.AppImage")
           apk_sha=$(sha256sum "$pub_dir/account-manager-android-universal-release.apk" | awk '{print $1}')
           apk_size=$(stat -c%s "$pub_dir/account-manager-android-universal-release.apk")
           ipa_sha=$(sha256sum "$pub_dir/account-manager-ios-unsigned.ipa" | awk '{print $1}')
           ipa_size=$(stat -c%s "$pub_dir/account-manager-ios-unsigned.ipa")
 
+          cmac_sha=$(sha256sum "$cpub_dir/community-macos-universal.app.tar.gz" | awk '{print $1}')
+          cmac_size=$(stat -c%s "$cpub_dir/community-macos-universal.app.tar.gz")
+          cwin_sha=$(sha256sum "$cpub_dir/community-windows-x64-setup.exe" | awk '{print $1}')
+          cwin_size=$(stat -c%s "$cpub_dir/community-windows-x64-setup.exe")
+          clinux_sha=$(sha256sum "$cpub_dir/community-linux-x64.AppImage" | awk '{print $1}')
+          clinux_size=$(stat -c%s "$cpub_dir/community-linux-x64.AppImage")
+          capk_sha=$(sha256sum "$cpub_dir/community-android-universal-release.apk" | awk '{print $1}')
+          capk_size=$(stat -c%s "$cpub_dir/community-android-universal-release.apk")
+
           base_url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${tag}"
+          cbase_url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${ctag}"
           pub_date=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
-          prev_tag=$(git tag --sort=-creatordate | grep -vxF "$tag" | head -n 1 || true)
+          prev_tag=$(git tag --sort=-creatordate | grep -vE '(-community$)' | grep -vxF "$tag" | head -n 1 || true)
           if [ -n "$prev_tag" ]; then
             notes=$(git log "${prev_tag}..HEAD" --pretty=format:"- %s" 2>/dev/null || true)
           fi
@@ -892,6 +1102,9 @@ jobs:
             --arg win_url "${base_url}/account-manager-windows-x64-setup.exe" \
             --arg win_sha "$win_sha" \
             --argjson win_size "$win_size" \
+            --arg linux_url "${base_url}/account-manager-linux-x64.AppImage" \
+            --arg linux_sha "$linux_sha" \
+            --argjson linux_size "$linux_size" \
             --arg apk_url "${base_url}/account-manager-android-universal-release.apk" \
             --arg apk_sha "$apk_sha" \
             --argjson apk_size "$apk_size" \
@@ -899,6 +1112,7 @@ jobs:
             --arg ipa_sha "$ipa_sha" \
             --argjson ipa_size "$ipa_size" \
             '{
+              edition: "official",
               version: $version,
               notes: $notes,
               pub_date: $pub_date,
@@ -917,6 +1131,12 @@ jobs:
                   filename: "account-manager-windows-x64-setup.exe",
                   size: $win_size
                 },
+                linux: {
+                  url: $linux_url,
+                  sha256: $linux_sha,
+                  filename: "account-manager-linux-x64.AppImage",
+                  size: $linux_size
+                },
                 android: {
                   url: $apk_url,
                   sha256: $apk_sha,
@@ -932,41 +1152,109 @@ jobs:
               }
             }' > "$pub_dir/latest.json"
 
+          jq -n \
+            --arg version "$version" \
+            --arg notes "$notes" \
+            --arg pub_date "$pub_date" \
+            --arg release_page_url "https://github.com/${GITHUB_REPOSITORY}/releases/tag/${ctag}" \
+            --arg mac_url "${cbase_url}/community-macos-universal.app.tar.gz" \
+            --arg mac_sha "$cmac_sha" \
+            --argjson mac_size "$cmac_size" \
+            --arg win_url "${cbase_url}/community-windows-x64-setup.exe" \
+            --arg win_sha "$cwin_sha" \
+            --argjson win_size "$cwin_size" \
+            --arg linux_url "${cbase_url}/community-linux-x64.AppImage" \
+            --arg linux_sha "$clinux_sha" \
+            --argjson linux_size "$clinux_size" \
+            --arg apk_url "${cbase_url}/community-android-universal-release.apk" \
+            --arg apk_sha "$capk_sha" \
+            --argjson apk_size "$capk_size" \
+            '{
+              edition: "community",
+              version: $version,
+              notes: $notes,
+              pub_date: $pub_date,
+              release_page_url: $release_page_url,
+              platforms: {
+                macos: {
+                  url: $mac_url,
+                  sha256: $mac_sha,
+                  filename: "community-macos-universal.app.tar.gz",
+                  size: $mac_size
+                },
+                windows: {
+                  url: $win_url,
+                  sha256: $win_sha,
+                  filename: "community-windows-x64-setup.exe",
+                  size: $win_size
+                },
+                linux: {
+                  url: $linux_url,
+                  sha256: $linux_sha,
+                  filename: "community-linux-x64.AppImage",
+                  size: $linux_size
+                },
+                android: {
+                  url: $apk_url,
+                  sha256: $apk_sha,
+                  filename: "community-android-universal-release.apk",
+                  size: $apk_size
+                }
+              }
+            }' > "$cpub_dir/latest-community.json"
+          # Also upload latest-community.json on /releases/latest so Community clients can discover updates via a stable URL without exposing community installers on the official release page.
+          cp "$cpub_dir/latest-community.json" "$pub_dir/latest-community.json"
+
           echo "RELEASE_TAG=$tag" >> "$GITHUB_ENV"
+          echo "COMMUNITY_RELEASE_TAG=$ctag" >> "$GITHUB_ENV"
           {
             echo "# Source commit: ${GITHUB_SHA}"
-            (cd "$pub_dir" && sha256sum account-manager-* latest.json)
+            (cd "$pub_dir" && sha256sum account-manager-* latest.json latest-community.json)
           } > "$pub_dir/SHA256SUMS.txt"
+          {
+            echo "# Source commit: ${GITHUB_SHA}"
+            (cd "$cpub_dir" && sha256sum community-* latest-community.json)
+          } > "$cpub_dir/SHA256SUMS-community.txt"
           {
             printf '%s\n' "$notes"
             echo ""
             echo "## 版本说明与可验证性"
             echo "- **源码提交**：\`${GITHUB_SHA}\`"
-            echo "- **社区版（\`account-manager-community-*\`）**：仅由公开仓库源码构建，**不注入**任何私有扩展，**不配置**官方服务地址（无官方遥测、无官方热更、无公告/赞助商接口）。"
-            echo "- **官方版（\`account-manager-*\`）**：包含官方私有扩展（Pro 功能）与官方服务地址配置；遥测默认关闭且不携带云账号 Token。"
+            echo "- **官方版（本页面 \`account-manager-*\`）**：包含官方私有扩展（Pro 功能）与官方服务地址配置；匿名使用统计默认开启（可在设置中随时关闭，使用每日轮换匿名 ID，不携带云账号 Token）。"
+            echo "- **社区版（独立发布页）**：为避免客户端误更新覆盖，纯开源社区版安装包已单独发布至 [叠号社区版 ${ctag}](https://github.com/${GITHUB_REPOSITORY}/releases/tag/${ctag})。"
             echo "- **校验文件**：\`SHA256SUMS.txt\`；网络请求与隐私清单见仓库 \`PRIVACY.md\`。"
           } > "$pub_dir/release-notes.txt"
-      - name: Create or update GitHub Release
+          {
+            printf '%s\n' "$notes"
+            echo ""
+            echo "## 叠号社区版（纯开源构建）"
+            echo "- **源码提交**：\`${GITHUB_SHA}\`"
+            echo "- 仅由公开仓库源码构建，**不注入**任何私有扩展，**不配置**官方服务地址（无官方遥测、无官方热更、无公告/赞助商接口）。"
+            echo "- 官方版请前往 [叠号 ${tag}](https://github.com/${GITHUB_REPOSITORY}/releases/tag/${tag}) 下载。"
+            echo "- **校验文件**：\`SHA256SUMS-community.txt\`；网络请求与隐私清单见仓库 \`PRIVACY.md\`。"
+          } > "$cpub_dir/release-notes-community.txt"
+      - name: Create or update GitHub Releases (Official + separate Community)
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           pub_dir="$RUNNER_TEMP/publish"
+          cpub_dir="$RUNNER_TEMP/publish-community"
           files=(
             "$pub_dir/account-manager-macos-universal.app.tar.gz"
             "$pub_dir/account-manager-macos-universal.dmg"
             "$pub_dir/account-manager-windows-x64-setup.exe"
+            "$pub_dir/account-manager-linux-x64.deb"
+            "$pub_dir/account-manager-linux-x64.AppImage"
             "$pub_dir/account-manager-android-universal-release.apk"
             "$pub_dir/account-manager-ios-unsigned.ipa"
-            "$pub_dir/account-manager-community-macos-universal.dmg"
-            "$pub_dir/account-manager-community-windows-x64-setup.exe"
-            "$pub_dir/account-manager-community-android-universal-release.apk"
             "$pub_dir/account-manager-browser-extension.zip"
             "$pub_dir/latest.json"
+            "$pub_dir/latest-community.json"
             "$pub_dir/SHA256SUMS.txt"
           )
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" "${files[@]}" --clobber
-            gh release edit "$RELEASE_TAG" --title "叠号 $RELEASE_TAG" --notes-file "$pub_dir/release-notes.txt"
+            gh release edit "$RELEASE_TAG" --title "叠号 $RELEASE_TAG" --notes-file "$pub_dir/release-notes.txt" --latest
           else
             extra_args=()
             if [ "${{ github.ref_type }}" != "tag" ]; then
@@ -974,6 +1262,28 @@ jobs:
             fi
             gh release create "$RELEASE_TAG" "${files[@]}" \
               "${extra_args[@]}" \
+              --latest \
               --title "叠号 $RELEASE_TAG" \
               --notes-file "$pub_dir/release-notes.txt"
+          fi
+
+          cfiles=(
+            "$cpub_dir/community-macos-universal.app.tar.gz"
+            "$cpub_dir/community-macos-universal.dmg"
+            "$cpub_dir/community-windows-x64-setup.exe"
+            "$cpub_dir/community-linux-x64.deb"
+            "$cpub_dir/community-linux-x64.AppImage"
+            "$cpub_dir/community-android-universal-release.apk"
+            "$cpub_dir/latest-community.json"
+            "$cpub_dir/SHA256SUMS-community.txt"
+          )
+          if gh release view "$COMMUNITY_RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$COMMUNITY_RELEASE_TAG" "${cfiles[@]}" --clobber
+            gh release edit "$COMMUNITY_RELEASE_TAG" --title "叠号社区版 $RELEASE_TAG" --notes-file "$cpub_dir/release-notes-community.txt" --latest=false
+          else
+            gh release create "$COMMUNITY_RELEASE_TAG" "${cfiles[@]}" \
+              --target "$GITHUB_SHA" \
+              --latest=false \
+              --title "叠号社区版 $RELEASE_TAG" \
+              --notes-file "$cpub_dir/release-notes-community.txt"
           fi

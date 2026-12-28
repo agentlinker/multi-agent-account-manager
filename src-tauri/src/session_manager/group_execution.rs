@@ -587,17 +587,27 @@ impl SessionManager {
       let mut tried_uuids: HashSet<String> = HashSet::from([base_key.uuid.clone()]);
       let mut switch_count = 0u8;
       loop {
-        let is_video_limit = match &outcome {
-          crate::protocol_client::ProtocolOutcome::Ok(r) => {
-            !r.media.iter().any(|m| m.kind == "video")
-              && crate::protocol_muse::detect_muse_video_quota_exhausted(&r.text)
+        let limit_text = match &outcome {
+          crate::protocol_client::ProtocolOutcome::Ok(r)
+            if !r.media.iter().any(|m| m.kind == "video")
+              && crate::protocol_muse::classify_muse_video_limit(&r.text).is_some() =>
+          {
+            Some(r.text.clone())
           }
-          _ => false,
+          _ => None,
         };
-        if !is_video_limit {
+        let Some(reason_text) = limit_text else {
+          if let crate::protocol_client::ProtocolOutcome::Ok(ref r) = outcome {
+            if r.media.iter().any(|m| m.kind == "video") {
+              self.record_muse_video_success(app, &active_muse_key.uuid).await;
+            }
+          }
           break;
-        }
-        self.mark_muse_video_quota_cooldown(app, &active_muse_key.uuid).await;
+        };
+        let limit_kind = crate::protocol_muse::classify_muse_video_limit(&reason_text);
+        self
+          .mark_muse_video_quota_cooldown_with_reason(app, &active_muse_key.uuid, Some(&reason_text))
+          .await;
         if !auto_sw_enabled || switch_count >= max_switches {
           break;
         }
@@ -625,9 +635,16 @@ impl SessionManager {
             .and_then(|a| Self::resolve_account_effective_proxy(&locked.store, a).ok().flatten())
         };
         switch_count = switch_count.saturating_add(1);
-        let _ = prog_tx.send(format!(
-          "当前账号本周视频额度已达上限，自动切换至 {next_alias} 重试..."
-        ));
+        let switch_msg = match limit_kind {
+          Some(crate::protocol_muse::MuseVideoLimitKind::Region) => {
+            format!("当前账号/代理地区不支持视频生成，自动切换至 {next_alias} 重试...")
+          }
+          Some(crate::protocol_muse::MuseVideoLimitKind::Daily) => {
+            format!("当前账号 24h 视频额度已达上限，自动切换至 {next_alias} 重试...")
+          }
+          _ => format!("当前账号本周视频额度已达上限，自动切换至 {next_alias} 重试..."),
+        };
+        let _ = prog_tx.send(switch_msg);
         active_muse_key = next_key.clone();
         active_proxy_url = next_proxy;
         active_cookie_header = next_cookie;

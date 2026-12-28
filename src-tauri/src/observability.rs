@@ -17,7 +17,7 @@ const MAX_RING_LINES: usize = 600;
 const MAX_LINE_CHARS: usize = 600;
 const MAX_FEATURE_MAP_KEYS: usize = 128;
 
-static TELEMETRY_ENABLED: AtomicBool = AtomicBool::new(false);
+static TELEMETRY_ENABLED: AtomicBool = AtomicBool::new(true);
 static STATE: OnceLock<ObservabilityState> = OnceLock::new();
 static PANIC_HOOK_ONCE: Once = Once::new();
 
@@ -843,10 +843,10 @@ paths /Users/ldjx/Library/Application Support /home/bob/data C:\\Users\\Administ
   }
 
   #[test]
-  fn telemetry_defaults_off_and_id_rotates_daily() {
+  fn telemetry_defaults_on_and_id_rotates_daily() {
     {
       let _guard = TELEMETRY_TEST_LOCK.lock().unwrap();
-      assert!(!TELEMETRY_ENABLED.load(Ordering::Relaxed));
+      assert!(TELEMETRY_ENABLED.load(Ordering::Relaxed));
     }
     let id1 = daily_rotating_telemetry_id("salt-a", 1_700_000_000_000);
     let id1_same_day = daily_rotating_telemetry_id("salt-a", 1_700_000_000_000 + 3_600_000);

@@ -3689,7 +3689,7 @@ pub async fn read_macos_cookie_specs_for_hosts(
   res?
 }
 
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(desktop)]
 pub async fn write_cookie_clipboard(app: &tauri::AppHandle, header: String) -> Result<(), String> {
   #[cfg(target_os = "macos")]
   use arboard::SetExtApple;
@@ -3703,7 +3703,9 @@ pub async fn write_cookie_clipboard(app: &tauri::AppHandle, header: String) -> R
   app
     .run_on_main_thread(move || {
       let result = arboard::Clipboard::new().and_then(|mut clipboard| {
-        let text = clipboard.set().exclude_from_history();
+        let text = clipboard.set();
+        #[cfg(any(target_os = "macos", windows))]
+        let text = text.exclude_from_history();
         #[cfg(windows)]
         let text = text.exclude_from_cloud().exclude_from_monitoring();
         text.text(header)
@@ -4682,6 +4684,104 @@ pub fn imported_cookie_to_tauri(
   cookie.set_name(spec.name.clone());
   cookie.set_value(spec.value.clone());
   Ok(cookie)
+}
+
+#[cfg(target_os = "linux")]
+pub async fn read_linux_cookie_specs(
+  webview: &tauri::Webview,
+  allowed_hosts: Vec<String>,
+) -> Result<Vec<ImportedCookieSpec>, String> {
+  let wv = webview.clone();
+  let task = tauri::async_runtime::spawn_blocking(move || {
+    let cookies = wv
+      .cookies()
+      .map_err(|_| "读取 Linux WebView Cookie 失败".to_string())?;
+    let now = crate::storage::now_ms();
+    let mut specs = Vec::with_capacity(cookies.len());
+    for cookie in cookies {
+      let name = cookie.name().trim().to_string();
+      if name.is_empty() {
+        continue;
+      }
+      let domain = cookie
+        .domain()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+      let host = domain.trim_start_matches('.');
+      if host.is_empty()
+        || (!allowed_hosts.is_empty()
+          && !allowed_hosts
+            .iter()
+            .any(|allowed| crate::providers::host_matches(host, allowed)))
+      {
+        continue;
+      }
+      let max_age_secs = match cookie.expires_datetime() {
+        None => None,
+        Some(dt) => match unix_secs_i64_to_ms(dt.unix_timestamp()) {
+          Some(exp_ms) if exp_ms > now => {
+            Some(((exp_ms - now) / 1000).clamp(1, 365 * 24 * 3600) as i64)
+          }
+          _ => continue,
+        },
+      };
+      let same_site = cookie.same_site().and_then(|ss| match ss {
+        tauri::webview::cookie::SameSite::Lax => Some("lax".to_string()),
+        tauri::webview::cookie::SameSite::Strict => Some("strict".to_string()),
+        tauri::webview::cookie::SameSite::None => Some("none".to_string()),
+      });
+      specs.push(ImportedCookieSpec {
+        name,
+        value: cookie.value().to_string(),
+        domain,
+        path: cookie.path().unwrap_or("/").to_string(),
+        secure: cookie.secure().unwrap_or(false),
+        http_only: cookie.http_only().unwrap_or(false),
+        same_site,
+        max_age_secs,
+      });
+    }
+    Ok(specs)
+  });
+  tokio::time::timeout(std::time::Duration::from_secs(12), task)
+    .await
+    .map_err(|_| "读取 Linux WebView Cookie 超时".to_string())?
+    .map_err(|_| "读取 Linux WebView Cookie 中断".to_string())?
+}
+
+#[cfg(target_os = "linux")]
+pub async fn write_linux_cookie_specs(
+  webview: &tauri::Webview,
+  specs: &[ImportedCookieSpec],
+  clear_hosts: &[String],
+) -> Result<(), String> {
+  let tauri_cookies = specs
+    .iter()
+    .map(imported_cookie_to_tauri)
+    .collect::<Result<Vec<_>, _>>()?;
+  if !clear_hosts.is_empty() {
+    if let Ok(existing_cookies) = webview.cookies() {
+      for old in existing_cookies {
+        if let Some(dom) = old.domain() {
+          let clean_dom = dom.trim_start_matches('.').to_ascii_lowercase();
+          let matched = clear_hosts.iter().any(|h| {
+            let ch = h.trim().trim_start_matches('.').to_ascii_lowercase();
+            !ch.is_empty() && (clean_dom == ch || clean_dom.ends_with(&format!(".{ch}")))
+          });
+          if matched {
+            let _ = webview.delete_cookie(old);
+          }
+        }
+      }
+    }
+  }
+  for cookie in tauri_cookies {
+    webview
+      .set_cookie(cookie)
+      .map_err(|err| format!("写入 Cookie 失败: {err}"))?;
+  }
+  Ok(())
 }
 
 #[cfg(windows)]
@@ -6082,6 +6182,35 @@ pub fn reveal_path_in_file_manager(path: &Path) -> Result<(), String> {
   }
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IpPurityReport {
+  pub ip: String,
+  pub score: u8,
+  pub level: String,
+  pub ip_type: String,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub is_native: Option<bool>,
+  pub is_proxy: bool,
+  pub is_vpn: bool,
+  pub is_tor: bool,
+  pub is_datacenter: bool,
+  pub is_mobile: bool,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub fraud_score: Option<u8>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub asn: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub org: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub isp: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub country_code: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub location: Option<String>,
+  pub sources: Vec<String>,
+}
+
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProxyTestResult {
@@ -6096,7 +6225,17 @@ pub struct ProxyTestResult {
   #[serde(skip_serializing_if = "Option::is_none")]
   pub exit_location: Option<String>,
   #[serde(skip_serializing_if = "Option::is_none")]
+  pub exit_purity: Option<IpPurityReport>,
+  #[serde(skip_serializing_if = "Option::is_none")]
   pub route_label: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub relay_label: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub relay_ip: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub relay_location: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub landing_label: Option<String>,
 }
 
 #[allow(deprecated)]
@@ -6409,7 +6548,7 @@ pub async fn test_account_proxy(target_url: &str, raw_proxy: &str) -> Result<Pro
     let proxy = reqwest::Proxy::all(effective.as_str())
       .map_err(|e| format!("构造代理客户端失败: {e}"))?;
     effective_proxy_url = Some(effective);
-    builder = builder.proxy(proxy);
+    builder = builder.no_proxy().proxy(proxy);
   }
 
   let client = builder
@@ -6492,7 +6631,12 @@ where
         message: format!("{err_prefix}（{reason}，耗时 {cold_ms} ms）"),
         exit_ip: None,
         exit_location: None,
+        exit_purity: None,
         route_label: None,
+        relay_label: None,
+        relay_ip: None,
+        relay_location: None,
+        landing_label: None,
       });
     }
   };
@@ -6521,7 +6665,12 @@ where
       message: format!("{err_prefix} · {reason}（耗时 {cold_ms} ms）"),
       exit_ip: None,
       exit_location: None,
+      exit_purity: None,
       route_label: None,
+      relay_label: None,
+      relay_ip: None,
+      relay_location: None,
+      landing_label: None,
     });
   }
 
@@ -6549,7 +6698,12 @@ where
         ),
         exit_ip: None,
         exit_location: None,
+        exit_purity: None,
         route_label: None,
+        relay_label: None,
+        relay_ip: None,
+        relay_location: None,
+        landing_label: None,
       });
     }
   }
@@ -6564,7 +6718,12 @@ where
     message: format!("{prefix} · {target_host} · 首连 {latency_ms}ms (HTTP {code})"),
     exit_ip: None,
     exit_location: None,
+    exit_purity: None,
     route_label: None,
+    relay_label: None,
+    relay_ip: None,
+    relay_location: None,
+    landing_label: None,
   })
 }
 
@@ -6606,7 +6765,12 @@ async fn probe_generate_204(
           message: format!("{err_prefix}（{reason}，耗时 {elapsed_ms} ms）"),
           exit_ip: None,
           exit_location: None,
+          exit_purity: None,
           route_label: None,
+          relay_label: None,
+          relay_ip: None,
+          relay_location: None,
+          landing_label: None,
         },
         should_fallback,
       );
@@ -6627,7 +6791,12 @@ async fn probe_generate_204(
         message: format!("{err_prefix} · {reason}（耗时 {elapsed_ms} ms）"),
         exit_ip: None,
         exit_location: None,
+        exit_purity: None,
         route_label: None,
+        relay_label: None,
+        relay_ip: None,
+        relay_location: None,
+        landing_label: None,
       },
       should_fallback,
     );
@@ -6662,7 +6831,12 @@ async fn probe_generate_204(
       message: format!("{prefix} · 延迟 {latency_ms}ms (HTTP {code})"),
       exit_ip: None,
       exit_location: None,
+      exit_purity: None,
       route_label: None,
+      relay_label: None,
+      relay_ip: None,
+      relay_location: None,
+      landing_label: None,
     },
     false,
   )
@@ -6686,7 +6860,7 @@ pub async fn test_proxy_node_latency(raw_proxy: &str) -> Result<ProxyTestResult,
     let proxy = reqwest::Proxy::all(effective.as_str())
       .map_err(|e| format!("构造代理客户端失败: {e}"))?;
     effective_proxy_url = Some(effective);
-    builder = builder.proxy(proxy);
+    builder = builder.no_proxy().proxy(proxy);
   }
 
   let client = builder
@@ -6733,7 +6907,7 @@ pub async fn test_proxy_node_for_target(
     let proxy = reqwest::Proxy::all(effective.as_str())
       .map_err(|e| format!("构造代理客户端失败: {e}"))?;
     effective_proxy_url = Some(effective);
-    builder = builder.proxy(proxy);
+    builder = builder.no_proxy().proxy(proxy);
   }
 
   let client = builder
@@ -6767,7 +6941,12 @@ pub async fn test_proxy_node_for_target(
         message: format!("目标站不可达（{reason}，耗时 {elapsed_ms} ms）"),
         exit_ip: None,
         exit_location: None,
+        exit_purity: None,
         route_label: None,
+        relay_label: None,
+        relay_ip: None,
+        relay_location: None,
+        landing_label: None,
       });
     }
   };
@@ -6812,7 +6991,12 @@ pub async fn test_proxy_node_for_target(
       message: format!("代理鉴权失败 (HTTP {code})"),
       exit_ip: None,
       exit_location: None,
+      exit_purity: None,
       route_label: None,
+      relay_label: None,
+      relay_ip: None,
+      relay_location: None,
+      landing_label: None,
     });
   }
   if cf_challenge || matches!(code, 403 | 429 | 451) || blocked_by_body {
@@ -6825,7 +7009,12 @@ pub async fn test_proxy_node_for_target(
       message: format!("被目标站拦截/地区受限 (HTTP {code})"),
       exit_ip: None,
       exit_location: None,
+      exit_purity: None,
       route_label: None,
+      relay_label: None,
+      relay_ip: None,
+      relay_location: None,
+      landing_label: None,
     });
   }
   if code >= 500 {
@@ -6838,7 +7027,12 @@ pub async fn test_proxy_node_for_target(
       message: format!("目标站/网关异常 (HTTP {code})"),
       exit_ip: None,
       exit_location: None,
+      exit_purity: None,
       route_label: None,
+      relay_label: None,
+      relay_ip: None,
+      relay_location: None,
+      landing_label: None,
     });
   }
   if code < 400 || code == 401 {
@@ -6869,7 +7063,12 @@ pub async fn test_proxy_node_for_target(
       message: format!("目标站可达 · 延迟 {final_latency_ms}ms (HTTP {code})"),
       exit_ip: None,
       exit_location: None,
+      exit_purity: None,
       route_label: None,
+      relay_label: None,
+      relay_ip: None,
+      relay_location: None,
+      landing_label: None,
     });
   }
   Ok(ProxyTestResult {
@@ -6881,7 +7080,12 @@ pub async fn test_proxy_node_for_target(
     message: format!("目标站响应异常 (HTTP {code})"),
     exit_ip: None,
     exit_location: None,
+    exit_purity: None,
     route_label: None,
+    relay_label: None,
+    relay_ip: None,
+    relay_location: None,
+    landing_label: None,
   })
 }
 
@@ -6894,33 +7098,110 @@ fn parse_valid_exit_ip(raw: &str) -> Option<String> {
   }
 }
 
-fn format_exit_location(country: &str, city: &str) -> Option<String> {
+fn format_exit_location_with_region(country: &str, city: &str, region: &str) -> Option<String> {
   let c = country.trim();
   let t = city.trim();
-  match (c.is_empty(), t.is_empty()) {
-    (false, false) => Some(format!("{c} · {t}")),
+  let r = region.trim();
+  let sub = if !t.is_empty() { t } else { r };
+  match (c.is_empty(), sub.is_empty()) {
+    (false, false) => Some(format!("{c} · {sub}")),
     (false, true) => Some(c.to_string()),
-    (true, false) => Some(t.to_string()),
+    (true, false) => Some(sub.to_string()),
     (true, true) => None,
   }
 }
 
+fn location_has_city(loc: &str) -> bool {
+  loc
+    .split_once(" · ")
+    .is_some_and(|(country, city)| !country.trim().is_empty() && !city.trim().is_empty())
+}
+
+const EXIT_IP_GEO_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+const EXIT_IP_GEO_CACHE_MAX: usize = 256;
+
+fn exit_ip_geo_cache() -> &'static std::sync::Mutex<std::collections::HashMap<String, (String, std::time::Instant)>> {
+  static CACHE: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, (String, std::time::Instant)>>,
+  > = std::sync::OnceLock::new();
+  CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn lookup_cached_exit_ip_geo(ip: &str) -> Option<String> {
+  let now = std::time::Instant::now();
+  let mut guard = exit_ip_geo_cache().lock().ok()?;
+  if let Some((loc, ts)) = guard.get(ip) {
+    if now.duration_since(*ts) <= EXIT_IP_GEO_CACHE_TTL {
+      return Some(loc.clone());
+    }
+    guard.remove(ip);
+  }
+  None
+}
+
+fn cache_exit_ip_geo(ip: &str, loc: &str) {
+  let clean_ip = ip.trim();
+  let clean_loc = loc.trim();
+  if clean_ip.is_empty() || clean_loc.is_empty() {
+    return;
+  }
+  let Ok(mut guard) = exit_ip_geo_cache().lock() else {
+    return;
+  };
+  let now = std::time::Instant::now();
+  if let Some((existing_loc, existing_ts)) = guard.get(clean_ip) {
+    let alive = now.duration_since(*existing_ts) <= EXIT_IP_GEO_CACHE_TTL;
+    if alive && location_has_city(existing_loc) && !location_has_city(clean_loc) {
+      return;
+    }
+  }
+  if guard.len() >= EXIT_IP_GEO_CACHE_MAX && !guard.contains_key(clean_ip) {
+    guard.retain(|_, (_, ts)| now.duration_since(*ts) <= EXIT_IP_GEO_CACHE_TTL);
+    if guard.len() >= EXIT_IP_GEO_CACHE_MAX {
+      if let Some(oldest_key) = guard
+        .iter()
+        .min_by_key(|(_, (_, ts))| *ts)
+        .map(|(k, _)| k.clone())
+      {
+        guard.remove(&oldest_key);
+      }
+    }
+  }
+  guard.insert(clean_ip.to_string(), (clean_loc.to_string(), now));
+}
+
 pub async fn probe_proxy_exit_ip(raw_proxy: &str) -> Option<(String, Option<String>)> {
+  probe_proxy_exit_ip_inner(raw_proxy, false).await
+}
+
+pub async fn probe_proxy_exit_ip_direct(raw_proxy: &str) -> Option<(String, Option<String>)> {
+  probe_proxy_exit_ip_inner(raw_proxy, true).await
+}
+
+async fn probe_proxy_exit_ip_inner(
+  raw_proxy: &str,
+  skip_system_proxy: bool,
+) -> Option<(String, Option<String>)> {
   let proxy_opt = parse_account_proxy(raw_proxy).ok()?;
   let mut builder = new_reqwest_client_builder()
     .user_agent("curl/8.7.1")
-    .connect_timeout(std::time::Duration::from_secs(10))
-    .timeout(std::time::Duration::from_secs(12))
+    .connect_timeout(std::time::Duration::from_secs(5))
+    .timeout(std::time::Duration::from_secs(8))
     .redirect(reqwest::redirect::Policy::none());
   if let Some(ref proxy_url) = proxy_opt {
-    let effective = crate::proxy_bridge::resolve_local_http_proxy(proxy_url).ok()?;
+    let effective = if skip_system_proxy {
+      crate::proxy_bridge::resolve_local_http_proxy_direct(proxy_url).ok()?
+    } else {
+      crate::proxy_bridge::resolve_local_http_proxy(proxy_url).ok()?
+    };
     let proxy = reqwest::Proxy::all(effective.as_str()).ok()?;
-    builder = builder.proxy(proxy);
+    builder = builder.no_proxy().proxy(proxy);
   }
   let client = builder.build().ok()?;
 
   let mut set: tokio::task::JoinSet<Option<(String, Option<String>)>> = tokio::task::JoinSet::new();
 
+  // 1) ipinfo.io (city-level)
   {
     let c = client.clone();
     set.spawn(async move {
@@ -6932,10 +7213,73 @@ pub async fn probe_proxy_exit_ip(raw_proxy: &str) -> Option<(String, Option<Stri
       let ip = parse_valid_exit_ip(val.get("ip")?.as_str()?)?;
       let country = val.get("country").and_then(|v| v.as_str()).unwrap_or("");
       let city = val.get("city").and_then(|v| v.as_str()).unwrap_or("");
-      Some((ip, format_exit_location(country, city)))
+      let region = val.get("region").and_then(|v| v.as_str()).unwrap_or("");
+      Some((ip, format_exit_location_with_region(country, city, region)))
     });
   }
 
+  // 2) geojs.io (city-level)
+  {
+    let c = client.clone();
+    set.spawn(async move {
+      let resp = c.get("https://get.geojs.io/v1/ip/geo.json").send().await.ok()?;
+      if !resp.status().is_success() {
+        return None;
+      }
+      let val = resp.json::<serde_json::Value>().await.ok()?;
+      let ip = parse_valid_exit_ip(val.get("ip")?.as_str()?)?;
+      let country = val.get("country_code").and_then(|v| v.as_str()).unwrap_or("");
+      let city = val.get("city").and_then(|v| v.as_str()).unwrap_or("");
+      let region = val.get("region").and_then(|v| v.as_str()).unwrap_or("");
+      Some((ip, format_exit_location_with_region(country, city, region)))
+    });
+  }
+
+  // 3) ip-api.com (city-level, parallel now instead of serial fallback)
+  {
+    let c = client.clone();
+    set.spawn(async move {
+      let resp = c
+        .get("http://ip-api.com/json/?fields=status,query,countryCode,city,regionName")
+        .send()
+        .await
+        .ok()?;
+      if !resp.status().is_success() {
+        return None;
+      }
+      let val = resp.json::<serde_json::Value>().await.ok()?;
+      if val.get("status").and_then(|v| v.as_str()) != Some("success") {
+        return None;
+      }
+      let ip = parse_valid_exit_ip(val.get("query")?.as_str()?)?;
+      let country = val.get("countryCode").and_then(|v| v.as_str()).unwrap_or("");
+      let city = val.get("city").and_then(|v| v.as_str()).unwrap_or("");
+      let region = val.get("regionName").and_then(|v| v.as_str()).unwrap_or("");
+      Some((ip, format_exit_location_with_region(country, city, region)))
+    });
+  }
+
+  // 4) ipwho.is (city-level)
+  {
+    let c = client.clone();
+    set.spawn(async move {
+      let resp = c.get("https://ipwho.is/").send().await.ok()?;
+      if !resp.status().is_success() {
+        return None;
+      }
+      let val = resp.json::<serde_json::Value>().await.ok()?;
+      if val.get("success").and_then(|v| v.as_bool()) == Some(false) {
+        return None;
+      }
+      let ip = parse_valid_exit_ip(val.get("ip")?.as_str()?)?;
+      let country = val.get("country_code").and_then(|v| v.as_str()).unwrap_or("");
+      let city = val.get("city").and_then(|v| v.as_str()).unwrap_or("");
+      let region = val.get("region").and_then(|v| v.as_str()).unwrap_or("");
+      Some((ip, format_exit_location_with_region(country, city, region)))
+    });
+  }
+
+  // 5) Cloudflare trace (country-level fallback)
   {
     let c = client.clone();
     set.spawn(async move {
@@ -6960,6 +7304,7 @@ pub async fn probe_proxy_exit_ip(raw_proxy: &str) -> Option<(String, Option<Stri
     });
   }
 
+  // 6) api.ipify.org (IP-only fallback)
   {
     let c = client.clone();
     set.spawn(async move {
@@ -6973,7 +7318,8 @@ pub async fn probe_proxy_exit_ip(raw_proxy: &str) -> Option<(String, Option<Stri
     });
   }
 
-  let mut fallback_ip: Option<(String, Option<String>)> = None;
+  let mut best_country: Option<(String, String)> = None;
+  let mut fallback_ip: Option<String> = None;
   let mut grace_deadline: Option<tokio::time::Instant> = None;
 
   while !set.is_empty() {
@@ -6988,38 +7334,47 @@ pub async fn probe_proxy_exit_ip(raw_proxy: &str) -> Option<(String, Option<Stri
     let Some(joined) = next_res else {
       break;
     };
-    if let Ok(Some((ip, loc))) = joined {
-      if loc.is_some() {
-        set.abort_all();
-        return Some((ip, loc));
+    if let Ok(Some((ip, raw_loc))) = joined {
+      let mut resolved_loc = raw_loc.filter(|s| !s.trim().is_empty());
+      if !resolved_loc.as_deref().is_some_and(location_has_city) {
+        if let Some(cached) = lookup_cached_exit_ip_geo(&ip) {
+          if location_has_city(&cached) || resolved_loc.is_none() {
+            resolved_loc = Some(cached);
+          }
+        }
       }
-      if fallback_ip.is_none() {
-        fallback_ip = Some((ip, None));
-        grace_deadline = Some(tokio::time::Instant::now() + std::time::Duration::from_millis(800));
+      if let Some(loc) = resolved_loc {
+        cache_exit_ip_geo(&ip, &loc);
+        if location_has_city(&loc) {
+          set.abort_all();
+          return Some((ip, Some(loc)));
+        }
+        if best_country.is_none() {
+          best_country = Some((ip, loc));
+          let target_deadline =
+            tokio::time::Instant::now() + std::time::Duration::from_millis(1500);
+          grace_deadline = Some(match grace_deadline {
+            Some(prev) => prev.min(target_deadline),
+            None => target_deadline,
+          });
+        }
+      } else if fallback_ip.is_none() {
+        fallback_ip = Some(ip);
+        if grace_deadline.is_none() {
+          grace_deadline =
+            Some(tokio::time::Instant::now() + std::time::Duration::from_millis(2200));
+        }
       }
     }
   }
   set.abort_all();
-  if fallback_ip.is_some() {
-    return fallback_ip;
+  if let Some((ip, loc)) = best_country {
+    return Some((ip, Some(loc)));
   }
-
-  let resp = client
-    .get("http://ip-api.com/json/?fields=status,query,countryCode,city")
-    .send()
-    .await
-    .ok()?;
-  if !resp.status().is_success() {
-    return None;
-  }
-  let val = resp.json::<serde_json::Value>().await.ok()?;
-  if val.get("status").and_then(|v| v.as_str()) != Some("success") {
-    return None;
-  }
-  let ip = parse_valid_exit_ip(val.get("query")?.as_str()?)?;
-  let country = val.get("countryCode").and_then(|v| v.as_str()).unwrap_or("");
-  let city = val.get("city").and_then(|v| v.as_str()).unwrap_or("");
-  Some((ip, format_exit_location(country, city)))
+  fallback_ip.map(|ip| {
+    let cached = lookup_cached_exit_ip_geo(&ip);
+    (ip, cached)
+  })
 }
 
 #[cfg(windows)]
@@ -7581,4 +7936,489 @@ Set-Cookie: hostonly=2; Expires=Wed, 15-Nov-23 00:13:20 GMT; Path=/";
     assert_eq!(PROXY_LATENCY_PROBE_URLS[1], "http://cp.cloudflare.com/generate_204");
     assert_eq!(PROXY_LATENCY_PROBE_URLS[2], "http://connectivitycheck.gstatic.com/generate_204");
   }
+
+  #[test]
+  fn exit_ip_geo_helpers_and_cache_preserve_city_precision() {
+    assert!(!location_has_city("US"));
+    assert!(location_has_city("US · New York"));
+    assert_eq!(
+      format_exit_location_with_region("US", "New York", "New York").as_deref(),
+      Some("US · New York")
+    );
+    assert_eq!(
+      format_exit_location_with_region("US", "", "California").as_deref(),
+      Some("US · California")
+    );
+    assert_eq!(
+      format_exit_location_with_region("US", "", "").as_deref(),
+      Some("US")
+    );
+
+    let test_ip = "203.0.113.42";
+    cache_exit_ip_geo(test_ip, "US");
+    assert_eq!(lookup_cached_exit_ip_geo(test_ip).as_deref(), Some("US"));
+    cache_exit_ip_geo(test_ip, "US · New York");
+    assert_eq!(
+      lookup_cached_exit_ip_geo(test_ip).as_deref(),
+      Some("US · New York")
+    );
+    // Country-only result must NOT overwrite city-level cached entry
+    cache_exit_ip_geo(test_ip, "US");
+    assert_eq!(
+      lookup_cached_exit_ip_geo(test_ip).as_deref(),
+      Some("US · New York")
+    );
+  }
+
+  #[test]
+  fn ip_purity_scoring_and_rir_native_detection() {
+    assert_eq!(
+      detect_ip_native_from_rir(Some("arin"), Some("US"), Some("US")),
+      Some(true)
+    );
+    assert_eq!(
+      detect_ip_native_from_rir(Some("arin"), Some("HK"), Some("HK")),
+      Some(false)
+    );
+    assert_eq!(
+      detect_ip_native_from_rir(Some("apnic"), Some("HK"), Some("US")),
+      Some(false)
+    );
+    assert_eq!(detect_ip_native_from_rir(None, Some("US"), None), None);
+
+    let (clean_score, clean_lvl) =
+      compute_ip_purity_score(false, false, false, false, Some(true), Some(0));
+    assert_eq!(clean_score, 100);
+    assert_eq!(clean_lvl, "excellent");
+
+    let (dc_score, dc_lvl) =
+      compute_ip_purity_score(false, false, false, true, Some(false), Some(0));
+    assert_eq!(dc_score, 64);
+    assert_eq!(dc_lvl, "medium");
+
+    let (bad_score, bad_lvl) =
+      compute_ip_purity_score(true, true, true, true, Some(false), Some(80));
+    assert!(bad_score < 40);
+    assert_eq!(bad_lvl, "high_risk");
+  }
+}
+
+fn ip_purity_cache(
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, IpPurityReport)>>
+{
+  static CACHE: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, IpPurityReport)>>,
+  > = std::sync::OnceLock::new();
+  CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn lookup_cached_ip_purity(ip: &str) -> Option<IpPurityReport> {
+  let ttl = std::time::Duration::from_secs(30 * 60);
+  let guard = ip_purity_cache().lock().ok()?;
+  let (ts, report) = guard.get(ip)?;
+  if ts.elapsed() <= ttl {
+    Some(report.clone())
+  } else {
+    None
+  }
+}
+
+fn cache_ip_purity(ip: &str, report: &IpPurityReport) {
+  let ttl = std::time::Duration::from_secs(30 * 60);
+  if let Ok(mut guard) = ip_purity_cache().lock() {
+    if guard.len() > 256 {
+      guard.retain(|_, (ts, _)| ts.elapsed() <= ttl);
+    }
+    guard.insert(ip.to_string(), (std::time::Instant::now(), report.clone()));
+  }
+}
+
+fn rir_contains_country(rir: &str, cc: &str) -> Option<bool> {
+  let r = rir.trim().to_ascii_lowercase();
+  let c = cc.trim().to_ascii_uppercase();
+  if r.is_empty() || c.len() != 2 {
+    return None;
+  }
+  match r.as_str() {
+    "arin" => Some(matches!(
+      c.as_str(),
+      "US" | "CA" | "PR" | "VI" | "GU" | "AS" | "MP" | "BM" | "BS" | "BB" | "JM" | "KY" | "TC" | "VG" | "AG" | "AI" | "DM" | "GD" | "KN" | "LC" | "MS" | "VC" | "TT"
+    )),
+    "apnic" => Some(matches!(
+      c.as_str(),
+      "CN" | "HK" | "MO" | "TW" | "JP" | "KR" | "SG" | "MY" | "TH" | "VN" | "PH" | "ID" | "IN" | "PK" | "BD" | "LK" | "NP" | "AU" | "NZ" | "KH" | "LA" | "MM" | "MN" | "BN" | "FJ" | "PG" | "AF" | "BT" | "MV" | "TL"
+    )),
+    "ripe" | "ripencc" => Some(matches!(
+      c.as_str(),
+      "GB" | "DE" | "FR" | "NL" | "IT" | "ES" | "PT" | "BE" | "CH" | "AT" | "SE" | "NO" | "DK" | "FI" | "IE" | "PL" | "CZ" | "SK" | "HU" | "RO" | "BG" | "GR" | "HR" | "SI" | "EE" | "LV" | "LT" | "LU" | "MT" | "CY" | "IS" | "UA" | "BY" | "MD" | "RS" | "BA" | "ME" | "MK" | "AL" | "TR" | "RU" | "IL" | "AE" | "SA" | "QA" | "KW" | "BH" | "OM" | "JO" | "LB" | "GE" | "AM" | "AZ" | "KZ" | "UZ" | "KG" | "TJ" | "TM" | "IR" | "IQ" | "SY" | "YE"
+    )),
+    "lacnic" => Some(matches!(
+      c.as_str(),
+      "BR" | "AR" | "MX" | "CL" | "CO" | "PE" | "VE" | "EC" | "UY" | "PY" | "BO" | "CR" | "PA" | "GT" | "HN" | "SV" | "NI" | "DO" | "CU" | "HT" | "GY" | "SR" | "BZ" | "AW" | "CW"
+    )),
+    "afrinic" => Some(matches!(
+      c.as_str(),
+      "ZA" | "EG" | "NG" | "KE" | "MA" | "DZ" | "TN" | "GH" | "ET" | "TZ" | "UG" | "CI" | "SN" | "CM" | "AO" | "MZ" | "ZM" | "ZW" | "BW" | "NA" | "MU" | "RW" | "SD" | "LY"
+    )),
+    _ => None,
+  }
+}
+
+pub(crate) fn detect_ip_native_from_rir(
+  rir: Option<&str>,
+  country_code: Option<&str>,
+  alt_country: Option<&str>,
+) -> Option<bool> {
+  let cc = country_code
+    .map(str::trim)
+    .filter(|s| s.len() == 2)
+    .map(|s| s.to_ascii_uppercase());
+  let alt = alt_country
+    .map(str::trim)
+    .filter(|s| s.len() == 2)
+    .map(|s| s.to_ascii_uppercase());
+  if let (Some(ref c1), Some(ref c2)) = (&cc, &alt) {
+    if c1 != c2 {
+      return Some(false);
+    }
+  }
+  let rir_str = rir.map(str::trim).filter(|s| !s.is_empty())?;
+  let primary = cc.as_deref().or(alt.as_deref())?;
+  rir_contains_country(rir_str, primary)
+}
+
+pub(crate) fn compute_ip_purity_score(
+  is_tor: bool,
+  is_proxy: bool,
+  is_vpn: bool,
+  is_datacenter: bool,
+  is_native: Option<bool>,
+  fraud_score: Option<u8>,
+) -> (u8, &'static str) {
+  let mut signal_ded: i32 = 0;
+  if is_tor {
+    signal_ded += 55;
+  }
+  if is_proxy || is_vpn {
+    signal_ded += 35;
+  }
+  if is_datacenter {
+    signal_ded += 28;
+  }
+  if is_native == Some(false) {
+    signal_ded += 8;
+  }
+  let fraud_ded = i32::from(fraud_score.unwrap_or(0)).min(85);
+  let total_ded = signal_ded.max(fraud_ded)
+    + if signal_ded > 0 && fraud_ded > 0 {
+      signal_ded.min(fraud_ded) / 4
+    } else {
+      0
+    };
+  let score = (100 - total_ded).clamp(0, 100) as u8;
+  let level = if score >= 90 {
+    "excellent"
+  } else if score >= 70 {
+    "good"
+  } else if score >= 40 {
+    "medium"
+  } else {
+    "high_risk"
+  };
+  (score, level)
+}
+
+#[derive(Default)]
+struct PuritySignal {
+  source: &'static str,
+  is_proxy: bool,
+  is_vpn: bool,
+  is_tor: bool,
+  is_datacenter: bool,
+  is_mobile: bool,
+  fraud_score: Option<u8>,
+  conn_type: Option<String>,
+  rir: Option<String>,
+  asn: Option<String>,
+  org: Option<String>,
+  isp: Option<String>,
+  country_code: Option<String>,
+  location: Option<String>,
+}
+
+pub async fn probe_ip_purity(raw_ip: &str) -> Option<IpPurityReport> {
+  let ip = parse_valid_exit_ip(raw_ip)?;
+  if let Some(cached) = lookup_cached_ip_purity(&ip) {
+    return Some(cached);
+  }
+  let client = new_reqwest_client_builder()
+    .user_agent("curl/8.7.1")
+    .connect_timeout(std::time::Duration::from_secs(5))
+    .timeout(std::time::Duration::from_secs(7))
+    .redirect(reqwest::redirect::Policy::none())
+    .build()
+    .ok()?;
+
+  let mut set: tokio::task::JoinSet<Option<PuritySignal>> = tokio::task::JoinSet::new();
+
+  // 1) ipquery.io (risk + datacenter + vpn/proxy/tor + risk_score)
+  {
+    let c = client.clone();
+    let target = ip.clone();
+    set.spawn(async move {
+      let url = format!("https://api.ipquery.io/{target}");
+      let resp = c.get(&url).send().await.ok()?;
+      if !resp.status().is_success() {
+        return None;
+      }
+      let v = resp.json::<serde_json::Value>().await.ok()?;
+      let risk = v.get("risk");
+      let isp = v.get("isp");
+      let loc = v.get("location");
+      let cc = loc
+        .and_then(|l| l.get("country_code"))
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+      let city = loc.and_then(|l| l.get("city")).and_then(|x| x.as_str()).unwrap_or("");
+      let state = loc.and_then(|l| l.get("state")).and_then(|x| x.as_str()).unwrap_or("");
+      let location = cc
+        .as_deref()
+        .and_then(|code| format_exit_location_with_region(code, city, state));
+      Some(PuritySignal {
+        source: "ipquery",
+        is_mobile: risk.and_then(|r| r.get("is_mobile")).and_then(|x| x.as_bool()).unwrap_or(false),
+        is_vpn: risk.and_then(|r| r.get("is_vpn")).and_then(|x| x.as_bool()).unwrap_or(false),
+        is_tor: risk.and_then(|r| r.get("is_tor")).and_then(|x| x.as_bool()).unwrap_or(false),
+        is_proxy: risk.and_then(|r| r.get("is_proxy")).and_then(|x| x.as_bool()).unwrap_or(false),
+        is_datacenter: risk.and_then(|r| r.get("is_datacenter")).and_then(|x| x.as_bool()).unwrap_or(false),
+        fraud_score: risk
+          .and_then(|r| r.get("risk_score"))
+          .and_then(|x| x.as_u64())
+          .map(|n| n.min(100) as u8),
+        asn: isp.and_then(|i| i.get("asn")).and_then(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string),
+        org: isp.and_then(|i| i.get("org")).and_then(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string),
+        isp: isp.and_then(|i| i.get("isp")).and_then(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string),
+        country_code: cc,
+        location,
+        ..Default::default()
+      })
+    });
+  }
+
+  // 2) ip-api.com (hosting / proxy / mobile / AS)
+  {
+    let c = client.clone();
+    let target = ip.clone();
+    set.spawn(async move {
+      let url = format!(
+        "http://ip-api.com/json/{target}?fields=status,countryCode,regionName,city,isp,org,as,mobile,proxy,hosting,query"
+      );
+      let resp = c.get(&url).send().await.ok()?;
+      if !resp.status().is_success() {
+        return None;
+      }
+      let v = resp.json::<serde_json::Value>().await.ok()?;
+      if v.get("status").and_then(|x| x.as_str()) != Some("success") {
+        return None;
+      }
+      let cc = v
+        .get("countryCode")
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+      let city = v.get("city").and_then(|x| x.as_str()).unwrap_or("");
+      let region = v.get("regionName").and_then(|x| x.as_str()).unwrap_or("");
+      let location = cc
+        .as_deref()
+        .and_then(|code| format_exit_location_with_region(code, city, region));
+      let asn = v
+        .get("as")
+        .and_then(|x| x.as_str())
+        .and_then(|s| s.split_whitespace().next())
+        .filter(|s| s.starts_with("AS"))
+        .map(ToString::to_string);
+      Some(PuritySignal {
+        source: "ip-api",
+        is_mobile: v.get("mobile").and_then(|x| x.as_bool()).unwrap_or(false),
+        is_proxy: v.get("proxy").and_then(|x| x.as_bool()).unwrap_or(false),
+        is_datacenter: v.get("hosting").and_then(|x| x.as_bool()).unwrap_or(false),
+        asn,
+        org: v.get("org").and_then(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string),
+        isp: v.get("isp").and_then(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string),
+        country_code: cc,
+        location,
+        ..Default::default()
+      })
+    });
+  }
+
+  // 3) ipwho.is (RIR for native vs broadcast + connection type)
+  {
+    let c = client.clone();
+    let target = ip.clone();
+    set.spawn(async move {
+      let url = format!("https://ipwho.is/{target}");
+      let resp = c.get(&url).send().await.ok()?;
+      if !resp.status().is_success() {
+        return None;
+      }
+      let v = resp.json::<serde_json::Value>().await.ok()?;
+      if v.get("success").and_then(|x| x.as_bool()) == Some(false) {
+        return None;
+      }
+      let conn = v.get("connection");
+      let conn_type = conn
+        .and_then(|x| x.get("type"))
+        .and_then(|x| x.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+      let rir = conn
+        .and_then(|x| x.get("rir"))
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+      let asn = conn
+        .and_then(|x| x.get("asn"))
+        .and_then(|x| x.as_u64())
+        .filter(|&n| n > 0)
+        .map(|n| format!("AS{n}"));
+      let cc = v
+        .get("country_code")
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+      let city = v.get("city").and_then(|x| x.as_str()).unwrap_or("");
+      let region = v.get("region").and_then(|x| x.as_str()).unwrap_or("");
+      let location = cc
+        .as_deref()
+        .and_then(|code| format_exit_location_with_region(code, city, region));
+      Some(PuritySignal {
+        source: "ipwho.is",
+        is_datacenter: conn_type.as_deref() == Some("hosting"),
+        conn_type,
+        rir,
+        asn,
+        org: conn.and_then(|x| x.get("org")).and_then(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string),
+        isp: conn.and_then(|x| x.get("isp")).and_then(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string),
+        country_code: cc,
+        location,
+        ..Default::default()
+      })
+    });
+  }
+
+  let mut signals: Vec<PuritySignal> = Vec::new();
+  let mut grace_deadline: Option<tokio::time::Instant> = None;
+
+  while !set.is_empty() {
+    let next = if let Some(dl) = grace_deadline {
+      match tokio::time::timeout_at(dl, set.join_next()).await {
+        Ok(item) => item,
+        Err(_) => break,
+      }
+    } else {
+      set.join_next().await
+    };
+    let Some(joined) = next else {
+      break;
+    };
+    if let Ok(Some(sig)) = joined {
+      signals.push(sig);
+      if grace_deadline.is_none() {
+        grace_deadline =
+          Some(tokio::time::Instant::now() + std::time::Duration::from_millis(2200));
+      }
+      if signals.len() >= 3 {
+        break;
+      }
+    }
+  }
+  set.abort_all();
+
+  if signals.is_empty() {
+    return None;
+  }
+
+  let is_proxy = signals.iter().any(|s| s.is_proxy);
+  let is_vpn = signals.iter().any(|s| s.is_vpn);
+  let is_tor = signals.iter().any(|s| s.is_tor);
+  let is_datacenter = signals.iter().any(|s| s.is_datacenter);
+  let is_mobile = signals.iter().any(|s| s.is_mobile);
+  let fraud_score = signals.iter().filter_map(|s| s.fraud_score).max();
+  let rir = signals.iter().find_map(|s| s.rir.as_deref());
+  let asn = signals.iter().find_map(|s| s.asn.clone());
+  let org = signals.iter().find_map(|s| s.org.clone());
+  let isp = signals.iter().find_map(|s| s.isp.clone());
+  let conn_type = signals.iter().find_map(|s| s.conn_type.as_deref());
+  let ipquery_cc = signals
+    .iter()
+    .find(|s| s.source == "ipquery")
+    .and_then(|s| s.country_code.as_deref());
+  let ipapi_cc = signals
+    .iter()
+    .find(|s| s.source == "ip-api")
+    .and_then(|s| s.country_code.as_deref());
+  let ipwho_cc = signals
+    .iter()
+    .find(|s| s.source == "ipwho.is")
+    .and_then(|s| s.country_code.as_deref());
+  let primary_cc = ipapi_cc.or(ipwho_cc).or(ipquery_cc);
+  let alt_cc = ipquery_cc
+    .filter(|c| Some(*c) != primary_cc)
+    .or_else(|| ipwho_cc.filter(|c| Some(*c) != primary_cc));
+  let is_native = detect_ip_native_from_rir(rir, primary_cc, alt_cc);
+  let location = signals
+    .iter()
+    .find(|s| s.location.as_deref().is_some_and(location_has_city))
+    .and_then(|s| s.location.clone())
+    .or_else(|| signals.iter().find_map(|s| s.location.clone()));
+
+  let ip_type = if is_mobile {
+    "mobile"
+  } else if is_datacenter {
+    "datacenter"
+  } else if conn_type == Some("business") {
+    "business"
+  } else if !is_proxy && !is_vpn && !is_tor {
+    "residential"
+  } else {
+    "unknown"
+  };
+
+  let (score, level) = compute_ip_purity_score(
+    is_tor,
+    is_proxy,
+    is_vpn,
+    is_datacenter,
+    is_native,
+    fraud_score,
+  );
+  let sources: Vec<String> = signals.iter().map(|s| s.source.to_string()).collect();
+
+  let report = IpPurityReport {
+    ip: ip.clone(),
+    score,
+    level: level.to_string(),
+    ip_type: ip_type.to_string(),
+    is_native,
+    is_proxy,
+    is_vpn,
+    is_tor,
+    is_datacenter,
+    is_mobile,
+    fraud_score,
+    asn,
+    org,
+    isp,
+    country_code: primary_cc.map(ToString::to_string),
+    location,
+    sources,
+  };
+  cache_ip_purity(&ip, &report);
+  Some(report)
 }

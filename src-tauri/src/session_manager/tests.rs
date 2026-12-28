@@ -110,6 +110,11 @@
       cue_agents: Vec::new(),
       active_cue_agent_uid: None,
       video_quota_cooldown_until_ms: None,
+      video_quota_cooldown_kind: None,
+      video_quota_cooldown_reason: None,
+      video_quota_streak: 0,
+      video_completed_timestamps_ms: Vec::new(),
+      video_observed_daily_cap: None,
     }
   }
 
@@ -246,6 +251,10 @@
     for allowed in [
       "https://api.notion.com/v1/oauth/authorize?client_id=abc&redirect_uri=https://muse.ai/cb&response_type=code",
       "https://github.com/login/oauth/authorize?client_id=123&scope=repo",
+      "https://github.com/apps/meta-muse/installations/new?state=xyz",
+      "https://github.com/login?return_to=%2Fapps%2Fmeta-muse%2Finstallations%2Fnew",
+      "https://github.com/settings/installations/12345",
+      "https://github.com/sessions/two-factor/app",
       "https://slack.com/oauth/v2/authorize?client_id=456&state=xyz",
       "https://login.microsoftonline.com/common/oauth2/v2.0/authorize?client_id=789&response_type=code&redirect_uri=https://muse.ai/cb",
       "https://connect.pipedream.com/oauth/start?token=t1",
@@ -2033,6 +2042,10 @@
       "Allow Muse to share information with upload.gofile.io?",
       "upload.gofile.io への情報共有を Muse に許可しますか？",
       "Izinkan Muse membagikan informasi dengan upload.gofile.io?",
+      "Allow Muse to remove unused import",
+      "Allow Muse to subscribe to SSE stream",
+      "Allow Muse to read docs about password hashing",
+      "允许访问包含删除说明的页面",
     ] {
       let req = make_req(summary, Some("tool_consent | upload_file"), false);
       assert_eq!(
@@ -2096,6 +2109,24 @@
     assert_eq!(
       pick_protocol_auto_approve_decision(&ProviderId::muse(), &perm_req).as_deref(),
       Some("allow_always")
+    );
+  }
+
+  #[test]
+  fn auto_approve_watcher_handles_muse_review_banner_safely() {
+    let js = webview_scripts::WEBVIEW_AUTO_APPROVE_WATCHER_JS;
+    assert!(js.contains("MUSE_REVIEW_BANNER_RE"));
+    assert!(js.contains("MUSE_REVIEW_BTN_RE"));
+    assert!(js.contains("window.__maamMuseReviewBannerInfo"));
+    assert!(js.contains("window.__maamClickMuseReviewBannerIfSafe"));
+    assert!(js.contains("const onMuse = isMuseHost(host);"));
+    assert!(
+      js.contains("hasReject && promptMatched && txt.length < 1400 && boxBtns.length <= 10"),
+      "expected strict onMuse approval guard"
+    );
+    assert!(
+      !js.contains("host === 'muse.ai' ||\n              host.endsWith('.muse.ai') ||\n              host === 'museai.com' ||\n              host.endsWith('.museai.com')\n            ) {\n              return targets;"),
+      "expected blanket muse.ai early return to be removed"
     );
   }
 
@@ -2648,6 +2679,8 @@
     assert!(WEBVIEW_AUTO_APPROVE_WATCHER_JS.contains("aria-pressed"));
     assert!(WEBVIEW_AUTO_APPROVE_WATCHER_JS.contains("visibleDialogs"));
     assert!(WEBVIEW_AUTO_APPROVE_WATCHER_JS.contains("EMPTY_PANEL_RE"));
+    assert!(WEBVIEW_AUTO_APPROVE_WATCHER_JS.contains("COOKIE_BANNER_RE"));
+    assert!(!WEBVIEW_AUTO_APPROVE_WATCHER_JS.contains("class*=\"consent\""));
     assert!(!WEBVIEW_AUTO_APPROVE_WATCHER_JS.contains("querySelectorAll('*')"));
     assert!(!WEBVIEW_AUTO_APPROVE_WATCHER_JS.contains("'style'"));
   }
@@ -3005,6 +3038,7 @@
     a4.quota_percent = Some(80);
 
     let mut settings = AppSettings::default();
+    assert!(!settings.muse_direct_include_history);
     settings.muse_video_auto_switch_enabled = true;
     settings.muse_video_switch_scope = "same_group".to_string();
 
@@ -3051,6 +3085,96 @@
       locked.store.settings.muse_video_auto_switch_enabled = false;
     }
     assert!(mgr.pick_next_muse_video_fallback(u1, &excluded, true).await.is_none());
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+  }
+
+  #[tokio::test]
+  async fn muse_video_fallback_prefers_fewer_24h_completions_and_parses_resets() {
+    let temp_dir = std::env::temp_dir().join(format!("maam-vid-24h-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let store_path = temp_dir.join("accounts.json");
+
+    let now = now_ms();
+    let u1 = "00000000-0000-4000-8000-000000000101";
+    let u2 = "00000000-0000-4000-8000-000000000102";
+    let u3 = "00000000-0000-4000-8000-000000000103";
+
+    let mut a1 = make_test_account(ProviderId::muse(), u1, "origin");
+    a1.auth_state = AuthState::Authenticated;
+    let mut a2 = make_test_account(ProviderId::muse(), u2, "busy-high-quota");
+    a2.auth_state = AuthState::Authenticated;
+    a2.quota_percent = Some(95);
+    a2.video_completed_timestamps_ms = vec![now - 3_600_000, now - 1_800_000, now - 600_000];
+    let mut a3 = make_test_account(ProviderId::muse(), u3, "idle-lower-quota");
+    a3.auth_state = AuthState::Authenticated;
+    a3.quota_percent = Some(60);
+    a3.video_completed_timestamps_ms = vec![now - 2 * 86_400_000]; // outside 24h window
+
+    let mut settings = AppSettings::default();
+    assert!(!settings.muse_direct_include_history);
+    settings.muse_video_auto_switch_enabled = true;
+    settings.muse_video_switch_scope = "all".to_string();
+    let store = AccountsStoreFile {
+      version: crate::storage::STORE_VERSION,
+      accounts: vec![a1, a2, a3],
+      last_committed: None,
+      pending_cleanup: Vec::new(),
+      group_chats: Vec::new(),
+      external_agents: Vec::new(),
+      cue_direct_chats: Vec::new(),
+      custom_providers: Vec::new(),
+      proxy_pools: Vec::new(),
+      prompt_templates: Vec::new(),
+      notes: Vec::new(),
+      cloud_account: crate::storage::CloudAccountSession::default(),
+      settings,
+    };
+    save_store_atomic(&store_path, &store).unwrap();
+
+    // Verify new fields survive storage round-trip
+    let mut loaded_acc = store.accounts[1].clone();
+    loaded_acc.video_quota_cooldown_kind = Some("weekly".to_string());
+    loaded_acc.video_quota_cooldown_reason = Some("limit reached".to_string());
+    loaded_acc.video_quota_streak = 2;
+    loaded_acc.video_observed_daily_cap = Some(12);
+    let mut roundtrip_store = store.clone();
+    roundtrip_store.accounts[1] = loaded_acc;
+    save_store_atomic(&store_path, &roundtrip_store).unwrap();
+    let reloaded = crate::storage::load_or_migrate_store(&store_path).store;
+    assert_eq!(reloaded.accounts[1].video_quota_cooldown_kind.as_deref(), Some("weekly"));
+    assert_eq!(reloaded.accounts[1].video_quota_cooldown_reason.as_deref(), Some("limit reached"));
+    assert_eq!(reloaded.accounts[1].video_quota_streak, 2);
+    assert_eq!(reloaded.accounts[1].video_observed_daily_cap, Some(12));
+    assert_eq!(reloaded.accounts[1].video_completed_timestamps_ms.len(), 3);
+
+    let mgr = SessionManager::new(temp_dir.clone());
+    let excluded = HashSet::from([u1.to_string()]);
+    let picked = mgr.pick_next_muse_video_fallback(u1, &excluded, true).await;
+    assert_eq!(picked.as_ref().map(|(_, a)| a.as_str()), Some("idle-lower-quota"));
+
+    // Verify helper calculations
+    let (cnt24, oldest24) = super::accounts_proxy::video_24h_stats(
+      &[now - 2 * 86_400_000, now - 3_600_000, now - 600_000],
+      now,
+    );
+    assert_eq!(cnt24, 2);
+    assert_eq!(oldest24, Some(now - 3_600_000));
+
+    let pruned = super::accounts_proxy::prune_video_timestamps(
+      &[now - 8 * 86_400_000, now - 2 * 86_400_000, now + 999_000],
+      now,
+    );
+    assert_eq!(pruned, vec![now - 2 * 86_400_000]);
+
+    let rel = super::accounts_proxy::parse_muse_weekly_reset_ms(Some("约 3 天后重置"), now).unwrap();
+    assert!((rel as i64 - (now + 3 * 86_400_000) as i64).abs() < 2_000);
+    let iso = super::accounts_proxy::parse_muse_weekly_reset_ms(Some("2026-12-31"), now);
+    assert!(iso.is_some());
+    let en = super::accounts_proxy::parse_muse_weekly_reset_ms(Some("Dec 31"), now);
+    assert!(en.is_some());
+    let zh = super::accounts_proxy::parse_muse_weekly_reset_ms(Some("12月31日"), now);
+    assert!(zh.is_some());
 
     let _ = std::fs::remove_dir_all(&temp_dir);
   }

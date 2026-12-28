@@ -97,7 +97,7 @@ async fn prepare_mobile_bypass_protect_path(app: &AppHandle) -> Option<String> {
   {
     use tauri::Manager;
     let info = crate::platform::mobile::get_bypass_network(app).await.ok()?;
-    if info.network_handle == 0 {
+    if !info.vpn_active || info.network_handle == 0 {
       return None;
     }
     let api = android_engine_api().ok()?;
@@ -196,6 +196,7 @@ static RUNTIME: Mutex<RuntimeState> = Mutex::new(RuntimeState::new());
 static MOBILE_POOL_SKIPPED_NODES: Mutex<Option<HashMap<(String, String), String>>> =
   Mutex::new(None);
 static LAST_SYNC_ERROR: Mutex<Option<String>> = Mutex::new(None);
+static MOBILE_PROBE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 pub fn last_sync_error() -> Option<String> {
   LAST_SYNC_ERROR.lock().ok().and_then(|g| g.clone())
@@ -354,6 +355,32 @@ pub fn get_relay_local_proxy() -> Option<Url> {
     .and_then(|state| state.current.as_ref()?.relay_url.clone())
 }
 
+pub fn is_runtime_alive() -> bool {
+  RUNTIME
+    .lock()
+    .ok()
+    .and_then(|state| state.current.as_ref().map(is_runtime_listening))
+    .unwrap_or(false)
+}
+
+pub fn is_managed_local_port(port: u16) -> bool {
+  RUNTIME
+    .lock()
+    .ok()
+    .and_then(|state| {
+      let rt = state.current.as_ref()?;
+      Some(
+        rt.pools
+          .values()
+          .flat_map(|nodes| nodes.iter().map(|n| &n.url))
+          .chain(rt.relay_url.as_ref())
+          .chain(rt.chained.values())
+          .any(|u| u.port() == Some(port)),
+      )
+    })
+    .unwrap_or(false)
+}
+
 pub fn shutdown_all() {
   let previous = RUNTIME.lock().ok().and_then(|mut state| {
     state.closed = true;
@@ -391,6 +418,16 @@ pub async fn sync_runtime(
   pools: &[ProxyPool],
   relay: &RelayProxyConfig,
   accounts: &[AccountRecord],
+) -> Result<(), String> {
+  sync_runtime_with_options(app, pools, relay, accounts, false).await
+}
+
+pub async fn sync_runtime_with_options(
+  app: &AppHandle,
+  pools: &[ProxyPool],
+  relay: &RelayProxyConfig,
+  accounts: &[AccountRecord],
+  force_restart: bool,
 ) -> Result<(), String> {
   let enable_ipv6 = relay.enable_ipv6;
   let owned_pool_nodes: Vec<(&String, Vec<SubscriptionNode>, bool)> = pools
@@ -504,7 +541,8 @@ pub async fn sync_runtime(
     if entries.is_empty() && relay_spec.is_none() && chained_specs.is_empty() && state.current.is_none() {
       return Ok(());
     }
-    if state.current.as_ref().map(|runtime| runtime.signature) == Some(signature)
+    if !force_restart
+      && state.current.as_ref().map(|runtime| runtime.signature) == Some(signature)
       && state.current.as_ref().is_some_and(is_runtime_listening)
     {
       set_last_sync_error(None);
@@ -669,25 +707,12 @@ pub async fn sync_runtime(
   })?
 }
 
-pub async fn test_subscription_nodes_temp(
-  app: &AppHandle,
+async fn run_mobile_subscription_test_batches(
   nodes: &[SubscriptionNode],
-  bypass_tun: bool,
+  protect_path: Option<&str>,
   enable_ipv6: bool,
   target_url: Option<&str>,
 ) -> Result<Vec<NodeProbe>, String> {
-  static PROBE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-  let _guard = PROBE_LOCK.lock().await;
-  let bypass_protect_path = if bypass_tun {
-    prepare_mobile_bypass_protect_path(app).await
-  } else {
-    None
-  };
-  let nodes: Vec<_> = nodes
-    .iter()
-    .filter(|node| node.enabled)
-    .map(standalone_node)
-    .collect();
   #[cfg(target_os = "ios")]
   const MOBILE_TEST_BATCH_SIZE: usize = 12;
   #[cfg(not(target_os = "ios"))]
@@ -699,7 +724,7 @@ pub async fn test_subscription_nodes_temp(
   let mut results = Vec::new();
   for batch in nodes.chunks(MOBILE_TEST_BATCH_SIZE) {
     let batch = batch.to_vec();
-    let protect_owned = bypass_protect_path.clone();
+    let protect_owned = protect_path.map(ToString::to_string);
     let (engine_opt, endpoints, invalid_probes) = tokio::task::spawn_blocking(move || {
       let node_refs: Vec<_> = batch.iter().collect();
       let mut invalid_probes: Vec<NodeProbe> = Vec::new();
@@ -775,6 +800,308 @@ pub async fn test_subscription_nodes_temp(
     if let Some(engine) = engine_opt {
       let _ = tokio::task::spawn_blocking(move || drop(engine)).await;
     }
+  }
+  Ok(results)
+}
+
+pub async fn test_subscription_nodes_temp(
+  app: &AppHandle,
+  nodes: &[SubscriptionNode],
+  bypass_tun: bool,
+  enable_ipv6: bool,
+  target_url: Option<&str>,
+) -> Result<Vec<NodeProbe>, String> {
+  let _guard = MOBILE_PROBE_LOCK.lock().await;
+  let bypass_protect_path = if bypass_tun {
+    prepare_mobile_bypass_protect_path(app).await
+  } else {
+    None
+  };
+  let nodes: Vec<_> = nodes
+    .iter()
+    .filter(|node| node.enabled)
+    .map(standalone_node)
+    .collect();
+  let mut results = run_mobile_subscription_test_batches(
+    &nodes,
+    bypass_protect_path.as_deref(),
+    enable_ipv6,
+    target_url,
+  )
+  .await?;
+  if bypass_protect_path.is_some() {
+    let failed_ids: std::collections::HashSet<String> = results
+      .iter()
+      .filter_map(|(id, _, outcome)| {
+        match outcome {
+          Err(msg) if !msg.starts_with("节点配置无效:") => Some(id.clone()),
+          _ => None,
+        }
+      })
+      .collect();
+    if !failed_ids.is_empty() {
+      let retry_nodes: Vec<SubscriptionNode> = nodes
+        .iter()
+        .filter(|n| failed_ids.contains(&n.id))
+        .cloned()
+        .collect();
+      if let Ok(fb_results) =
+        run_mobile_subscription_test_batches(&retry_nodes, None, enable_ipv6, target_url).await
+      {
+        let fb_ok: HashMap<String, (String, (u64, String))> = fb_results
+          .into_iter()
+          .filter_map(|(id, label, r)| r.ok().map(|v| (id, (label, v))))
+          .collect();
+        if !fb_ok.is_empty() {
+          for (id, label, res) in &mut results {
+            if res.is_err() {
+              if let Some((fb_label, ok_val)) = fb_ok.get(id) {
+                *label = fb_label.clone();
+                *res = Ok(ok_val.clone());
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  Ok(results)
+}
+
+fn emit_mobile_pool_test_item(
+  app: &AppHandle,
+  progress: Option<&super::PoolTestProgressCtx>,
+  raw: &str,
+  outcome: &Result<(u64, String), String>,
+) {
+  let Some(ctx) = progress else {
+    return;
+  };
+  use tauri::Emitter;
+  let done = ctx.completed.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+  let (ok, ms, msg) = match outcome {
+    Ok((latency, m)) => (true, *latency, m.as_str()),
+    Err(err) => (false, 0u64, err.as_str()),
+  };
+  let _ = app.emit_to(
+    "manager",
+    "proxy-pool-test-progress",
+    json!({
+      "runId": ctx.run_id,
+      "phase": "item",
+      "total": ctx.total,
+      "completed": done.min(ctx.total),
+      "nodeId": Value::Null,
+      "proxy": raw,
+      "ok": ok,
+      "latencyMs": ms,
+      "message": msg,
+    }),
+  );
+}
+
+async fn run_mobile_chained_test_batch(
+  relay_spec: &RelayOutboundSpec,
+  batch: &[(String, String)],
+  protect_path: Option<&str>,
+  enable_ipv6: bool,
+  target_url: Option<&str>,
+) -> Result<Vec<(String, Result<(u64, String), String>)>, String> {
+  #[cfg(target_os = "ios")]
+  const MOBILE_TEST_CONCURRENCY: usize = 4;
+  #[cfg(not(target_os = "ios"))]
+  const MOBILE_TEST_CONCURRENCY: usize = 6;
+  let relay_cloned = relay_spec.clone();
+  let batch_owned = batch.to_vec();
+  let protect_owned = protect_path.map(ToString::to_string);
+  let (engine, endpoints) = tokio::task::spawn_blocking(move || {
+    engine_api()?;
+    let ports = allocate_ports(batch_owned.len())?;
+    let chain_specs: Vec<ChainedAccountSpec> = batch_owned
+      .iter()
+      .enumerate()
+      .map(|(idx, (_, resolved))| ChainedAccountSpec {
+        account_uuid: format!("mobile-probe-{idx}"),
+        landing_url: resolved.clone(),
+        relay_override: None,
+      })
+      .collect();
+    let chained_entries: Vec<(u16, &ChainedAccountSpec)> = ports
+      .iter()
+      .copied()
+      .zip(chain_specs.iter())
+      .collect();
+    let cfg = build_singbox_config_with_bypass(
+      &[],
+      Some(&relay_cloned),
+      None,
+      &chained_entries,
+      protect_owned.as_deref().map(SingboxBypassTarget::ProtectPath),
+      enable_ipv6,
+    );
+    let engine = Engine::start_config(cfg)?;
+    let endpoints: Vec<(String, u16)> = batch_owned
+      .into_iter()
+      .map(|(raw, _)| raw)
+      .zip(ports)
+      .collect();
+    Ok::<_, String>((engine, endpoints))
+  })
+  .await
+  .map_err(|e| format!("移动端链式代理测速任务失败: {e}"))??;
+
+  let target_owned = target_url
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+    .map(ToString::to_string);
+  let relay_label = relay_spec.label.clone();
+  let out = stream::iter(endpoints)
+    .map(|(raw, port)| {
+      let target_ref = target_owned.clone();
+      let label_ref = relay_label.clone();
+      async move {
+        let outcome = crate::platform::test_proxy_node_for_target(
+          loopback_url(port).as_str(),
+          target_ref.as_deref(),
+        )
+        .await
+        .and_then(|res| {
+          if res.ok {
+            Ok((res.latency_ms, format!("{} · 经前置({label_ref})", res.message)))
+          } else {
+            Err(format!("{} · 经前置({label_ref})", res.message))
+          }
+        });
+        (raw, outcome)
+      }
+    })
+    .buffer_unordered(MOBILE_TEST_CONCURRENCY)
+    .collect::<Vec<_>>()
+    .await;
+  let _ = tokio::task::spawn_blocking(move || drop(engine)).await;
+  Ok(out)
+}
+
+pub async fn test_chained_proxies_temp_with_progress(
+  app: &AppHandle,
+  relay_spec: &RelayOutboundSpec,
+  proxies: &[(String, String)],
+  enable_ipv6: bool,
+  target_url: Option<&str>,
+  progress: Option<&super::PoolTestProgressCtx>,
+) -> Result<Vec<(String, Result<(u64, String), String>)>, String> {
+  if proxies.is_empty() {
+    return Ok(Vec::new());
+  }
+  let _guard = MOBILE_PROBE_LOCK.lock().await;
+  #[cfg(target_os = "ios")]
+  const MOBILE_TEST_BATCH_SIZE: usize = 12;
+  #[cfg(not(target_os = "ios"))]
+  const MOBILE_TEST_BATCH_SIZE: usize = 20;
+
+  let mut chainable: Vec<(String, String)> = Vec::new();
+  let mut direct_items: Vec<(String, String)> = Vec::new();
+  for (raw, resolved) in proxies {
+    let is_local = Url::parse(resolved)
+      .ok()
+      .and_then(|u| u.host_str().map(crate::proxy_bridge::is_loopback_or_private_host))
+      .unwrap_or(false);
+    let is_self_relay = super::proxy_matches_relay_endpoint(resolved, relay_spec);
+    if !is_local
+      && !is_self_relay
+      && build_manual_proxy_outbound(resolved, "check", Some("out_relay"), None).is_ok()
+    {
+      chainable.push((raw.clone(), resolved.clone()));
+    } else {
+      direct_items.push((raw.clone(), resolved.clone()));
+    }
+  }
+  let mut results: Vec<(String, Result<(u64, String), String>)> =
+    Vec::with_capacity(proxies.len());
+  for (raw, resolved) in direct_items {
+    let outcome = crate::platform::test_proxy_node_for_target(&resolved, target_url)
+      .await
+      .and_then(|res| {
+        if res.ok {
+          Ok((res.latency_ms, res.message))
+        } else {
+          Err(res.message)
+        }
+      });
+    emit_mobile_pool_test_item(app, progress, &raw, &outcome);
+    results.push((raw, outcome));
+  }
+  if chainable.is_empty() {
+    return Ok(results);
+  }
+  let bypass_protect_path = if relay_spec.bypass_tun {
+    prepare_mobile_bypass_protect_path(app).await
+  } else {
+    None
+  };
+  for batch in chainable.chunks(MOBILE_TEST_BATCH_SIZE) {
+    let mut batch_res = match run_mobile_chained_test_batch(
+      relay_spec,
+      batch,
+      bypass_protect_path.as_deref(),
+      enable_ipv6,
+      target_url,
+    )
+    .await
+    {
+      Ok(res) => res,
+      Err(_) => {
+        let mut direct_batch_res = Vec::with_capacity(batch.len());
+        for (raw, resolved) in batch {
+          let outcome = crate::platform::test_proxy_node_for_target(resolved, target_url)
+            .await
+            .and_then(|res| {
+              if res.ok {
+                Ok((res.latency_ms, res.message))
+              } else {
+                Err(res.message)
+              }
+            });
+          emit_mobile_pool_test_item(app, progress, raw, &outcome);
+          direct_batch_res.push((raw.clone(), outcome));
+        }
+        results.extend(direct_batch_res);
+        continue;
+      }
+    };
+    if bypass_protect_path.is_some() {
+      let failed_raws: std::collections::HashSet<String> = batch_res
+        .iter()
+        .filter_map(|(raw, r)| r.is_err().then_some(raw.clone()))
+        .collect();
+      if !failed_raws.is_empty() {
+        let retry_batch: Vec<(String, String)> = batch
+          .iter()
+          .filter(|(raw, _)| failed_raws.contains(raw))
+          .cloned()
+          .collect();
+        if let Ok(fb_res) =
+          run_mobile_chained_test_batch(relay_spec, &retry_batch, None, enable_ipv6, target_url)
+            .await
+        {
+          let fb_ok: HashMap<String, (u64, String)> = fb_res
+            .into_iter()
+            .filter_map(|(raw, r)| r.ok().map(|v| (raw, v)))
+            .collect();
+          for (raw, res) in &mut batch_res {
+            if res.is_err() {
+              if let Some(ok_val) = fb_ok.get(raw) {
+                *res = Ok(ok_val.clone());
+              }
+            }
+          }
+        }
+      }
+    }
+    for (raw, outcome) in &batch_res {
+      emit_mobile_pool_test_item(app, progress, raw, outcome);
+    }
+    results.extend(batch_res);
   }
   Ok(results)
 }

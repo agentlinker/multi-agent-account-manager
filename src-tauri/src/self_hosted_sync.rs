@@ -864,7 +864,7 @@ pub async fn test_connection(
   }
 
   let headers = bearer_headers(token, false)?;
-  let snap_url = format!("{clean_base}/v1/snapshot");
+  let snap_url = format!("{clean_base}/v1/snapshot?metaOnly=1");
   let (status, body) = cloud_http_request(app, "GET", &snap_url, headers, None, false).await?;
   if status == 401 {
     return Err("自建同步登录已失效或被下线，请重新登录".to_string());
@@ -897,14 +897,158 @@ pub async fn test_connection(
   })
 }
 
-pub async fn push_snapshot(
+pub enum SnapshotPullOutcome {
+  NotModified,
+  Downloaded { payload: String, revision: u64 },
+}
+
+fn presign_http_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
+  crate::platform::new_reqwest_client_builder()
+    .user_agent("MultiAgentAccountManager/0.5")
+    .connect_timeout(std::time::Duration::from_secs(15))
+    .timeout(std::time::Duration::from_secs(timeout_secs))
+    .build()
+    .map_err(|e| format!("初始化对象存储客户端失败: {e}"))
+}
+
+async fn r2_presigned_put(upload_url: &str, bytes: &[u8]) -> Result<(), String> {
+  let clean = upload_url.trim();
+  if !clean.starts_with("https://") {
+    return Err("对象存储上传地址无效".to_string());
+  }
+  let client = presign_http_client(180)?;
+  let resp = client
+    .put(clean)
+    .header("Content-Type", "application/octet-stream")
+    .body(bytes.to_vec())
+    .send()
+    .await
+    .map_err(|e| format!("直传对象存储失败: {e}"))?;
+  let status = resp.status();
+  if !status.is_success() {
+    return Err(format!("直传对象存储失败（HTTP {}）", status.as_u16()));
+  }
+  Ok(())
+}
+
+async fn r2_presigned_get(download_url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+  let clean = download_url.trim();
+  if !clean.starts_with("https://") {
+    return Err("对象存储下载地址无效".to_string());
+  }
+  let client = presign_http_client(180)?;
+  let mut resp = client
+    .get(clean)
+    .send()
+    .await
+    .map_err(|e| format!("直连下载对象存储失败: {e}"))?;
+  let status = resp.status();
+  if !status.is_success() {
+    return Err(format!("直连下载对象存储失败（HTTP {}）", status.as_u16()));
+  }
+  if resp.content_length().is_some_and(|len| len > max_bytes as u64) {
+    return Err("云端对象体积超出限制".to_string());
+  }
+  let mut buf = Vec::new();
+  while let Some(chunk) = resp
+    .chunk()
+    .await
+    .map_err(|e| format!("读取对象存储数据失败: {e}"))?
+  {
+    if buf.len().saturating_add(chunk.len()) > max_bytes {
+      return Err("云端对象体积超出限制".to_string());
+    }
+    buf.extend_from_slice(&chunk);
+  }
+  Ok(buf)
+}
+
+pub async fn push_snapshot_with_revision(
   app: &AppHandle,
   base_url: &str,
   token: &str,
   encrypted_json: &str,
   expected_revision: Option<u64>,
-) -> Result<String, String> {
+) -> Result<(String, u64), String> {
   let clean_base = normalize_self_hosted_url(base_url)?;
+  let payload_bytes = encrypted_json.as_bytes();
+
+  // Prefer direct upload to Cloudflare R2 via presigned URL; fall back transparently on old servers / local mode.
+  let presign_url = format!("{clean_base}/v1/snapshot/presign-put");
+  let mut presign_body = json!({ "sizeBytes": payload_bytes.len() });
+  if let Some(rev) = expected_revision {
+    presign_body["expectedRevision"] = json!(rev);
+  }
+  if let Ok(presign_headers) = bearer_headers(token, true) {
+    if let Ok((p_status, p_body)) = cloud_http_request(
+      app,
+      "POST",
+      &presign_url,
+      presign_headers,
+      Some(presign_body.to_string()),
+      false,
+    )
+    .await
+    {
+      if p_status == 401 {
+        return Err("自建同步登录已失效，请重新登录".to_string());
+      }
+      if p_status == 409 {
+        return Err("云端快照已被其他设备更新，请先拉取一次再上传".to_string());
+      }
+      if (200..300).contains(&p_status) {
+        if let Ok(val) = serde_json::from_str::<Value>(&p_body) {
+          let direct = val
+            .get("directUpload")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+          let upload_url = val
+            .get("uploadUrl")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+          let object_key = val
+            .get("objectKey")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+          if direct && !upload_url.is_empty() && !object_key.is_empty() {
+            r2_presigned_put(upload_url, payload_bytes).await?;
+            let commit_headers = bearer_headers(token, true)?;
+            let commit_url = format!("{clean_base}/v1/snapshot/commit");
+            let mut commit_body = json!({ "objectKey": object_key });
+            if let Some(rev) = expected_revision {
+              commit_body["expectedRevision"] = json!(rev);
+            }
+            let (c_status, c_body) = cloud_http_request(
+              app,
+              "POST",
+              &commit_url,
+              commit_headers,
+              Some(commit_body.to_string()),
+              false,
+            )
+            .await?;
+            if c_status == 409 {
+              return Err("云端快照已被其他设备更新，请先拉取一次再上传".to_string());
+            }
+            if !(200..300).contains(&c_status) {
+              return Err(parse_error_message(
+                &c_body,
+                format!("提交云端快照失败（HTTP {c_status}）"),
+              ));
+            }
+            let rev = serde_json::from_str::<Value>(&c_body)
+              .ok()
+              .and_then(|v| v.get("revision").and_then(|r| r.as_u64()))
+              .unwrap_or(0);
+            return Ok((clean_base, rev));
+          }
+        }
+      }
+    }
+  }
+
   let headers = bearer_headers(token, true)?;
   let url = format!("{clean_base}/v1/snapshot");
   let mut req_body = json!({ "payload": encrypted_json });
@@ -925,18 +1069,41 @@ pub async fn push_snapshot(
   if !(200..300).contains(&status) {
     return Err(parse_error_message(&body, format!("上传快照到自建服务失败（HTTP {status}）")));
   }
-  Ok(clean_base)
+  let rev = serde_json::from_str::<Value>(&body)
+    .ok()
+    .and_then(|v| v.get("revision").and_then(|r| r.as_u64()))
+    .unwrap_or(0);
+  Ok((clean_base, rev))
 }
 
-pub async fn pull_snapshot(
+pub async fn push_snapshot(
   app: &AppHandle,
   base_url: &str,
   token: &str,
+  encrypted_json: &str,
+  expected_revision: Option<u64>,
 ) -> Result<String, String> {
+  push_snapshot_with_revision(app, base_url, token, encrypted_json, expected_revision)
+    .await
+    .map(|(clean_base, _)| clean_base)
+}
+
+pub async fn pull_snapshot_with_revision(
+  app: &AppHandle,
+  base_url: &str,
+  token: &str,
+  known_revision: Option<u64>,
+) -> Result<SnapshotPullOutcome, String> {
   let clean_base = normalize_self_hosted_url(base_url)?;
-  let headers = bearer_headers(token, false)?;
-  let url = format!("{clean_base}/v1/snapshot");
+  let mut headers = bearer_headers(token, false)?;
+  if let Some(rev) = known_revision.filter(|&r| r > 0) {
+    headers.insert("If-None-Match".to_string(), format!("\"rev-{rev}\""));
+  }
+  let url = format!("{clean_base}/v1/snapshot?presign=1");
   let (status, body) = cloud_http_request(app, "GET", &url, headers, None, false).await?;
+  if status == 304 {
+    return Ok(SnapshotPullOutcome::NotModified);
+  }
   if status == 401 {
     return Err("自建同步登录已失效，请重新登录".to_string());
   }
@@ -952,18 +1119,47 @@ pub async fn pull_snapshot(
     #[serde(default)]
     exists: bool,
     #[serde(default)]
+    revision: u64,
+    #[serde(default)]
     payload: String,
+    #[serde(default)]
+    download_url: String,
   }
   let parsed: SnapResp =
     serde_json::from_str(&body).map_err(|_| "解析自建服务快照失败".to_string())?;
-  let trimmed = parsed.payload.trim().to_string();
-  if !parsed.exists || trimmed.is_empty() {
+  if !parsed.exists {
+    return Err("自建同步服务尚无云端快照".to_string());
+  }
+  let trimmed = if !parsed.download_url.trim().is_empty() {
+    let bytes = r2_presigned_get(&parsed.download_url, MAX_SYNC_BODY_BYTES).await?;
+    String::from_utf8(bytes)
+      .map_err(|_| "解析 R2 快照密文失败".to_string())?
+      .trim()
+      .to_string()
+  } else {
+    parsed.payload.trim().to_string()
+  };
+  if trimmed.is_empty() {
     return Err("自建同步服务尚无云端快照".to_string());
   }
   if trimmed.len() > MAX_SYNC_BODY_BYTES {
     return Err("自建同步快照体积超出限制".to_string());
   }
-  Ok(trimmed)
+  Ok(SnapshotPullOutcome::Downloaded {
+    payload: trimmed,
+    revision: parsed.revision,
+  })
+}
+
+pub async fn pull_snapshot(
+  app: &AppHandle,
+  base_url: &str,
+  token: &str,
+) -> Result<String, String> {
+  match pull_snapshot_with_revision(app, base_url, token, None).await? {
+    SnapshotPullOutcome::Downloaded { payload, .. } => Ok(payload),
+    SnapshotPullOutcome::NotModified => Err("自建同步服务尚无新快照".to_string()),
+  }
 }
 
 pub async fn push_single_event(
@@ -1071,6 +1267,69 @@ pub async fn upload_encrypted_blob(
   let clean_base = normalize_self_hosted_url(base_url)?;
   let (sha256, envelope_json) =
     crate::sync_bundle::encrypt_sync_blob_envelope(plaintext, passphrase, EVENT_SCOPE_DEFAULT)?;
+  let payload_bytes = envelope_json.as_bytes();
+
+  // Prefer direct R2 presigned upload when enabled by server
+  let presign_url = format!("{clean_base}/v1/blobs/{sha256}/presign-put");
+  if let Ok(presign_headers) = bearer_headers(token, true) {
+    if let Ok((p_status, p_body)) = cloud_http_request(
+      app,
+      "POST",
+      &presign_url,
+      presign_headers,
+      Some(json!({ "sizeBytes": payload_bytes.len() }).to_string()),
+      false,
+    )
+    .await
+    {
+      if p_status == 401 {
+        return Err("自建同步登录已失效，请重新登录".to_string());
+      }
+      if (200..300).contains(&p_status) {
+        if let Ok(val) = serde_json::from_str::<Value>(&p_body) {
+          if val.get("exists").and_then(|v| v.as_bool()).unwrap_or(false) {
+            return Ok(sha256);
+          }
+          let direct = val
+            .get("directUpload")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+          let upload_url = val
+            .get("uploadUrl")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+          let object_key = val
+            .get("objectKey")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+          if direct && !upload_url.is_empty() && !object_key.is_empty() {
+            r2_presigned_put(upload_url, payload_bytes).await?;
+            let commit_headers = bearer_headers(token, true)?;
+            let commit_url = format!("{clean_base}/v1/blobs/{sha256}/commit");
+            let (c_status, c_body) = cloud_http_request(
+              app,
+              "POST",
+              &commit_url,
+              commit_headers,
+              Some(json!({ "objectKey": object_key }).to_string()),
+              false,
+            )
+            .await?;
+            if !(200..300).contains(&c_status) {
+              return Err(parse_error_message(
+                &c_body,
+                format!("提交加密附件失败（HTTP {c_status}）"),
+              ));
+            }
+            return Ok(sha256);
+          }
+        }
+      }
+    }
+  }
+
   let head_headers = bearer_headers(token, false)?;
   let url = format!("{clean_base}/v1/blobs/{sha256}");
   if let Ok((head_status, _)) = cloud_http_request(app, "HEAD", &url, head_headers, None, false).await {
@@ -1107,7 +1366,7 @@ pub async fn download_encrypted_blob(
   let clean_base = normalize_self_hosted_url(base_url)?;
   let clean_hash = validate_blob_sha256_hex(sha256)?;
   let headers = bearer_headers(token, false)?;
-  let url = format!("{clean_base}/v1/blobs/{clean_hash}");
+  let url = format!("{clean_base}/v1/blobs/{clean_hash}?presign=1");
   let (status, resp_body) =
     cloud_http_request(app, "GET", &url, headers, None, false).await?;
   if status == 401 {
@@ -1122,11 +1381,26 @@ pub async fn download_encrypted_blob(
   if !(200..300).contains(&status) {
     return Err(parse_error_message(&resp_body, format!("下载加密附件失败（HTTP {status}）")));
   }
-  let actual = crate::sync_bundle::sha256_hex_bytes(resp_body.as_bytes());
+  let raw_envelope = if let Ok(val) = serde_json::from_str::<Value>(&resp_body) {
+    if let Some(dl_url) = val
+      .get("downloadUrl")
+      .and_then(|v| v.as_str())
+      .map(str::trim)
+      .filter(|s| s.starts_with("https://"))
+    {
+      let bytes = r2_presigned_get(dl_url, MAX_SYNC_BODY_BYTES).await?;
+      String::from_utf8(bytes).map_err(|_| "解析 R2 加密附件失败".to_string())?
+    } else {
+      resp_body
+    }
+  } else {
+    resp_body
+  };
+  let actual = crate::sync_bundle::sha256_hex_bytes(raw_envelope.as_bytes());
   if actual != clean_hash {
     return Err("同步附件哈希校验失败".to_string());
   }
-  crate::sync_bundle::decrypt_sync_blob_envelope(&resp_body, passphrase, EVENT_SCOPE_DEFAULT)
+  crate::sync_bundle::decrypt_sync_blob_envelope(&raw_envelope, passphrase, EVENT_SCOPE_DEFAULT)
 }
 
 pub struct SelfHostedRealtimeRuntime {
@@ -1276,6 +1550,9 @@ impl SelfHostedRealtimeRuntime {
         if let Ok(hv) = HeaderValue::from_str(&format!("Bearer {}", cfg.auth_token.trim())) {
           req.headers_mut().insert(header::AUTHORIZATION, hv);
         }
+        if let Ok(hv) = HeaderValue::from_str(env!("CARGO_PKG_VERSION")) {
+          req.headers_mut().insert("X-App-Version", hv);
+        }
 
         let ws_connect = tokio::select! {
           _ = stop_rx.changed() => break,
@@ -1305,6 +1582,20 @@ impl SelfHostedRealtimeRuntime {
                 parse_error_message(
                   &body_str,
                   "当前同步服务未授权该账号".to_string(),
+                )
+              }
+              tokio_tungstenite::tungstenite::Error::Http(resp)
+                if resp.status() == StatusCode::UPGRADE_REQUIRED =>
+              {
+                fatal_auth_or_policy = true;
+                let body_str = resp
+                  .body()
+                  .as_deref()
+                  .map(|b| String::from_utf8_lossy(b).into_owned())
+                  .unwrap_or_default();
+                parse_error_message(
+                  &body_str,
+                  "当前客户端版本过低，请升级至最新版本后继续使用云同步".to_string(),
                 )
               }
               _ => format!("连接实时同步通道失败: {err}"),
