@@ -40,6 +40,13 @@
       <a href="https://api.diehao.top/r/sp/tankproxy?src=readme" target="_blank" rel="noopener noreferrer"><strong>TankProxy</strong></a> <code>免费测试</code> · <a href="https://api.diehao.top/r/sp/tankproxy?src=readme" target="_blank" rel="noopener noreferrer">Visit ↗</a><br /><sub>Native residential static IPs with dual-ISP lines and full protocol support (HTTP / SOCKS5 / SS / WG). Enterprise customization and free trial available.</sub>
     </td>
   </tr>
+  <tr>
+    <td align="center" width="410">
+      <a href="https://api.diehao.top/r/sp/ylcove?src=readme" target="_blank" rel="noopener noreferrer"><img src="https://api.diehao.top/sponsors/ylcove-readme-en.jpg?v=20261229" alt="Ylcove 依鹿云" width="360" /></a><br />
+      <a href="https://api.diehao.top/r/sp/ylcove?src=readme" target="_blank" rel="noopener noreferrer"><strong>Ylcove 依鹿云</strong></a> <code>9折 ¥18/月起</code> · <a href="https://api.diehao.top/r/sp/ylcove?src=readme" target="_blank" rel="noopener noreferrer">Visit ↗</a><br /><sub>Let ideas grow. Cloud VPS and global deployment resources for AI Agents, websites, sync servers, and automation projects. From ¥20/mo — 10% off for Diehao users (¥18/mo) with code 96YQ4594.</sub>
+    </td>
+    <td width="410"></td>
+  </tr>
 </table>
 <!-- SPONSORS:END -->
 

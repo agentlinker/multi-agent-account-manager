@@ -40,6 +40,13 @@
       <a href="https://api.diehao.top/r/sp/tankproxy?src=readme" target="_blank" rel="noopener noreferrer"><strong>TankProxy</strong></a> <code>免费测试</code> · <a href="https://api.diehao.top/r/sp/tankproxy?src=readme" target="_blank" rel="noopener noreferrer">点击免费测试 ↗</a><br /><sub>原生家宽住宅静态 IP，双 ISP 纯净住宅线路，支持 HTTP / SOCKS5 / SS / WG 全协议，提供大客户定制与免费测试。</sub>
     </td>
   </tr>
+  <tr>
+    <td align="center" width="410">
+      <a href="https://api.diehao.top/r/sp/ylcove?src=readme" target="_blank" rel="noopener noreferrer"><img src="https://api.diehao.top/sponsors/ylcove-readme-zh.jpg?v=20261229" alt="Ylcove 依鹿云" width="360" /></a><br />
+      <a href="https://api.diehao.top/r/sp/ylcove?src=readme" target="_blank" rel="noopener noreferrer"><strong>Ylcove 依鹿云</strong></a> <code>9折 ¥18/月起</code> · <a href="https://api.diehao.top/r/sp/ylcove?src=readme" target="_blank" rel="noopener noreferrer">立即选购 ↗</a><br /><sub>让想法生根。云服务器与海外业务部署资源，适用于 Agent 运行、网站搭建、同步服务与自动化项目；¥20/月起，叠号专属 9 折，折后 ¥18/月起，优惠码 96YQ4594。</sub>
+    </td>
+    <td width="410"></td>
+  </tr>
 </table>
 <!-- SPONSORS:END -->
 
