@@ -1,5 +1,33 @@
 use super::*;
 
+fn strip_history_summary_for_api(user_section: &str) -> String {
+  let Some(start) = user_section.find("[上文纪要]") else {
+    return user_section.to_string();
+  };
+  let after_start = &user_section[start..];
+  let markers = [
+    "\n\n[接力标记说明]",
+    "\n\n[当前问题]",
+    "\n\n【",
+    "\n\n问题：\n",
+  ];
+  let next_pos = markers
+    .iter()
+    .filter_map(|m| after_start.find(m))
+    .min();
+  let prefix = user_section[..start].trim_end();
+  let suffix = match next_pos {
+    Some(rel) => after_start[rel..].trim_start(),
+    None => "",
+  };
+  match (prefix.is_empty(), suffix.is_empty()) {
+    (true, true) => user_section.to_string(),
+    (true, false) => suffix.to_string(),
+    (false, true) => prefix.to_string(),
+    (false, false) => format!("{prefix}\n\n{suffix}"),
+  }
+}
+
 impl SessionManager {
   #[allow(clippy::too_many_arguments)]
   pub(super) async fn try_protocol_member_turn(
@@ -35,6 +63,7 @@ impl SessionManager {
             && !member_key.provider_id.is_xiaodou()
             && !member_key.provider_id.is_muse()
             && !member_key.provider_id.is_gemini()
+            && !crate::agent_backend::is_plugin_protocol_capable(&member_key.provider_id)
           {
             Err(if cfg!(not(desktop)) {
               SetupAbort::MobileError(
@@ -158,7 +187,8 @@ impl SessionManager {
       || member_key.provider_id.is_cue()
       || member_key.provider_id.is_xiaodou()
       || member_key.provider_id.is_gemini()
-      || member_key.provider_id.is_dot();
+      || member_key.provider_id.is_dot()
+      || crate::agent_backend::supports_binary_uploads(&member_key.provider_id);
     let user_uploads: Vec<crate::protocol_client::DirectUploadAttachment> = if !followup_atts.is_empty() {
       followup_atts
     } else {
@@ -188,6 +218,7 @@ impl SessionManager {
       && !member_key.provider_id.is_xiaodou()
       && !member_key.provider_id.is_gemini()
       && !member_key.provider_id.is_dot()
+      && !crate::agent_backend::supports_binary_uploads(&member_key.provider_id)
     {
       let notes: Vec<String> = user_uploads
         .iter()
@@ -239,17 +270,25 @@ impl SessionManager {
     let cookie_res = self.read_protocol_cookie_header_for_key(app, &base_key).await;
     let has_dot_oauth =
       member_key.provider_id.is_dot() && crate::protocol_dot::has_oauth_credentials(&dot_profile_dir);
+    let can_fp_fallback = if cfg!(desktop) {
+      crate::extensions::can_use_fingerprint_group_turn(app, member_key).await
+    } else {
+      false
+    };
     let cookie_header = match cookie_res {
       Ok(h) => h,
       Err(read_err) => {
         if has_dot_oauth {
           String::new()
+        } else if can_fp_fallback {
+          return None;
         } else if cfg!(not(desktop))
           || member_key.provider_id.is_cue()
           || member_key.provider_id.is_xiaodou()
           || member_key.provider_id.is_dot()
           || member_key.provider_id.is_gemini()
           || member_key.provider_id.is_muse()
+          || crate::agent_backend::is_plugin_protocol_capable(&member_key.provider_id)
         {
           self
             .update_group_message_state(
@@ -274,24 +313,30 @@ impl SessionManager {
     let missing_member_auth = if member_key.provider_id.is_dot() {
       !has_dot_oauth && !crate::protocol_dot::has_dot_auth_cookie(&cookie_header)
     } else {
-      cookie_header.trim().is_empty()
+      (cookie_header.trim().is_empty() && !crate::agent_backend::uses_cookie_free_auth(&member_key.provider_id))
         || (member_key.provider_id.is_xiaodou()
           && crate::protocol_xiaodou::extract_xiaodou_session(&cookie_header).is_none())
         || (member_key.provider_id.is_gemini()
           && !crate::protocol_gemini::has_gemini_auth_cookie(&cookie_header))
     };
     if missing_member_auth {
+      if can_fp_fallback {
+        return None;
+      }
       if cfg!(not(desktop))
         || member_key.provider_id.is_cue()
         || member_key.provider_id.is_xiaodou()
         || member_key.provider_id.is_dot()
         || member_key.provider_id.is_gemini()
         || member_key.provider_id.is_muse()
+        || crate::agent_backend::is_plugin_protocol_capable(&member_key.provider_id)
       {
         let msg = if member_key.provider_id.is_cue() {
           "未读取到 Cue 登录凭据，请重新授权"
         } else if member_key.provider_id.is_dot() {
           "请先在 Dot 账号页完成系统浏览器 OpenAI 授权"
+        } else if member_key.provider_id.is_plugin() {
+          "插件账号凭据缺失或不可用，请在账号页完成配置后重试"
         } else if member_key.provider_id.is_gemini() {
           "缺少 Gemini 登录 Cookie（需包含 __Secure-1PSID），请在账号页导入 Cookie"
         } else if member_key.provider_id.is_xiaodou() {
@@ -361,163 +406,262 @@ impl SessionManager {
         group_id, msg_id, None, unconfirmed, unconfirmed.then_some(prompt.as_str()),
       ))
     };
+    let mut active_muse_key = base_key.clone();
+    let mut active_proxy_url = proxy_url.clone();
+    let mut active_cookie_header = cookie_header.clone();
+    let mut switched_from_alias: Option<String> = None;
+    let mut switched_to_alias: Option<String> = None;
+    let orig_member_alias = {
+      let locked = self.inner.lock().await;
+      locked
+        .store
+        .accounts
+        .iter()
+        .find(|a| a.provider_id == base_key.provider_id && a.uuid == base_key.uuid)
+        .map(|a| a.alias.clone())
+        .unwrap_or_else(|| base_key.uuid.clone())
+    };
+    let (auto_sw_enabled, max_switches) = if member_key.provider_id.is_muse() {
+      self.muse_video_switch_config().await
+    } else {
+      (false, 0)
+    };
+    let mut tried_uuids: HashSet<String> = HashSet::from([base_key.uuid.clone()]);
+    let mut switch_count = 0u8;
+    if member_key.provider_id.is_muse()
+      && auto_sw_enabled
+      && crate::protocol_muse::is_likely_muse_video_prompt(&prompt)
+    {
+      if let Some(reason) = self.muse_video_quota_unavailable_reason(&base_key.uuid).await {
+        if let Some((next_key, next_alias)) = self
+          .pick_next_muse_video_fallback(&base_key.uuid, &tried_uuids, true)
+          .await
+        {
+          tried_uuids.insert(next_key.uuid.clone());
+          let next_cookie = self
+            .read_protocol_cookie_header_for_key(app, &next_key)
+            .await
+            .unwrap_or_default();
+          if !next_cookie.trim().is_empty() {
+            let next_proxy = {
+              let locked = self.inner.lock().await;
+              locked
+                .store
+                .accounts
+                .iter()
+                .find(|a| a.provider_id == next_key.provider_id && a.uuid == next_key.uuid)
+                .and_then(|a| {
+                  Self::resolve_account_effective_proxy(&locked.store, a)
+                    .ok()
+                    .flatten()
+                })
+            };
+            switch_count = switch_count.saturating_add(1);
+            let _ = prog_tx.send(format!(
+              "当前账号{reason}，按实时额度自动切换至 {next_alias} 发送..."
+            ));
+            active_muse_key = next_key;
+            active_proxy_url = next_proxy;
+            active_cookie_header = next_cookie;
+            switched_from_alias = Some(orig_member_alias.clone());
+            switched_to_alias = Some(next_alias);
+            bound_thread_url = None;
+          }
+        }
+      }
+    }
     let mut initial_outcome = crate::protocol_client::ProtocolOutcome::FallbackWebView(String::new());
+    let mut proto_stop_rx = self.subscribe_group_stop(group_id);
     for proto_attempt in 0..2usize {
       if proto_attempt > 0 {
         cue_followup_meta = None;
         dot_followup_meta = None;
         dot_complete = true;
       }
-      let attempt_outcome = if member_key.provider_id.is_hark() {
-        Box::pin(crate::protocol_hark::send_and_poll_reply(
-          proxy_url.as_ref(),
-          &cookie_header,
-          timezone.as_deref(),
-          &prompt,
-          &user_uploads,
-          bound_thread_url.as_deref(),
-          Some(prog_tx.clone()),
-          Some(&checkpoint),
-        ))
-        .await
-      } else if member_key.provider_id.is_cue() {
-        let _cue_guard = self.acquire_cue_ws_turn(&base_key.uuid).await;
-        match Box::pin(crate::protocol_cue::send_and_stream_reply_with_meta(
-          proxy_url.as_ref(),
-          &cookie_header,
-          timezone.as_deref(),
-          &prompt,
-          &user_uploads,
-          bound_thread_url.as_deref(),
-          None,
-          Some(prog_tx.clone()),
-          Some(&checkpoint),
-        ))
-        .await
-        {
-          crate::protocol_client::ProtocolOutcome::Ok(res) => {
-            cue_followup_meta = Some((res.last_event_id, res.assistant_remote_id));
-            crate::protocol_client::ProtocolOutcome::Ok(res.reply)
-          }
-          crate::protocol_client::ProtocolOutcome::NeedsAuth(m) => {
-            crate::protocol_client::ProtocolOutcome::NeedsAuth(m)
-          }
-          crate::protocol_client::ProtocolOutcome::FallbackWebView(m) => {
-            crate::protocol_client::ProtocolOutcome::FallbackWebView(m)
-          }
-          crate::protocol_client::ProtocolOutcome::NeedsApproval {
-            partial_text,
-            thread_url,
-            approval,
-          } => crate::protocol_client::ProtocolOutcome::NeedsApproval {
-            partial_text,
-            thread_url,
-            approval,
-          },
-        }
-      } else if member_key.provider_id.is_xiaodou() {
-        Box::pin(crate::protocol_xiaodou::send_and_stream_reply_with_attachments_in_channel(
-          proxy_url.as_ref(),
-          &cookie_header,
-          &prompt,
-          &user_uploads,
-          false,
-          bound_thread_url.as_deref(),
-          true,
-          Some(prog_tx.clone()),
-          Some(&checkpoint),
-        ))
-        .await
-      } else if member_key.provider_id.is_gemini() {
-        Box::pin(crate::protocol_gemini::send_and_stream_reply(
-          &dot_profile_dir,
-          &base_key.uuid,
-          proxy_url.as_ref(),
-          &cookie_header,
-          &prompt,
-          &user_uploads,
-          bound_thread_url.as_deref(),
-          Some(prog_tx.clone()),
-        ))
-        .await
-      } else if member_key.provider_id.is_dot() {
-        self.cancel_dot_watcher(&format!("group:{group_id}:{msg_id}:{}", base_key.uuid));
-        let dot_prompt = if await_dispatch {
-          crate::group_orchestrator::dot_dispatch_instruction(&prompt)
-        } else {
-          prompt.clone()
-        };
-        let checkpoint = |receipt| -> futures_util::future::BoxFuture<'_, Result<(), String>> {
-          Box::pin(self.store_group_submission(group_id, msg_id, receipt, true, None))
-        };
-        let result = Box::pin(crate::protocol_dot::send_and_stream_reply_with_attachments_and_meta(
-          &dot_profile_dir,
-          proxy_url.as_ref(),
-          &cookie_header,
-          &dot_prompt,
-          &user_uploads,
-          bound_thread_url.as_deref(),
-          Some(prog_tx.clone()),
-          Some(&checkpoint),
-          await_dispatch,
-        )).await;
-        match result {
-          crate::protocol_client::ProtocolOutcome::Ok(res) => {
-            dot_complete = res.complete;
-            dot_followup_meta = res.followup_meta;
-            crate::protocol_client::ProtocolOutcome::Ok(res.reply)
-          }
-          crate::protocol_client::ProtocolOutcome::NeedsAuth(m) => {
-            crate::protocol_client::ProtocolOutcome::NeedsAuth(m)
-          }
-          crate::protocol_client::ProtocolOutcome::FallbackWebView(m) => {
-            crate::protocol_client::ProtocolOutcome::FallbackWebView(m)
-          }
-          crate::protocol_client::ProtocolOutcome::NeedsApproval {
-            partial_text,
-            thread_url,
-            approval,
-          } => crate::protocol_client::ProtocolOutcome::NeedsApproval {
-            partial_text,
-            thread_url,
-            approval,
-          },
-        }
-      } else {
-        self.cancel_group_muse_watcher(&base_key.uuid, group_id);
-        if muse_session_mode == "main" {
-          Box::pin(self.send_muse_protocol_with_tracking(
-            &base_key,
+      let attempt_fut = async {
+        if member_key.provider_id.is_hark() {
+          Box::pin(crate::protocol_hark::send_and_poll_reply(
             proxy_url.as_ref(),
             &cookie_header,
+            timezone.as_deref(),
             &prompt,
             &user_uploads,
+            bound_thread_url.as_deref(),
             Some(prog_tx.clone()),
             Some(&checkpoint),
           ))
           .await
-        } else {
-          let muse_group_title = format!("叠号群聊 · {group_name}");
-          let (res, resolved_turl) = Box::pin(self.send_muse_group_protocol_with_tracking(
-            &base_key,
-            &muse_group_title,
+        } else if member_key.provider_id.is_cue() {
+          let _cue_guard = self.acquire_cue_ws_turn(&base_key.uuid).await;
+          match Box::pin(crate::protocol_cue::send_and_stream_reply_with_meta(
+            proxy_url.as_ref(),
+            &cookie_header,
+            timezone.as_deref(),
+            &prompt,
+            &user_uploads,
             bound_thread_url.as_deref(),
+            None,
+            Some(prog_tx.clone()),
+            Some(&checkpoint),
+          ))
+          .await
+          {
+            crate::protocol_client::ProtocolOutcome::Ok(res) => {
+              cue_followup_meta = Some((res.last_event_id, res.assistant_remote_id));
+              crate::protocol_client::ProtocolOutcome::Ok(res.reply)
+            }
+            crate::protocol_client::ProtocolOutcome::NeedsAuth(m) => {
+              crate::protocol_client::ProtocolOutcome::NeedsAuth(m)
+            }
+            crate::protocol_client::ProtocolOutcome::FallbackWebView(m) => {
+              crate::protocol_client::ProtocolOutcome::FallbackWebView(m)
+            }
+            crate::protocol_client::ProtocolOutcome::NeedsApproval {
+              partial_text,
+              thread_url,
+              approval,
+            } => crate::protocol_client::ProtocolOutcome::NeedsApproval {
+              partial_text,
+              thread_url,
+              approval,
+            },
+          }
+        } else if member_key.provider_id.is_xiaodou() {
+          Box::pin(crate::protocol_xiaodou::send_and_stream_reply_with_attachments_in_channel(
             proxy_url.as_ref(),
             &cookie_header,
             &prompt,
             &user_uploads,
+            false,
+            bound_thread_url.as_deref(),
+            true,
             Some(prog_tx.clone()),
             Some(&checkpoint),
           ))
-          .await;
-          if let Some(turl) = resolved_turl {
-            self
-              .save_group_thread_url_binding(app, group_id, member_key, turl.clone())
-              .await;
-            bound_thread_url = Some(turl);
+          .await
+        } else if crate::agent_backend::is_plugin_protocol_capable(&member_key.provider_id) {
+          let app_data_dir = self.app_data_dir().await;
+          let backend = crate::agent_backend::resolve_backend(&member_key.provider_id)
+            .expect("plugin protocol backend");
+          Box::pin(backend.send(crate::agent_backend::BackendSendRequest {
+            app_data_dir: &app_data_dir,
+            account_uuid: &base_key.uuid,
+            proxy_url: proxy_url.as_ref(),
+            timezone: timezone.as_deref(),
+            cookie_header: &cookie_header,
+            prompt: &prompt,
+            attachments: &user_uploads,
+            thread_id: bound_thread_url.as_deref(),
+            dot_profile_dir: None,
+            progress_tx: Some(prog_tx.clone()),
+          }))
+          .await
+        } else if member_key.provider_id.is_gemini() {
+          Box::pin(crate::protocol_gemini::send_and_stream_reply(
+            &dot_profile_dir,
+            &base_key.uuid,
+            proxy_url.as_ref(),
+            &cookie_header,
+            &prompt,
+            &user_uploads,
+            bound_thread_url.as_deref(),
+            Some(prog_tx.clone()),
+          ))
+          .await
+        } else if member_key.provider_id.is_dot() {
+          self.cancel_dot_watcher(&format!("group:{group_id}:{msg_id}:{}", base_key.uuid));
+          let dot_prompt = if await_dispatch {
+            crate::group_orchestrator::dot_dispatch_instruction(&prompt)
+          } else {
+            prompt.clone()
+          };
+          let checkpoint = |receipt| -> futures_util::future::BoxFuture<'_, Result<(), String>> {
+            Box::pin(self.store_group_submission(group_id, msg_id, receipt, true, None))
+          };
+          let result = Box::pin(crate::protocol_dot::send_and_stream_reply_with_attachments_and_meta(
+            &dot_profile_dir,
+            proxy_url.as_ref(),
+            &cookie_header,
+            &dot_prompt,
+            &user_uploads,
+            bound_thread_url.as_deref(),
+            Some(prog_tx.clone()),
+            Some(&checkpoint),
+            await_dispatch,
+          )).await;
+          match result {
+            crate::protocol_client::ProtocolOutcome::Ok(res) => {
+              dot_complete = res.complete;
+              dot_followup_meta = res.followup_meta;
+              crate::protocol_client::ProtocolOutcome::Ok(res.reply)
+            }
+            crate::protocol_client::ProtocolOutcome::NeedsAuth(m) => {
+              crate::protocol_client::ProtocolOutcome::NeedsAuth(m)
+            }
+            crate::protocol_client::ProtocolOutcome::FallbackWebView(m) => {
+              crate::protocol_client::ProtocolOutcome::FallbackWebView(m)
+            }
+            crate::protocol_client::ProtocolOutcome::NeedsApproval {
+              partial_text,
+              thread_url,
+              approval,
+            } => crate::protocol_client::ProtocolOutcome::NeedsApproval {
+              partial_text,
+              thread_url,
+              approval,
+            },
           }
-          res
+        } else {
+          self.cancel_group_muse_watcher(&active_muse_key.uuid, group_id);
+          let _preswitch_channel_guard = if active_muse_key != base_key {
+            Some(self.acquire_account_protocol_channel(&active_muse_key).await)
+          } else {
+            None
+          };
+          if muse_session_mode == "main" {
+            Box::pin(self.send_muse_protocol_with_tracking(
+              &active_muse_key,
+              active_proxy_url.as_ref(),
+              &active_cookie_header,
+              &prompt,
+              &user_uploads,
+              Some(prog_tx.clone()),
+              Some(&checkpoint),
+            ))
+            .await
+          } else {
+            let muse_group_title = format!("叠号群聊 · {group_name}");
+            let (res, resolved_turl) = Box::pin(self.send_muse_group_protocol_with_tracking(
+              &active_muse_key,
+              &muse_group_title,
+              bound_thread_url.as_deref(),
+              active_proxy_url.as_ref(),
+              &active_cookie_header,
+              &prompt,
+              &user_uploads,
+              Some(prog_tx.clone()),
+              Some(&checkpoint),
+            ))
+            .await;
+            if active_muse_key == base_key {
+              if let Some(turl) = resolved_turl {
+                self
+                  .save_group_thread_url_binding(app, group_id, member_key, turl.clone())
+                  .await;
+                bound_thread_url = Some(turl);
+              }
+            }
+            res
+          }
         }
+      };
+      let attempt_outcome = tokio::select! {
+        _ = proto_stop_rx.changed() => {
+          drop(prog_tx);
+          let _ = fwd_handle.await;
+          return Some(None);
+        }
+        res = attempt_fut => res,
       };
       let should_retry_pre_send = proto_attempt == 0
         && matches!(
@@ -551,30 +695,15 @@ impl SessionManager {
       initial_outcome = attempt_outcome;
       break;
     }
-    let approval_bound_url = if member_key.provider_id.is_muse() && muse_session_mode == "main" {
+    let approval_bound_url = if member_key.provider_id.is_muse() && (muse_session_mode == "main" || active_muse_key != base_key) {
       None
     } else {
       bound_thread_url.as_deref()
     };
-    let mut active_muse_key = base_key.clone();
-    let mut active_proxy_url = proxy_url.clone();
-    let mut active_cookie_header = cookie_header.clone();
-    let mut switched_from_alias: Option<String> = None;
-    let mut switched_to_alias: Option<String> = None;
-    let orig_member_alias = {
-      let locked = self.inner.lock().await;
-      locked
-        .store
-        .accounts
-        .iter()
-        .find(|a| a.provider_id == base_key.provider_id && a.uuid == base_key.uuid)
-        .map(|a| a.alias.clone())
-        .unwrap_or_else(|| base_key.uuid.clone())
-    };
     let mut outcome = Box::pin(auto_resolve_protocol_approvals(
-      &member_key.provider_id,
-      proxy_url.as_ref(),
-      &cookie_header,
+      &active_muse_key.provider_id,
+      active_proxy_url.as_ref(),
+      &active_cookie_header,
       approval_bound_url,
       &self.auto_approve,
       true,
@@ -583,9 +712,6 @@ impl SessionManager {
     ))
     .await;
     if member_key.provider_id.is_muse() {
-      let (auto_sw_enabled, max_switches) = self.muse_video_switch_config().await;
-      let mut tried_uuids: HashSet<String> = HashSet::from([base_key.uuid.clone()]);
-      let mut switch_count = 0u8;
       loop {
         let limit_text = match &outcome {
           crate::protocol_client::ProtocolOutcome::Ok(r)
@@ -879,6 +1005,33 @@ impl SessionManager {
           "group",
           &format!("member {} NeedsAuth: {reason}", member_key.provider_id.as_str()),
         );
+        if can_fp_fallback && switched_to_alias.is_none() {
+          let submission_unconfirmed = {
+            let locked = self.inner.lock().await;
+            locked
+              .store
+              .group_chats
+              .iter()
+              .find(|group| group.id == group_id)
+              .and_then(|group| group.messages.iter().find(|message| message.id == msg_id))
+              .and_then(|message| message.task.as_ref())
+              .is_some_and(|t| t.submission_unconfirmed)
+          };
+          if !submission_unconfirmed {
+            self
+              .update_group_message_state(
+                app,
+                group_id,
+                msg_id,
+                GroupReplyStatus::Queued,
+                None,
+                Some(None),
+                false,
+              )
+              .await;
+            return None;
+          }
+        }
         self
           .update_group_message_state(
             app,
@@ -990,11 +1143,58 @@ impl SessionManager {
           submission_unconfirmed = false;
         }
         if submission_unconfirmed
+          && (member_key.provider_id.is_muse()
+            || member_key.provider_id.is_dot()
+            || member_key.provider_id.is_xiaodou())
+        {
+          let patch_opt = {
+            let mut locked = self.inner.lock().await;
+            let mut out = None;
+            if let Some(g) = locked.store.group_chats.iter_mut().find(|g| g.id == group_id) {
+              if let Some(m) = g.messages.iter_mut().find(|m| m.id == msg_id) {
+                if m.error.as_deref() != Some("已手动停止接力") {
+                  m.status = GroupReplyStatus::Reconciling;
+                  m.error = None;
+                  let cloned = m.clone();
+                  locked.persist_or_notify(MessageWrites::Only(msg_id));
+                  out = Some(cloned);
+                }
+              }
+            }
+            out
+          };
+          if let Some(patched_msg) = patch_opt {
+            Self::emit_group_message_patch(app, group_id, &patched_msg);
+            self.spawn_group_auto_reconcile(
+              app.clone(),
+              group_id.to_string(),
+              msg_id.to_string(),
+              reason,
+            );
+            return Some(None);
+          }
+        }
+        if can_fp_fallback && !submission_unconfirmed && switched_to_alias.is_none() {
+          self
+            .update_group_message_state(
+              app,
+              group_id,
+              msg_id,
+              GroupReplyStatus::Queued,
+              None,
+              Some(None),
+              false,
+            )
+            .await;
+          return None;
+        }
+        if submission_unconfirmed
           || cfg!(not(desktop))
           || member_key.provider_id.is_cue()
           || member_key.provider_id.is_xiaodou()
           || member_key.provider_id.is_dot()
           || member_key.provider_id.is_gemini()
+          || crate::agent_backend::is_plugin_protocol_capable(&member_key.provider_id)
           || (member_key.provider_id.is_muse() && !reason.contains("CVM"))
         {
           self
@@ -1309,12 +1509,44 @@ impl SessionManager {
     let reply_opt = match transport {
       ResolvedMemberTransport::WebView { .. } => {
         let mut proto_done: Option<Option<String>> = None;
-        if member_key.provider_id.is_hark()
-          || member_key.provider_id.is_muse()
-          || member_key.provider_id.is_cue()
-          || member_key.provider_id.is_xiaodou()
-          || member_key.provider_id.is_dot()
-          || member_key.provider_id.is_gemini()
+        let base_member = base_account_key(member_key);
+        let can_fp_fallback = if cfg!(desktop) {
+          crate::extensions::can_use_fingerprint_group_turn(app, &base_member).await
+        } else {
+          false
+        };
+        let explicit_plugin_agent = crate::storage::plugin_mode_from_key(member_key) == Some("agent");
+        let prefer_fp_agent = if explicit_plugin_agent {
+          true
+        } else if member_key.provider_id.is_plugin() {
+          false
+        } else if can_fp_fallback {
+          let dir = self.app_data_dir().await;
+          crate::extensions::plugin_account_prefers_fp_agent_mode(&dir, &base_member)
+        } else {
+          false
+        };
+        if explicit_plugin_agent && !can_fp_fallback {
+          self
+            .update_group_message_state(
+              app,
+              group_id,
+              msg_id,
+              GroupReplyStatus::Error,
+              None,
+              Some(Some("Agent 群聊成员需要桌面 Pro 指纹浏览器环境".to_string())),
+              true,
+            )
+            .await;
+          proto_done = Some(None);
+        } else if !prefer_fp_agent
+          && (member_key.provider_id.is_hark()
+            || member_key.provider_id.is_muse()
+            || member_key.provider_id.is_cue()
+            || member_key.provider_id.is_xiaodou()
+            || member_key.provider_id.is_dot()
+            || member_key.provider_id.is_gemini()
+            || crate::agent_backend::is_plugin_protocol_capable(&member_key.provider_id))
         {
           proto_done = Box::pin(self.try_protocol_member_turn(
             app,
@@ -1330,12 +1562,16 @@ impl SessionManager {
           ))
           .await;
           if proto_done.is_none()
+            && !can_fp_fallback
             && (member_key.provider_id.is_cue()
               || member_key.provider_id.is_xiaodou()
-              || member_key.provider_id.is_gemini())
+              || member_key.provider_id.is_gemini()
+              || crate::agent_backend::is_plugin_protocol_capable(&member_key.provider_id))
           {
             let msg = if member_key.provider_id.is_cue() {
               "Cue 原生协议调用未能启动，请检查账号凭据后重试"
+            } else if member_key.provider_id.is_plugin() {
+              "插件原生协议调用未能启动，请检查插件状态与凭据后重试"
             } else if member_key.provider_id.is_gemini() {
               "Gemini 原生协议调用未能启动，请检查 Cookie 后重试"
             } else {
@@ -1360,47 +1596,81 @@ impl SessionManager {
         } else {
           #[cfg(desktop)]
           {
-            {
-              let mut locked = self.inner.lock().await;
-              *locked
-                .in_flight_group_members
-                .entry(member_key.clone())
-                .or_insert(0) += 1;
-              Self::apply_desktop_layout_locked(app, &locked);
-            }
-            let reply = if let Ok(_permit) = Arc::clone(&self.group_worker_semaphore).acquire_owned().await {
+            let requires_fp = crate::agent_backend::requires_fingerprint_browser(&member_key.provider_id);
+            let use_fp_cdp = requires_fp || can_fp_fallback;
+            if use_fp_cdp && !can_fp_fallback {
               self
-                .execute_webview_member_turn(
+                .update_group_message_state(
                   app,
                   group_id,
-                  member_key,
                   msg_id,
-                  user_msg_id,
-                  raw_user_content,
-                  stage_instruction,
-                  fallback_stage_instruction,
-                  attachment,
-                  hop_depth,
+                  GroupReplyStatus::Error,
+                  None,
+                  Some(Some(
+                    "该账号需要桌面 Pro 指纹浏览器内核才能参与群聊，请先安装并授权指纹浏览器内核"
+                      .to_string(),
+                  )),
+                  true,
                 )
-                .await
+                .await;
+              None
+            } else if let Ok(_permit) = Arc::clone(&self.group_worker_semaphore).acquire_owned().await {
+              if use_fp_cdp {
+                self
+                  .execute_fingerprint_cdp_member_turn(
+                    app,
+                    group_id,
+                    member_key,
+                    msg_id,
+                    user_msg_id,
+                    raw_user_content,
+                    stage_instruction,
+                    fallback_stage_instruction,
+                    attachment,
+                    hop_depth,
+                  )
+                  .await
+              } else {
+                {
+                  let mut locked = self.inner.lock().await;
+                  *locked
+                    .in_flight_group_members
+                    .entry(member_key.clone())
+                    .or_insert(0) += 1;
+                  Self::apply_desktop_layout_locked(app, &locked);
+                }
+                let r = self
+                  .execute_webview_member_turn(
+                    app,
+                    group_id,
+                    member_key,
+                    msg_id,
+                    user_msg_id,
+                    raw_user_content,
+                    stage_instruction,
+                    fallback_stage_instruction,
+                    attachment,
+                    hop_depth,
+                  )
+                  .await;
+                {
+                  let mut locked = self.inner.lock().await;
+                  if let Some(cnt) = locked.in_flight_group_members.get_mut(member_key) {
+                    *cnt = cnt.saturating_sub(1);
+                    if *cnt == 0 {
+                      locked.in_flight_group_members.remove(member_key);
+                    }
+                  }
+                  if let Some(entry) = locked.warm_pool.get_mut(member_key) {
+                    entry.last_used_ms = now_ms();
+                  }
+                  Self::apply_desktop_layout_locked(app, &locked);
+                }
+                r
+              }
             } else {
               None
-            };
-
-            {
-              let mut locked = self.inner.lock().await;
-              if let Some(cnt) = locked.in_flight_group_members.get_mut(member_key) {
-                *cnt = cnt.saturating_sub(1);
-                if *cnt == 0 {
-                  locked.in_flight_group_members.remove(member_key);
-                }
-              }
-              if let Some(entry) = locked.warm_pool.get_mut(member_key) {
-                entry.last_used_ms = now_ms();
-              }
-              Self::apply_desktop_layout_locked(app, &locked);
             }
-            reply
           }
           #[cfg(not(desktop))]
           {
@@ -1708,11 +1978,27 @@ impl SessionManager {
             );
             loop_res
           } else {
-            group_transport::execute_openai_api_turn_with_attachments(
+            let ext_history = self
+              .build_external_chat_history_messages(
+                group_id,
+                member_key,
+                msg_id,
+                user_msg_id,
+                stage_instruction,
+              )
+              .await;
+            let ext_user_arg = if !ext_history.is_empty() {
+              strip_history_summary_for_api(&user_section)
+            } else {
+              user_section.clone()
+            };
+            group_transport::execute_openai_api_turn_with_history_cancellable(
               agent,
               &system_section,
-              &user_section,
+              &ext_history,
+              &ext_user_arg,
               &uploads_only,
+              Some(self.subscribe_group_stop(group_id)),
               |partial| {
                 let _ = prog_tx.send(partial);
               },
@@ -1723,11 +2009,27 @@ impl SessionManager {
         #[cfg(not(desktop))]
         {
           let _ = (&cu_settings, &mcp_servers);
-          group_transport::execute_openai_api_turn_with_attachments(
+          let ext_history = self
+            .build_external_chat_history_messages(
+              group_id,
+              member_key,
+              msg_id,
+              user_msg_id,
+              stage_instruction,
+            )
+            .await;
+          let ext_user_arg = if !ext_history.is_empty() {
+            strip_history_summary_for_api(&user_section)
+          } else {
+            user_section.clone()
+          };
+          group_transport::execute_openai_api_turn_with_history_cancellable(
             agent,
             &system_section,
-            &user_section,
+            &ext_history,
+            &ext_user_arg,
             &uploads_only,
+            Some(self.subscribe_group_stop(group_id)),
             |partial| {
               let _ = prog_tx.send(partial);
             },
@@ -1755,9 +2057,14 @@ impl SessionManager {
               .join("\n");
             format!("{full_prompt}\n\n{file_notes}")
           };
-          group_transport::execute_local_cli_turn(agent, &cli_prompt, |partial| {
-            let _ = prog_tx.send(partial);
-          })
+          group_transport::execute_local_cli_turn_cancellable(
+            agent,
+            &cli_prompt,
+            Some(self.subscribe_group_stop(group_id)),
+            |partial| {
+              let _ = prog_tx.send(partial);
+            },
+          )
           .await
         }
         #[cfg(not(desktop))]
@@ -2305,8 +2612,15 @@ impl SessionManager {
       let mut last_pushed_is_transient = false;
       let mut poll_eval_misses = 0usize;
       let mut delivered_context = Some(context_ids);
+      let poll_stop_ver = self.group_stop_version(group_id);
       for _ in 0..420 {
+        if self.group_stop_version(group_id) != poll_stop_ver {
+          return None;
+        }
         tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+        if self.group_stop_version(group_id) != poll_stop_ver {
+          return None;
+        }
         let res = match Self::eval_json_callback(&wv, &poll_js).await {
           Some(v) => {
             poll_eval_misses = 0;
@@ -2644,6 +2958,84 @@ impl SessionManager {
               .await;
             return None;
           }
+          "timeout_reconcile" => {
+            let sync_js = build_group_sync_latest_js(&adapter, &effective_prompt_text, true);
+            if let Some(sync_res) = Self::eval_json_callback(&wv, &sync_js).await {
+              let raw_sync = sync_res
+                .get("text")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+              let mut recovered_text = Self::clean_extracted_reply_text(&raw_sync);
+              if adapter.id == "hark" && !recovered_text.trim().is_empty() {
+                recovered_text = self
+                  .extract_hark_expanded_card_if_needed(&wv, &recovered_text)
+                  .await;
+                recovered_text = Self::clean_extracted_reply_text(&recovered_text);
+              }
+              if !recovered_text.trim().is_empty() {
+                let updated_done = self
+                  .update_group_message_state(
+                    app,
+                    group_id,
+                    msg_id,
+                    GroupReplyStatus::Done,
+                    Some(recovered_text.clone()),
+                    Some(None),
+                    true,
+                  )
+                  .await;
+                if updated_done {
+                  self
+                    .persist_group_thread_binding(
+                      app,
+                      group_id,
+                      member_key,
+                      pre_send_norm.as_deref(),
+                      &wv,
+                      &adapter,
+                    )
+                    .await;
+                  return Some(recovered_text);
+                }
+                return None;
+              }
+            }
+            let fallback_err = err_opt.unwrap_or_else(|| "发送后暂未检测到回复，正在自动同步…".to_string());
+            let _ = self
+              .store_group_submission(group_id, msg_id, None, true, Some(&effective_prompt_text))
+              .await;
+            let patch_opt = {
+              let mut locked = self.inner.lock().await;
+              let mut out = None;
+              if let Some(m) = locked
+                .store
+                .group_chats
+                .iter_mut()
+                .find(|g| g.id == group_id)
+                .and_then(|g| g.messages.iter_mut().find(|m| m.id == msg_id))
+              {
+                if m.error.as_deref() != Some("已手动停止接力") {
+                  m.status = GroupReplyStatus::Reconciling;
+                  m.error = None;
+                  let cloned = m.clone();
+                  locked.persist_or_notify(MessageWrites::Only(msg_id));
+                  out = Some(cloned);
+                }
+              }
+              out
+            };
+            if let Some(patched_msg) = patch_opt {
+              Self::emit_group_message_patch(app, group_id, &patched_msg);
+              self.spawn_group_auto_reconcile(
+                app.clone(),
+                group_id.to_string(),
+                msg_id.to_string(),
+                fallback_err,
+              );
+            }
+            return None;
+          }
           "error" => {
             let final_text = if !text.is_empty() {
               text
@@ -2712,6 +3104,814 @@ impl SessionManager {
         GroupReplyStatus::Error,
         Some(String::new()),
         Some(Some("等待回复超时，请切换至该账号页面查看详情".to_string())),
+        true,
+      )
+      .await;
+    None
+  }
+
+  #[cfg(desktop)]
+  fn stable_cdp_view_instance_id(slot_id: &str, tab_id: &str) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in slot_id.bytes().chain(std::iter::once(b':')).chain(tab_id.bytes()) {
+      hash ^= u64::from(b);
+      hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash | (1u64 << 63)
+  }
+
+  #[cfg(desktop)]
+  async fn try_attach_binary_files_via_cdp(
+    port: u16,
+    tab_id: &str,
+    adapter: &SiteAdapterConfig,
+    uploads: &[crate::protocol_client::DirectUploadAttachment],
+  ) -> bool {
+    if uploads.is_empty() {
+      return true;
+    }
+    use base64::Engine as _;
+    let pending_to_load = uploads.to_vec();
+    let ready_uploads = tokio::task::spawn_blocking(move || {
+      const MAX_CDP_TOTAL_BYTES: usize = 20 * 1024 * 1024;
+      let mut out = Vec::new();
+      let mut total_bytes: usize = 0;
+      for att in pending_to_load {
+        if !att.data_base64.trim().is_empty() {
+          let approx = (att.data_base64.len() / 4) * 3;
+          if att.data_base64.len() <= 28_000_000
+            && total_bytes.saturating_add(approx) <= MAX_CDP_TOTAL_BYTES
+          {
+            total_bytes = total_bytes.saturating_add(approx);
+            out.push(att);
+          }
+          continue;
+        }
+        if let Some(lp) = att.local_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+          if let Ok(meta) = std::fs::metadata(lp) {
+            let len = meta.len() as usize;
+            if meta.is_file()
+              && meta.len() <= 20 * 1024 * 1024
+              && total_bytes.saturating_add(len) <= MAX_CDP_TOTAL_BYTES
+            {
+              if let Ok(bytes) = std::fs::read(lp) {
+                let mut cloned = att.clone();
+                cloned.data_base64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                cloned.size = bytes.len();
+                total_bytes = total_bytes.saturating_add(bytes.len());
+                out.push(cloned);
+              }
+            }
+          }
+        }
+      }
+      out
+    })
+    .await
+    .unwrap_or_default();
+    if ready_uploads.is_empty() {
+      return false;
+    }
+
+    let total_b64: usize = ready_uploads.iter().map(|u| u.data_base64.len()).sum();
+    if ready_uploads.len() > 1 && total_b64 <= 36_000_000 {
+      let batch_js = build_group_attach_binary_files_js(adapter, &ready_uploads);
+      let dispatched = crate::extensions::eval_fingerprint_cdp_json(port, tab_id, &batch_js)
+        .await
+        .ok()
+        .and_then(|v| v.get("dispatched").and_then(|b| b.as_bool()))
+        .unwrap_or(false);
+      if dispatched {
+        let last_name = ready_uploads.last().map(|u| u.name.as_str()).unwrap_or("");
+        let check_js = build_group_check_attached_js(adapter, last_name);
+        for _ in 0..12 {
+          tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+          if crate::extensions::eval_fingerprint_cdp_json(port, tab_id, &check_js)
+            .await
+            .ok()
+            .and_then(|v| v.get("ready").and_then(|b| b.as_bool()))
+            .unwrap_or(false)
+          {
+            return true;
+          }
+        }
+        return false;
+      }
+    }
+
+    let mut any_ok = false;
+    for att in &ready_uploads {
+      let attach_js = build_group_attach_binary_file_js(adapter, att);
+      let dispatched = crate::extensions::eval_fingerprint_cdp_json(port, tab_id, &attach_js)
+        .await
+        .ok()
+        .and_then(|v| v.get("dispatched").and_then(|b| b.as_bool()))
+        .unwrap_or(false);
+      if dispatched {
+        any_ok = true;
+        let check_js = build_group_check_attached_js(adapter, &att.name);
+        for _ in 0..8 {
+          tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+          if crate::extensions::eval_fingerprint_cdp_json(port, tab_id, &check_js)
+            .await
+            .ok()
+            .and_then(|v| v.get("ready").and_then(|b| b.as_bool()))
+            .unwrap_or(false)
+          {
+            break;
+          }
+        }
+      }
+    }
+    any_ok
+  }
+
+  #[cfg(desktop)]
+  async fn try_attach_file_via_cdp(
+    port: u16,
+    tab_id: &str,
+    adapter: &SiteAdapterConfig,
+    attachment: &GroupAttachment,
+  ) -> bool {
+    let attach_js = build_group_attach_file_js(adapter, attachment);
+    let dispatched = crate::extensions::eval_fingerprint_cdp_json(port, tab_id, &attach_js)
+      .await
+      .ok()
+      .and_then(|v| v.get("dispatched").and_then(|b| b.as_bool()))
+      .unwrap_or(false);
+    if !dispatched {
+      return false;
+    }
+    let check_js = build_group_check_attached_js(adapter, &attachment.filename);
+    for _ in 0..6 {
+      tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+      if crate::extensions::eval_fingerprint_cdp_json(port, tab_id, &check_js)
+        .await
+        .ok()
+        .and_then(|v| v.get("ready").and_then(|b| b.as_bool()))
+        .unwrap_or(false)
+      {
+        return true;
+      }
+    }
+    false
+  }
+
+  #[cfg(desktop)]
+  #[allow(clippy::too_many_arguments)]
+  pub(super) async fn execute_fingerprint_cdp_member_turn(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    group_id: &str,
+    member_key: &AccountKey,
+    msg_id: &str,
+    user_msg_id: &str,
+    raw_user_content: &str,
+    stage_instruction: Option<&str>,
+    fallback_stage_instruction: Option<&str>,
+    attachment: Option<&GroupAttachment>,
+    hop_depth: u8,
+  ) -> Option<String> {
+    let stop_ver = self.group_stop_version(group_id);
+    if !self
+      .update_group_message_state(
+        app,
+        group_id,
+        msg_id,
+        GroupReplyStatus::Sending,
+        None,
+        Some(None),
+        false,
+      )
+      .await
+    {
+      return None;
+    }
+
+    let base_key = base_account_key(member_key);
+    let is_plugin_agent_member = crate::storage::plugin_mode_from_key(member_key) == Some("agent");
+    let (app_data_dir, bound_url, entry_url, initial_adapter) = {
+      let locked = self.inner.lock().await;
+      let bound = locked
+        .store
+        .group_chats
+        .iter()
+        .find(|g| g.id == group_id)
+        .and_then(|g| g.thread_bindings.iter().find(|tb| &tb.member == member_key))
+        .map(|tb| tb.thread_url.clone())
+        .filter(|u| !u.trim().is_empty())
+        .filter(|u| !is_plugin_agent_member || u.to_ascii_lowercase().contains("/agent"));
+      let entry = resolve_provider(&member_key.provider_id).map(|s| s.info.entry_url);
+      let host = bound
+        .as_deref()
+        .or(entry.as_deref())
+        .and_then(|u| Url::parse(u).ok())
+        .and_then(|u| u.host_str().map(ToString::to_string))
+        .unwrap_or_default();
+      let adapter = site_adapters::resolve_adapter_for_host(&locked.app_data_dir, &host);
+      (locked.app_data_dir.clone(), bound, entry, adapter)
+    };
+
+    let preferred_url = bound_url.as_deref().or(entry_url.as_deref());
+    let handle = match crate::extensions::prepare_fingerprint_group_tab(
+      app,
+      self,
+      &base_key,
+      preferred_url,
+      None,
+    )
+    .await
+    {
+      Ok(h) => h,
+      Err(err) => {
+        self
+          .update_group_message_state(
+            app,
+            group_id,
+            msg_id,
+            GroupReplyStatus::Error,
+            Some(String::new()),
+            Some(Some(format!("启动指纹浏览器失败：{err}"))),
+            true,
+          )
+          .await;
+        return None;
+      }
+    };
+
+    if self.group_stop_version(group_id) != stop_ver {
+      return None;
+    }
+
+    let mut cur_url = handle.url.clone();
+    if let Some(target_bound) = bound_url.as_deref() {
+      let cur_norm = Url::parse(&cur_url).ok().map(|u| Self::normalize_url_for_thread(&u));
+      let dst_norm = Url::parse(target_bound).ok().map(|u| Self::normalize_url_for_thread(&u));
+      if cur_norm != dst_norm {
+        if let Err(err) =
+          crate::extensions::navigate_fingerprint_cdp_tab(handle.port, &handle.tab_id, target_bound)
+            .await
+        {
+          self
+            .update_group_message_state(
+              app,
+              group_id,
+              msg_id,
+              GroupReplyStatus::Error,
+              Some(String::new()),
+              Some(Some(format!("指纹浏览器跳转群聊会话失败：{err}"))),
+              true,
+            )
+            .await;
+          return None;
+        }
+        cur_url = crate::extensions::get_fingerprint_cdp_tab_url(handle.port, &handle.tab_id)
+          .await
+          .unwrap_or_else(|| target_bound.to_string());
+      }
+    } else if !initial_adapter.thread_url_patterns.is_empty() {
+      let is_on_other_thread = initial_adapter
+        .thread_url_patterns
+        .iter()
+        .any(|p| !p.is_empty() && cur_url.contains(p));
+      if is_on_other_thread {
+        if let Some(new_chat_url) = initial_adapter
+          .new_chat_url
+          .as_deref()
+          .or(entry_url.as_deref())
+          .filter(|u| !u.trim().is_empty())
+        {
+          let _ = crate::extensions::navigate_fingerprint_cdp_tab(
+            handle.port,
+            &handle.tab_id,
+            new_chat_url,
+          )
+          .await;
+          cur_url = crate::extensions::get_fingerprint_cdp_tab_url(handle.port, &handle.tab_id)
+            .await
+            .unwrap_or_else(|| new_chat_url.to_string());
+        }
+      }
+    }
+
+    if self.group_stop_version(group_id) != stop_ver {
+      return None;
+    }
+
+    if is_plugin_agent_member
+      || (!member_key.provider_id.is_plugin()
+        && crate::extensions::plugin_account_prefers_fp_agent_mode(&app_data_dir, &base_key))
+    {
+      crate::extensions::ensure_fingerprint_tab_mode(handle.port, &handle.tab_id, "agent").await;
+      cur_url = crate::extensions::get_fingerprint_cdp_tab_url(handle.port, &handle.tab_id)
+        .await
+        .unwrap_or(cur_url);
+    }
+
+    let host = Url::parse(&cur_url)
+      .ok()
+      .and_then(|u| u.host_str().map(ToString::to_string))
+      .unwrap_or_default();
+    let adapter = site_adapters::resolve_adapter_for_host(&app_data_dir, &host);
+    let view_instance_id = Self::stable_cdp_view_instance_id(&handle.slot_id, &handle.tab_id);
+
+    let Some((_, _, prompt_text, mut fingerprint, mut context_ids)) = self
+      .build_turn_prompt_for_member(
+        group_id,
+        member_key,
+        view_instance_id,
+        msg_id,
+        user_msg_id,
+        raw_user_content,
+        stage_instruction,
+        hop_depth,
+      )
+      .await
+    else {
+      self
+        .update_group_message_state(
+          app,
+          group_id,
+          msg_id,
+          GroupReplyStatus::Error,
+          Some(String::new()),
+          Some(Some("构建群聊上下文提示词失败，请重试".to_string())),
+          true,
+        )
+        .await;
+      return None;
+    };
+
+    let mut effective_prompt_text = prompt_text;
+    let turn_uploads: Vec<crate::protocol_client::DirectUploadAttachment> = self
+      .load_turn_attachments_for_msg(group_id, msg_id, user_msg_id, hop_depth, true)
+      .await
+      .into_iter()
+      .map(|(att, _)| att)
+      .collect();
+    if let Some(att) = attachment {
+      let had_combined = !turn_uploads.is_empty();
+      let attached_ok = if had_combined {
+        use base64::Engine as _;
+        let mut combined = Vec::with_capacity(turn_uploads.len() + 1);
+        combined.push(crate::protocol_client::DirectUploadAttachment {
+          name: att.filename.clone(),
+          mime_type: "text/markdown".to_string(),
+          size: att.content.len(),
+          data_base64: base64::engine::general_purpose::STANDARD.encode(att.content.as_bytes()),
+          local_path: None,
+          extracted_text: None,
+        });
+        combined.extend(turn_uploads.iter().cloned());
+        Self::try_attach_binary_files_via_cdp(handle.port, &handle.tab_id, &adapter, &combined).await
+      } else {
+        Self::try_attach_file_via_cdp(handle.port, &handle.tab_id, &adapter, att).await
+      };
+      if !attached_ok {
+        if let Some(fb_stage) = fallback_stage_instruction {
+          if let Some((_, _, fb_prompt, fb_fingerprint, fb_context_ids)) = self
+            .build_turn_prompt_for_member(
+              group_id,
+              member_key,
+              view_instance_id,
+              msg_id,
+              user_msg_id,
+              raw_user_content,
+              Some(fb_stage),
+              hop_depth,
+            )
+            .await
+          {
+            effective_prompt_text = fb_prompt;
+            fingerprint = fb_fingerprint;
+            context_ids = fb_context_ids;
+          }
+        }
+        if !had_combined && !turn_uploads.is_empty() {
+          let _ = Self::try_attach_binary_files_via_cdp(
+            handle.port,
+            &handle.tab_id,
+            &adapter,
+            &turn_uploads,
+          )
+          .await;
+        }
+      }
+    } else if !turn_uploads.is_empty() {
+      let _ = Self::try_attach_binary_files_via_cdp(
+        handle.port,
+        &handle.tab_id,
+        &adapter,
+        &turn_uploads,
+      )
+      .await;
+    }
+
+    if let Err(error) = self
+      .store_group_submission(group_id, msg_id, None, true, Some(&effective_prompt_text))
+      .await
+    {
+      self
+        .update_group_message_state(
+          app,
+          group_id,
+          msg_id,
+          GroupReplyStatus::Error,
+          None,
+          Some(Some(error)),
+          true,
+        )
+        .await;
+      return None;
+    }
+
+    let send_js = build_group_send_js(&adapter, msg_id, &effective_prompt_text);
+    let mut send_res_opt = None;
+    for attempt in 0..24 {
+      if self.group_stop_version(group_id) != stop_ver {
+        return None;
+      }
+      let Ok(send_res) =
+        crate::extensions::eval_fingerprint_cdp_json(handle.port, &handle.tab_id, &send_js).await
+      else {
+        if attempt == 23 {
+          break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        continue;
+      };
+      let ok = send_res.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+      let status_str = send_res.get("status").and_then(|v| v.as_str()).unwrap_or("error");
+      if ok || status_str != "no_composer" || attempt == 23 {
+        send_res_opt = Some(send_res);
+        break;
+      }
+      tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+
+    let Some(send_res) = send_res_opt else {
+      let _ = self.store_group_submission(group_id, msg_id, None, false, None).await;
+      self
+        .update_group_message_state(
+          app,
+          group_id,
+          msg_id,
+          GroupReplyStatus::Error,
+          Some(String::new()),
+          Some(Some("指纹浏览器页面未能响应发送指令，请检查容器状态后重试".to_string())),
+          true,
+        )
+        .await;
+      return None;
+    };
+
+    if send_res.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+      let status_str = send_res.get("status").and_then(|v| v.as_str()).unwrap_or("error");
+      if matches!(status_str, "no_composer" | "logged_out" | "needs_auth" | "page_error") {
+        let _ = self.store_group_submission(group_id, msg_id, None, false, None).await;
+      }
+      let (final_status, err_msg) = if status_str == "logged_out" || status_str == "needs_auth" {
+        (
+          GroupReplyStatus::NeedsAuth,
+          "请在指纹浏览器中完成该账号登录后重试".to_string(),
+        )
+      } else {
+        (
+          GroupReplyStatus::Error,
+          send_res
+            .get("error")
+            .and_then(|v| v.as_str())
+            .filter(|e| !e.trim().is_empty())
+            .unwrap_or("向指纹浏览器发送消息失败")
+            .to_string(),
+        )
+      };
+      self
+        .update_group_message_state(
+          app,
+          group_id,
+          msg_id,
+          final_status,
+          Some(String::new()),
+          Some(Some(err_msg)),
+          true,
+        )
+        .await;
+      return None;
+    }
+
+    if !self
+      .update_group_message_state(
+        app,
+        group_id,
+        msg_id,
+        GroupReplyStatus::Streaming,
+        Some(String::new()),
+        Some(None),
+        false,
+      )
+      .await
+    {
+      return None;
+    }
+
+    let poll_js = build_group_poll_js(&adapter, msg_id);
+    let mut last_pushed_text = String::new();
+    let mut last_pushed_is_transient = false;
+    let mut poll_eval_misses = 0usize;
+    let mut delivered_context = Some(context_ids);
+
+    for _ in 0..420 {
+      if self.group_stop_version(group_id) != stop_ver {
+        return None;
+      }
+      tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+      if self.group_stop_version(group_id) != stop_ver {
+        return None;
+      }
+      let res = match crate::extensions::eval_fingerprint_cdp_json(
+        handle.port,
+        &handle.tab_id,
+        &poll_js,
+      )
+      .await
+      {
+        Ok(v) => {
+          poll_eval_misses = 0;
+          v
+        }
+        Err(_) => {
+          poll_eval_misses += 1;
+          if poll_eval_misses < 6 {
+            continue;
+          }
+          self
+            .update_group_message_state(
+              app,
+              group_id,
+              msg_id,
+              GroupReplyStatus::Error,
+              Some(if last_pushed_is_transient {
+                String::new()
+              } else {
+                last_pushed_text
+              }),
+              Some(Some("指纹浏览器标签页已关闭或连接中断".to_string())),
+              true,
+            )
+            .await;
+          return None;
+        }
+      };
+
+      let state = res.get("state").and_then(|v| v.as_str()).unwrap_or("streaming");
+      let is_transient = res.get("transient").and_then(|v| v.as_bool()).unwrap_or(false);
+      let raw_text = res
+        .get("text")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+      let text = if is_transient {
+        raw_text
+      } else {
+        Self::clean_extracted_reply_text(&raw_text)
+      };
+      let err_opt = res
+        .get("error")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+      if state == "done" || (!is_transient && !text.is_empty() && state == "streaming") {
+        if let Some(context_ids) = delivered_context.take() {
+          self
+            .record_group_context_delivery(
+              group_id,
+              member_key,
+              msg_id,
+              view_instance_id,
+              fingerprint,
+              context_ids,
+            )
+            .await;
+        }
+      }
+
+      match state {
+        "stalled_retry" => {
+          self
+            .update_group_message_state(
+              app,
+              group_id,
+              msg_id,
+              GroupReplyStatus::Error,
+              Some(String::new()),
+              Some(Some("发送后页面仍在发送中未发出，请检查指纹浏览器网络后重试".to_string())),
+              true,
+            )
+            .await;
+          return None;
+        }
+        "done" => {
+          let final_text = if !text.is_empty() {
+            text
+          } else if !last_pushed_is_transient {
+            last_pushed_text
+          } else {
+            String::new()
+          };
+          let collected_media: Vec<GroupMediaAttachment> = res
+            .get("media")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+              arr
+                .iter()
+                .filter_map(|item| {
+                  let url = item.get("url")?.as_str()?.trim();
+                  if url.is_empty() {
+                    return None;
+                  }
+                  let mime_type = item
+                    .get("mimeType")
+                    .and_then(|v| v.as_str())
+                    .map(ToString::to_string);
+                  let name = item
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .map(ToString::to_string);
+                  let raw_kind = item
+                    .get("kind")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("file");
+                  let kind = crate::protocol_client::classify_media_kind(
+                    url,
+                    mime_type.as_deref(),
+                    name.as_deref(),
+                  );
+                  let final_kind = if raw_kind != "file" { raw_kind } else { kind };
+                  Some(GroupMediaAttachment {
+                    kind: final_kind.to_string(),
+                    url: url.to_string(),
+                    mime_type,
+                    name,
+                    local_path: None,
+                    text_preview: None,
+                    size_bytes: None,
+                    sync_blob_sha256: None,
+                  })
+                })
+                .collect()
+            })
+            .unwrap_or_default();
+          let base_key = base_account_key(member_key);
+          let proxy_url = {
+            let locked = self.inner.lock().await;
+            Self::find_group_member_account_locked(&locked, member_key)
+              .and_then(|acc| Self::resolve_account_effective_proxy(&locked.store, acc).ok().flatten())
+          };
+          let cookie_header = self
+            .read_protocol_cookie_header_for_key(app, &base_key)
+            .await
+            .unwrap_or_default();
+          let (clean_text, cached_media) = self
+            .process_reply_text_and_media(
+              final_text,
+              collected_media,
+              &base_key.provider_id,
+              proxy_url.as_ref(),
+              &cookie_header,
+            )
+            .await;
+          if !cached_media.is_empty() {
+            self
+              .update_group_message_media(app, group_id, msg_id, cached_media)
+              .await;
+          }
+          let updated_done = self
+            .update_group_message_state(
+              app,
+              group_id,
+              msg_id,
+              GroupReplyStatus::Done,
+              Some(clean_text.clone()),
+              Some(None),
+              true,
+            )
+            .await;
+          if !updated_done {
+            return None;
+          }
+          if !adapter.thread_url_patterns.is_empty() {
+            if let Some(latest_url) =
+              crate::extensions::get_fingerprint_cdp_tab_url(handle.port, &handle.tab_id).await
+            {
+              if adapter
+                .thread_url_patterns
+                .iter()
+                .any(|p| !p.is_empty() && latest_url.contains(p))
+              {
+                self
+                  .save_group_thread_url_binding(app, group_id, member_key, latest_url)
+                  .await;
+              }
+            }
+          }
+          let mgr_ck = Arc::clone(self);
+          let app_ck = app.clone();
+          let slot_ck = handle.slot_id.clone();
+          let key_ck = base_key.clone();
+          tauri::async_runtime::spawn(async move {
+            crate::extensions::sync_fingerprint_group_cookies_quiet(
+              &app_ck,
+              &mgr_ck,
+              &slot_ck,
+              &key_ck,
+            )
+            .await;
+          });
+          return Some(clean_text);
+        }
+        "needs_auth" | "logged_out" => {
+          let final_text = if !text.is_empty() {
+            text
+          } else if !last_pushed_is_transient {
+            last_pushed_text
+          } else {
+            String::new()
+          };
+          self
+            .update_group_message_state(
+              app,
+              group_id,
+              msg_id,
+              GroupReplyStatus::NeedsAuth,
+              Some(final_text),
+              Some(Some(
+                err_opt.unwrap_or_else(|| "请在指纹浏览器中完成该账号登录后重试".to_string()),
+              )),
+              true,
+            )
+            .await;
+          return None;
+        }
+        "error" => {
+          let final_text = if !text.is_empty() {
+            text
+          } else if !last_pushed_is_transient {
+            last_pushed_text
+          } else {
+            String::new()
+          };
+          self
+            .update_group_message_state(
+              app,
+              group_id,
+              msg_id,
+              GroupReplyStatus::Error,
+              Some(final_text),
+              Some(Some(err_opt.unwrap_or_else(|| "生成回复失败".to_string()))),
+              true,
+            )
+            .await;
+          return None;
+        }
+        _ => {
+          if !is_transient && !text.is_empty() && text != last_pushed_text {
+            last_pushed_text = text.clone();
+            last_pushed_is_transient = false;
+            if !self
+              .update_group_message_state(
+                app,
+                group_id,
+                msg_id,
+                GroupReplyStatus::Streaming,
+                Some(text),
+                None,
+                false,
+              )
+              .await
+            {
+              return None;
+            }
+          }
+        }
+      }
+    }
+
+    let partial = if !last_pushed_is_transient {
+      last_pushed_text
+    } else {
+      String::new()
+    };
+    self
+      .update_group_message_state(
+        app,
+        group_id,
+        msg_id,
+        GroupReplyStatus::Error,
+        Some(partial),
+        Some(Some("等待指纹浏览器回复超时，请切换至容器窗口查看详情".to_string())),
         true,
       )
       .await;
@@ -2862,6 +4062,7 @@ impl SessionManager {
             GroupReplyStatus::Queued
               | GroupReplyStatus::Sending
               | GroupReplyStatus::Streaming
+              | GroupReplyStatus::Reconciling
               | GroupReplyStatus::WaitingApproval
           )
         {
@@ -3238,13 +4439,18 @@ impl SessionManager {
                     GroupReplyStatus::Queued
                       | GroupReplyStatus::Sending
                       | GroupReplyStatus::Streaming
+                      | GroupReplyStatus::Reconciling
                       | GroupReplyStatus::WaitingApproval
                   )
               });
-              let card_idx = g.task_cards.iter().position(|c| {
-                linked_card_id.as_deref().is_some_and(|cid| c.id == cid)
-                  || c.root_user_msg_id.as_deref() == Some(user_msg_id.as_str())
-              });
+              let card_idx = if msg_status == GroupReplyStatus::Reconciling {
+                None
+              } else {
+                g.task_cards.iter().position(|c| {
+                  linked_card_id.as_deref().is_some_and(|cid| c.id == cid)
+                    || c.root_user_msg_id.as_deref() == Some(user_msg_id.as_str())
+                })
+              };
               if let Some(c_idx) = card_idx {
                 let prev_card = g.task_cards[c_idx].clone();
                 let err_reason = if msg_status == GroupReplyStatus::WaitingApproval {
@@ -3544,6 +4750,7 @@ impl SessionManager {
             GroupReplyStatus::Queued
               | GroupReplyStatus::Sending
               | GroupReplyStatus::Streaming
+              | GroupReplyStatus::Reconciling
               | GroupReplyStatus::WaitingApproval
           )
       });
@@ -3835,13 +5042,13 @@ impl SessionManager {
     };
     let Ok(_run_guard) = run_lock.try_lock() else { return };
     let stop_ver = self.group_stop_version(&group_id);
-    let (max_rounds, commander_alias, workers, saved_instruction) = {
+    let (max_rounds, mut commander_alias, mut workers, saved_instruction) = {
       let mut locked = self.inner.lock().await;
       let Some(group_index) = locked.store.group_chats.iter().position(|group| group.id == group_id)
       else {
         return;
       };
-      let max_rounds = locked.store.group_chats[group_index].max_relay_hops.clamp(1, 3);
+      let max_rounds = locked.store.group_chats[group_index].max_relay_hops.clamp(1, 8);
       let commander_alias = Self::resolve_member_alias_locked(&locked, &commander_key)
         .unwrap_or_else(|| "指挥官".to_string());
       let workers = Self::commander_workers(&locked, group_index, &commander_key);
@@ -3866,7 +5073,7 @@ impl SessionManager {
       commander_key.provider_id.is_hark(),
     ));
     let (actual_cmd_key, first_reply, start_round) = if let Some((reply, completed_round)) = recovered_reply {
-      (commander_key, reply, completed_round + 1)
+      (commander_key.clone(), reply, completed_round + 1)
     } else {
       let Some((actual_key, reply)) = Box::pin(self.run_group_member_turn_with_failover(
           &app, &group_id, &commander_key, &initial_cmd_msg_id, &user_msg_id, &raw_user_content,
@@ -3876,6 +5083,14 @@ impl SessionManager {
       else {
         return;
       };
+      if actual_key != commander_key {
+        let locked = self.inner.lock().await;
+        if let Some(group_index) = locked.store.group_chats.iter().position(|group| group.id == group_id) {
+          commander_alias = Self::resolve_member_alias_locked(&locked, &actual_key)
+            .unwrap_or_else(|| "指挥官".to_string());
+          workers = Self::commander_workers(&locked, group_index, &actual_key);
+        }
+      }
       (actual_key, reply, 1)
     };
 
@@ -3934,7 +5149,13 @@ impl SessionManager {
         let already_dispatched = messages.iter().any(|message| same_round(message, GroupTaskKind::CommanderWorker));
         if already_dispatched && messages.iter().any(|message|
           same_round(message, GroupTaskKind::CommanderWorker) &&
-            matches!(message.status, GroupReplyStatus::Queued | GroupReplyStatus::Sending | GroupReplyStatus::Streaming)
+            matches!(
+              message.status,
+              GroupReplyStatus::Queued
+                | GroupReplyStatus::Sending
+                | GroupReplyStatus::Streaming
+                | GroupReplyStatus::Reconciling
+            )
         ) {
           return;
         }

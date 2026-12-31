@@ -6,6 +6,7 @@ use serde_json::Value;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{OnceLock, RwLock};
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -253,6 +254,143 @@ pub fn builtin_site_adapters() -> Vec<SiteAdapterConfig> {
       chat_api_patterns: svec(&["/grpc", "/backend-api/", "/api/auth/session"]),
       prefer_enter_submit: true,
       async_agent: true,
+    },
+    SiteAdapterConfig {
+      id: "deepseek".to_string(),
+      name: "DeepSeek".to_string(),
+      host_patterns: svec(&["chat.deepseek.com", "*.deepseek.com"]),
+      composer_selectors: svec(&[
+        "textarea#chat-input",
+        "textarea[placeholder*=\"DeepSeek\" i]",
+        "textarea[placeholder*=\"消息\"]",
+        "textarea",
+      ]),
+      send_button_selectors: svec(&[
+        "button[data-testid*=\"send\" i]",
+        "button[aria-label*=\"Send\" i]",
+        "button[aria-label*=\"发送\"]",
+        "div[role=\"button\"][aria-disabled]",
+        "button[type=\"submit\"]",
+      ]),
+      stop_button_selectors: svec(&[
+        "button[aria-label*=\"Stop\" i]",
+        "button[aria-label*=\"停止\"]",
+        "button[aria-label*=\"中止\"]",
+        "div[role=\"button\"][aria-label*=\"停止\"]",
+        "div[role=\"button\"][aria-label*=\"Stop\" i]",
+        "[class*=\"stop-icon\" i]",
+      ]),
+      message_list_selectors: svec(&["[class*=\"chat-message\" i]", "main", "[role=\"main\"]"]),
+      assistant_message_selectors: svec(&[
+        ".ds-markdown",
+        "[data-message-author-role=\"assistant\"]",
+        "[data-testid*=\"assistant\" i]",
+      ]),
+      new_chat_selectors: svec(&["button[aria-label*=\"新对话\"]", "button[aria-label*=\"New chat\" i]"]),
+      new_chat_url: Some("https://chat.deepseek.com/".to_string()),
+      thread_url_patterns: svec(&["/a/chat/s/"]),
+      transient_status_words: svec(&[
+        "深度思考",
+        "思考中",
+        "正在思考",
+        "已深度思考",
+        "联网搜索",
+        "正在搜索",
+        "Thinking",
+        "Searching",
+      ]),
+      chat_api_patterns: svec(&["/api/v0/chat/completion", "/api/v0/chat/"]),
+      prefer_enter_submit: true,
+      async_agent: false,
+    },
+    SiteAdapterConfig {
+      id: "grok".to_string(),
+      name: "Grok".to_string(),
+      host_patterns: svec(&["grok.com", "*.grok.com", "x.com", "*.x.com"]),
+      composer_selectors: svec(&[
+        "textarea",
+        "[contenteditable=\"true\"]",
+        "[role=\"textbox\"]",
+      ]),
+      send_button_selectors: svec(&[
+        "button[data-testid*=\"send\" i]",
+        "button[aria-label*=\"Send\" i]",
+        "button[aria-label*=\"Submit\" i]",
+        "button[aria-label*=\"发送\"]",
+        "button[type=\"submit\"]",
+      ]),
+      stop_button_selectors: svec(&[
+        "button[aria-label*=\"Stop\" i]",
+        "button[aria-label*=\"停止\"]",
+        "button[data-testid*=\"stop\" i]",
+        "[aria-busy=\"true\"]",
+      ]),
+      message_list_selectors: svec(&["main", "[role=\"main\"]"]),
+      assistant_message_selectors: svec(&[
+        "[data-message-author-role=\"assistant\"]",
+        "[data-testid*=\"assistant\" i]",
+        ".message-bubble",
+      ]),
+      new_chat_selectors: svec(&["button[aria-label*=\"New chat\" i]", "button[aria-label*=\"新对话\"]"]),
+      new_chat_url: None,
+      thread_url_patterns: svec(&["/c/", "/chat/", "/i/grok", "/i/chat"]),
+      transient_status_words: svec(&["Thinking", "Searching", "思考中", "正在搜索", "DeepSearch"]),
+      chat_api_patterns: svec(&[
+        "/rest/app-chat/conversations",
+        "/i/api/2/grok",
+        "/conversations/",
+      ]),
+      prefer_enter_submit: true,
+      async_agent: false,
+    },
+    SiteAdapterConfig {
+      id: "gemini".to_string(),
+      name: "Gemini".to_string(),
+      host_patterns: svec(&["gemini.google.com"]),
+      composer_selectors: svec(&[
+        "rich-textarea .ql-editor[contenteditable=\"true\"]",
+        "div.ql-editor[contenteditable=\"true\"]",
+        "div[role=\"textbox\"][contenteditable=\"true\"]",
+      ]),
+      send_button_selectors: svec(&[
+        "button.send-button",
+        "button[aria-label*=\"Send\" i]",
+        "button[aria-label*=\"发送\"]",
+        "button[mattooltip*=\"Send\" i]",
+        "button[mattooltip*=\"发送\"]",
+      ]),
+      stop_button_selectors: svec(&[
+        "button[aria-label*=\"Stop\" i]",
+        "button[aria-label*=\"停止\"]",
+        "button.stop-button",
+        ".stop-icon",
+      ]),
+      message_list_selectors: svec(&["infinite-scroller.chat-history", "chat-window", "main"]),
+      assistant_message_selectors: svec(&[
+        "model-response message-content .markdown",
+        "model-response .markdown",
+        "message-content .markdown",
+        ".response-content .markdown",
+      ]),
+      new_chat_selectors: svec(&[
+        "a[href=\"/app\"]",
+        "button[aria-label*=\"New chat\" i]",
+        "button[aria-label*=\"发起新对话\"]",
+        "button[aria-label*=\"新对话\"]",
+      ]),
+      new_chat_url: Some("https://gemini.google.com/app".to_string()),
+      thread_url_patterns: svec(&["/app/", "/agent"]),
+      transient_status_words: svec(&[
+        "正在思考",
+        "思考中",
+        "Thinking",
+        "Searching",
+        "正在搜索",
+        "显示思路",
+      ]),
+      chat_api_patterns: svec(&["StreamGenerate", "/_/BardChatUi/"]),
+      prefer_enter_submit: true,
+      async_agent: false,
     },
     SiteAdapterConfig {
       id: "generic".to_string(),
@@ -506,8 +644,26 @@ fn merge_adapter_layers(
   result
 }
 
+static PLUGIN_ADAPTERS_REGISTRY: OnceLock<RwLock<Vec<SiteAdapterConfig>>> = OnceLock::new();
+
+fn plugin_adapters_registry() -> &'static RwLock<Vec<SiteAdapterConfig>> {
+  PLUGIN_ADAPTERS_REGISTRY.get_or_init(|| RwLock::new(Vec::new()))
+}
+
+#[cfg_attr(not(all(has_local_extensions, feature = "pro-plugins")), allow(dead_code))]
+pub fn sync_plugin_site_adapters(adapters: Vec<SiteAdapterConfig>) {
+  if let Ok(mut guard) = plugin_adapters_registry().write() {
+    *guard = adapters;
+  }
+}
+
 fn load_effective_adapters_with_key(app_data_dir: &Path, key_b64: &str) -> Vec<SiteAdapterConfig> {
   let mut result = builtin_site_adapters();
+  if let Ok(guard) = plugin_adapters_registry().read() {
+    if !guard.is_empty() {
+      result = merge_adapter_layers(result, guard.clone());
+    }
+  }
   if !key_b64.trim().is_empty() {
     if let Some((_, remote)) = load_remote_cached_adapters_with_key(app_data_dir, key_b64) {
       result = merge_adapter_layers(result, remote);
@@ -673,6 +829,7 @@ pub const NET_HOOK_INIT_JS: &str = r#"(() => {
       }
       if (typeof obj.completion === 'string') return obj.completion;
       if (typeof obj.delta === 'string') return obj.delta;
+      if (typeof obj.v === 'string' && (!obj.p || !/thinking|reasoning/i.test(String(obj.p)))) return obj.v;
       if (typeof obj.text === 'string' && !obj.role) return obj.text;
       if (typeof obj.answer === 'string') return obj.answer;
       if (typeof obj.reply === 'string') return obj.reply;
@@ -971,6 +1128,7 @@ mod tests {
     assert_eq!(resolve_adapter_for_host(&dir, "muse.ai").id, "muse");
     assert_eq!(resolve_adapter_for_host(&dir, "sub.muse.ai").id, "muse");
     assert_eq!(resolve_adapter_for_host(&dir, "app.hark.com").id, "hark");
+    assert_eq!(resolve_adapter_for_host(&dir, "gemini.google.com").id, "gemini");
     assert_eq!(resolve_adapter_for_host(&dir, "unknown.example.org").id, "generic");
     let _ = fs::remove_dir_all(&dir);
   }

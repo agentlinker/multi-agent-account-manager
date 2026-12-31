@@ -59,6 +59,30 @@ impl SessionManager {
     }
     #[cfg(any(windows, target_os = "linux"))]
     {
+      let base_key = base_account_key(key);
+      let (in_warm_pool, profile_dir) = {
+        let locked = self.inner.lock().await;
+        (
+          locked.warm_pool.contains_key(key) || locked.warm_pool.contains_key(&base_key),
+          locked.app_data_dir.join("profiles").join(&key.uuid),
+        )
+      };
+      if !in_warm_pool {
+        if let Some(deferred) = Self::load_deferred_windows_cookies(&profile_dir) {
+          let hdr = Self::build_cookie_header_for_hosts(&deferred.specs, &hosts);
+          if !hdr.trim().is_empty() {
+            return Ok(hdr);
+          }
+        }
+      }
+      let now = now_ms();
+      if let Ok(cache) = self.windows_protocol_cookie_cache.lock() {
+        if let Some((cached, ts)) = cache.get(&base_key) {
+          if now.saturating_sub(*ts) < 900_000 && !cached.trim().is_empty() {
+            return Ok(cached.clone());
+          }
+        }
+      }
       let specs = self
         .read_windows_cookie_specs_for_hosts(app, key, hosts)
         .await?;
@@ -362,15 +386,7 @@ impl SessionManager {
       let now = std::time::Instant::now();
       state.nonces.retain(|_, p| p.expires_at > now);
       if let Some(ref n) = nonce {
-        if let Some(p) = state.nonces.remove(n.as_str()) {
-          (Some(p), Some(n.clone()))
-        } else if state.nonces.len() == 1 {
-          let only_key = state.nonces.keys().next().cloned();
-          let p = only_key.and_then(|k| state.nonces.remove(&k));
-          (p, None)
-        } else {
-          (None, None)
-        }
+        (state.nonces.remove(n.as_str()), Some(n.clone()))
       } else if state.nonces.len() == 1 {
         let only_key = state.nonces.keys().next().cloned();
         let p = only_key.and_then(|k| state.nonces.remove(&k));
@@ -380,24 +396,9 @@ impl SessionManager {
       }
     };
 
-    let fallback_uuid = if pending.is_none() {
+    let fallback_uuid = if pending.is_none() && nonce.is_none() {
       let locked = self.inner.lock().await;
-      if let Some(w) = locked.cue_browser_waiting_uuid.clone() {
-        Some(w)
-      } else {
-        let pending_cues: Vec<String> = locked
-          .store
-          .accounts
-          .iter()
-          .filter(|a| a.provider_id.is_cue() && a.auth_state != AuthState::Authenticated)
-          .map(|a| a.uuid.clone())
-          .collect();
-        if pending_cues.len() == 1 {
-          pending_cues.into_iter().next()
-        } else {
-          None
-        }
-      }
+      locked.cue_browser_waiting_uuid.clone()
     } else {
       None
     };

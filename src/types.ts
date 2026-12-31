@@ -7,6 +7,38 @@ export interface AccountKey {
   uuid: string;
 }
 
+export type PluginBrowser = "both" | "webview" | "fingerprint";
+
+export interface PluginSettingOption {
+  value: string;
+  label: string;
+  disabled?: boolean;
+}
+
+export interface PluginSettingField {
+  key: string;
+  label: string;
+  type: "text" | "secret" | "select" | "boolean" | "number" | string;
+  description?: string;
+  placeholder?: string;
+  defaultValue?: string | null;
+  required?: boolean;
+  options?: PluginSettingOption[];
+}
+
+export interface PluginUiConfig {
+  iconFullBleed?: boolean | null;
+  iconMonoDark?: boolean;
+  accentColor?: string | null;
+  pinToSidebar?: boolean;
+}
+
+export interface PluginAccountSettingsSnapshot {
+  values: Record<string, string>;
+  secretConfigured: string[];
+  dynamicOptions?: Record<string, PluginSettingOption[]>;
+}
+
 export interface ProviderInfo {
   id: ProviderId;
   name: string;
@@ -18,6 +50,20 @@ export interface ProviderInfo {
   callbackOrigins: string[];
   verifiedMethods: string[];
   isCustom?: boolean;
+  isPlugin?: boolean;
+  pluginMode?: string | null;
+  pluginAuthType?: string | null;
+  pluginBrowser?: PluginBrowser | null;
+  loginUrl?: string | null;
+  prefersFingerprintBrowser?: boolean;
+  requireFingerprintBrowser?: boolean;
+  iconDataUrl?: string | null;
+  iconDarkDataUrl?: string | null;
+  iconFullBleed?: boolean | null;
+  iconMonoDark?: boolean;
+  accentColor?: string | null;
+  pinToSidebar?: boolean;
+  pluginSettingsSchema?: PluginSettingField[];
 }
 
 export type CloudSyncProvider =
@@ -410,6 +456,23 @@ export interface IpPurityReport {
   sources: string[];
 }
 
+export type TunBypassStatus =
+  | "no_tun"
+  | "bypassed"
+  | "tun_not_bypassed"
+  | "bypass_fallback"
+  | "unsupported";
+
+export interface NetworkDiag {
+  detectedTunIface?: string;
+  physicalIface?: string;
+  tunBypassStatus: TunBypassStatus | string;
+  systemProxyUrl?: string;
+  dnsMode?: string;
+  nodeEndpoint?: string;
+  warnings?: string[];
+}
+
 export interface ProxyTestResult {
   ok: boolean;
   latencyMs: number;
@@ -425,6 +488,8 @@ export interface ProxyTestResult {
   relayIp?: string;
   relayLocation?: string;
   landingLabel?: string;
+  networkDiag?: NetworkDiag | null;
+  testRunId?: string;
 }
 
 export interface QuotaDetail {
@@ -446,6 +511,7 @@ export interface SubscriptionNode {
   port: number;
   outbound: unknown;
   enabled: boolean;
+  dnsServers?: string[];
 }
 
 export interface ProxyPool {
@@ -516,6 +582,7 @@ export type GroupReplyStatus =
   | "queued"
   | "sending"
   | "streaming"
+  | "reconciling"
   | "waiting_approval"
   | "done"
   | "needs_auth"
@@ -985,7 +1052,7 @@ export interface SponsorsPayload {
   bannerDismissible?: boolean;
   sidebarLayout?: "carousel" | "dual" | string;
   carouselIntervalSec?: number;
-  carouselOrder?: "weight" | "manual" | string;
+  carouselOrder?: "weight" | "manual" | "pinned_random" | "random" | string;
   entryText: string;
   entryBadge: string;
   title: string;

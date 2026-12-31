@@ -965,6 +965,8 @@ pub struct SubscriptionNode {
   pub outbound: serde_json::Value,
   #[serde(default = "default_sub_node_enabled")]
   pub enabled: bool,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub dns_servers: Vec<String>,
 }
 
 fn default_proxy_pool_bypass_tun() -> bool {
@@ -994,6 +996,21 @@ pub struct ProxyPool {
   pub dynamic_rotating: bool,
   #[serde(default)]
   pub updated_at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncedPluginRef {
+  pub id: String,
+  pub version: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub source_url: Option<String>,
+  #[serde(default = "default_synced_plugin_enabled")]
+  pub enabled: bool,
+}
+
+fn default_synced_plugin_enabled() -> bool {
+  true
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1130,6 +1147,7 @@ pub enum GroupReplyStatus {
   Queued,
   Sending,
   Streaming,
+  Reconciling,
   WaitingApproval,
   #[default]
   Done,
@@ -1991,8 +2009,21 @@ pub fn format_cue_role_uuid(account_uuid: &str, agent_uid: &str) -> String {
   format!("{}#{}", account_uuid.trim(), agent_uid.trim())
 }
 
+pub fn plugin_mode_from_key(key: &AccountKey) -> Option<&str> {
+  if !key.provider_id.is_plugin() {
+    return None;
+  }
+  let (_, mode_part) = key.uuid.split_once('#')?;
+  let clean = mode_part.trim();
+  if clean.is_empty() {
+    None
+  } else {
+    Some(clean)
+  }
+}
+
 pub fn base_account_key(key: &AccountKey) -> AccountKey {
-  if key.provider_id.is_cue() {
+  if key.provider_id.is_cue() || key.provider_id.is_plugin() {
     if let Some((base_uuid, _)) = parse_cue_role_uuid(&key.uuid) {
       return AccountKey {
         provider_id: key.provider_id.clone(),
@@ -2197,7 +2228,7 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
         None if is_legacy => ProviderId::muse(),
         None => return Err("新版配置账号缺少 providerId".to_string()),
       };
-      if !provider_id.is_builtin() && !valid_custom_ids.contains(provider_id.as_str()) {
+      if !provider_id.is_builtin() && !provider_id.is_plugin() && !valid_custom_ids.contains(provider_id.as_str()) {
         dirty = true;
         continue;
       }
@@ -2280,7 +2311,10 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
         .or_else(|| item_obj.get("cookie_session_only"))
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-      let lightweight_chat = if provider_id.is_dot() || provider_id.is_gemini() {
+      let lightweight_chat = if provider_id.is_dot()
+        || provider_id.is_gemini()
+        || crate::agent_backend::is_plugin_protocol_capable(&provider_id)
+      {
         true
       } else {
         item_obj
@@ -3309,10 +3343,14 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
             .get("task")
             .and_then(|value| serde_json::from_value::<Box<GroupReplyTask>>(value.clone()).ok());
           let status = match raw_status {
-            GroupReplyStatus::Queued | GroupReplyStatus::Sending | GroupReplyStatus::Streaming => {
+            GroupReplyStatus::Queued
+            | GroupReplyStatus::Sending
+            | GroupReplyStatus::Streaming
+            | GroupReplyStatus::Reconciling => {
               dirty = true;
               if let Some(task) = task.as_mut() {
-                task.submission_unconfirmed |= raw_status == GroupReplyStatus::Streaming;
+                task.submission_unconfirmed |=
+                  matches!(raw_status, GroupReplyStatus::Streaming | GroupReplyStatus::Reconciling);
                 error.get_or_insert_with(|| "上次应用退出时未完成生成".to_string());
                 GroupReplyStatus::Error
               } else if content.trim().is_empty() {
@@ -4573,6 +4611,19 @@ mod tests {
       Some((base.to_string(), Some("agent_writer".to_string())))
     );
     assert!(parse_cue_role_uuid(&format!("{base}#")).is_none());
+
+    let plugin_pid = super::ProviderId::parse("plugin.community.gemini_pro").unwrap();
+    let plugin_chat_key = super::AccountKey {
+      provider_id: plugin_pid.clone(),
+      uuid: base.to_string(),
+    };
+    let plugin_agent_key = super::AccountKey {
+      provider_id: plugin_pid.clone(),
+      uuid: format!("{base}#agent"),
+    };
+    assert_eq!(super::plugin_mode_from_key(&plugin_chat_key), None);
+    assert_eq!(super::plugin_mode_from_key(&plugin_agent_key), Some("agent"));
+    assert_eq!(super::base_account_key(&plugin_agent_key), plugin_chat_key);
 
     let val = json!({
       "version": STORE_VERSION,
