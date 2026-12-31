@@ -22,30 +22,33 @@
 <table>
   <tr>
     <td align="center" width="410">
+      <a href="https://api.diehao.top/r/sp/aiwy?src=readme" target="_blank" rel="noopener noreferrer"><img src="https://api.diehao.top/sponsors/aiwy-readme.jpg?v=20261230" alt="AIWY.cc" width="360" /></a><br />
+      <a href="https://api.diehao.top/r/sp/aiwy?src=readme" target="_blank" rel="noopener noreferrer"><strong>AIWY.cc</strong></a> <code>一站开通</code> · <a href="https://api.diehao.top/r/sp/aiwy?src=readme" target="_blank" rel="noopener noreferrer">立即开通 ↗</a><br /><sub>AI 无忧，全球热门 AI 会员一站开通，支持 ChatGPT、Claude、Gemini、Grok、Muse 等订阅。自有账号直充无需换号，成品账号多种套餐可选，全程质保并支持企业开票，支持支付宝、微信、USDT。邀请好友长期享受消费返利：邀请人享 3%，被邀请人享 2%。</sub>
+    </td>
+    <td align="center" width="410">
       <a href="https://api.diehao.top/r/sp/yund_pro?src=readme" target="_blank" rel="noopener noreferrer"><img src="https://api.diehao.top/sponsors/yund-poster-wide.jpg?v=20261222" alt="YunD.Pro 云巅" width="360" /></a><br />
       <a href="https://api.diehao.top/r/sp/yund_pro?src=readme" target="_blank" rel="noopener noreferrer"><strong>YunD.Pro 云巅</strong></a> <code>批发低至1元</code> · <a href="https://api.diehao.top/r/sp/yund_pro?src=readme" target="_blank" rel="noopener noreferrer">立即选购 ↗</a><br /><sub>叠号专属 Muse CK 号一键导入，AI 订阅代充 · 成品号 · 邮箱</sub>
     </td>
+  </tr>
+  <tr>
     <td align="center" width="410">
       <a href="https://api.diehao.top/r/sp/pepeip?src=readme" target="_blank" rel="noopener noreferrer"><img src="https://api.diehao.top/sponsors/pepeip-poster-wide.jpg?v=20261222e" alt="PepeIP" width="360" /></a><br />
       <a href="https://api.diehao.top/r/sp/pepeip?src=readme" target="_blank" rel="noopener noreferrer"><strong>PepeIP</strong></a> <code>赞助商</code> · <a href="https://api.diehao.top/r/sp/pepeip?src=readme" target="_blank" rel="noopener noreferrer">访问官网 ↗</a><br /><sub>海外原生静态住宅 IP 与跨境业务服务器资源，适用于跨境电商与海外业务环境</sub>
     </td>
-  </tr>
-  <tr>
     <td align="center" width="410">
       <a href="https://api.diehao.top/r/sp/proxylane?src=readme" target="_blank" rel="noopener noreferrer"><img src="https://api.diehao.top/sponsors/proxylane-readme-zh.png?v=20261224" alt="ProxyLane" width="360" /></a><br />
       <a href="https://api.diehao.top/r/sp/proxylane?src=readme" target="_blank" rel="noopener noreferrer"><strong>ProxyLane</strong></a> <code>7 折优惠</code> · <a href="https://api.diehao.top/r/sp/proxylane?src=readme" target="_blank" rel="noopener noreferrer">7 折获取 ↗</a><br /><sub>一账号一个静态家庭 IP，覆盖 20+ 国家，独享、租期内固定不变、不限流量，支持 HTTP / SOCKS5；另有覆盖 195 国的住宅代理池，支持 {session} 粘性会话，最长 72 小时，98.7% 的 IP 经 Scamalytics 评为低风险。优惠码 DIEHAO30 享 7 折，每个账号可用一次。</sub>
     </td>
+  </tr>
+  <tr>
     <td align="center" width="410">
       <a href="https://api.diehao.top/r/sp/tankproxy?src=readme" target="_blank" rel="noopener noreferrer"><img src="https://api.diehao.top/sponsors/tankproxy-readme-zh.jpg?v=20261228" alt="TankProxy" width="360" /></a><br />
       <a href="https://api.diehao.top/r/sp/tankproxy?src=readme" target="_blank" rel="noopener noreferrer"><strong>TankProxy</strong></a> <code>免费测试</code> · <a href="https://api.diehao.top/r/sp/tankproxy?src=readme" target="_blank" rel="noopener noreferrer">点击免费测试 ↗</a><br /><sub>原生家宽住宅静态 IP，双 ISP 纯净住宅线路，支持 HTTP / SOCKS5 / SS / WG 全协议，提供大客户定制与免费测试。</sub>
     </td>
-  </tr>
-  <tr>
     <td align="center" width="410">
       <a href="https://api.diehao.top/r/sp/ylcove?src=readme" target="_blank" rel="noopener noreferrer"><img src="https://api.diehao.top/sponsors/ylcove-readme-zh.jpg?v=20261229" alt="Ylcove 依鹿云" width="360" /></a><br />
       <a href="https://api.diehao.top/r/sp/ylcove?src=readme" target="_blank" rel="noopener noreferrer"><strong>Ylcove 依鹿云</strong></a> <code>9折 ¥18/月起</code> · <a href="https://api.diehao.top/r/sp/ylcove?src=readme" target="_blank" rel="noopener noreferrer">立即选购 ↗</a><br /><sub>让想法生根。云服务器与海外业务部署资源，适用于 Agent 运行、网站搭建、同步服务与自动化项目；¥20/月起，叠号专属 9 折，折后 ¥18/月起，优惠码 96YQ4594。</sub>
     </td>
-    <td width="410"></td>
   </tr>
 </table>
 <!-- SPONSORS:END -->

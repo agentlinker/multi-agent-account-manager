@@ -22,30 +22,33 @@
 <table>
   <tr>
     <td align="center" width="410">
+      <a href="https://api.diehao.top/r/sp/aiwy?src=readme" target="_blank" rel="noopener noreferrer"><img src="https://api.diehao.top/sponsors/aiwy-readme.jpg?v=20261230" alt="AIWY.cc" width="360" /></a><br />
+      <a href="https://api.diehao.top/r/sp/aiwy?src=readme" target="_blank" rel="noopener noreferrer"><strong>AIWY.cc</strong></a> <code>一站开通</code> · <a href="https://api.diehao.top/r/sp/aiwy?src=readme" target="_blank" rel="noopener noreferrer">Visit ↗</a><br /><sub>One-stop subscriptions for ChatGPT, Claude, Gemini, Grok &amp; Muse. Direct top-up or ready-made accounts, full warranty &amp; enterprise invoicing. Alipay, WeChat Pay &amp; USDT supported. Referral rewards: 3% for inviter, 2% for invitee.</sub>
+    </td>
+    <td align="center" width="410">
       <a href="https://api.diehao.top/r/sp/yund_pro?src=readme" target="_blank" rel="noopener noreferrer"><img src="https://api.diehao.top/sponsors/yund-poster-wide.jpg?v=20261222" alt="YunD.Pro 云巅" width="360" /></a><br />
       <a href="https://api.diehao.top/r/sp/yund_pro?src=readme" target="_blank" rel="noopener noreferrer"><strong>YunD.Pro 云巅</strong></a> <code>批发低至1元</code> · <a href="https://api.diehao.top/r/sp/yund_pro?src=readme" target="_blank" rel="noopener noreferrer">Visit ↗</a><br /><sub>叠号专属 Muse CK 号一键导入，AI 订阅代充 · 成品号 · 邮箱</sub>
     </td>
+  </tr>
+  <tr>
     <td align="center" width="410">
       <a href="https://api.diehao.top/r/sp/pepeip?src=readme" target="_blank" rel="noopener noreferrer"><img src="https://api.diehao.top/sponsors/pepeip-poster-wide.jpg?v=20261222e" alt="PepeIP" width="360" /></a><br />
       <a href="https://api.diehao.top/r/sp/pepeip?src=readme" target="_blank" rel="noopener noreferrer"><strong>PepeIP</strong></a> <code>赞助商</code> · <a href="https://api.diehao.top/r/sp/pepeip?src=readme" target="_blank" rel="noopener noreferrer">Visit ↗</a><br /><sub>海外原生静态住宅 IP 与跨境业务服务器资源，适用于跨境电商与海外业务环境</sub>
     </td>
-  </tr>
-  <tr>
     <td align="center" width="410">
       <a href="https://api.diehao.top/r/sp/proxylane?src=readme" target="_blank" rel="noopener noreferrer"><img src="https://api.diehao.top/sponsors/proxylane-readme-en.png?v=20261224" alt="ProxyLane" width="360" /></a><br />
       <a href="https://api.diehao.top/r/sp/proxylane?src=readme" target="_blank" rel="noopener noreferrer"><strong>ProxyLane</strong></a> <code>7 折优惠</code> · <a href="https://api.diehao.top/r/sp/proxylane?src=readme" target="_blank" rel="noopener noreferrer">Visit ↗</a><br /><sub>One static home IP per account in 20+ countries: dedicated, the same IP for the whole term, unlimited traffic, HTTP and SOCKS5. Also residential pools in 195 countries with {session} sticky sessions up to 72 hours, 98.7% of IPs rated low risk by Scamalytics. Use code DIEHAO30 for 30% off, one use per account.</sub>
     </td>
+  </tr>
+  <tr>
     <td align="center" width="410">
       <a href="https://api.diehao.top/r/sp/tankproxy?src=readme" target="_blank" rel="noopener noreferrer"><img src="https://api.diehao.top/sponsors/tankproxy-readme-en.jpg?v=20261228" alt="TankProxy" width="360" /></a><br />
       <a href="https://api.diehao.top/r/sp/tankproxy?src=readme" target="_blank" rel="noopener noreferrer"><strong>TankProxy</strong></a> <code>免费测试</code> · <a href="https://api.diehao.top/r/sp/tankproxy?src=readme" target="_blank" rel="noopener noreferrer">Visit ↗</a><br /><sub>Native residential static IPs with dual-ISP lines and full protocol support (HTTP / SOCKS5 / SS / WG). Enterprise customization and free trial available.</sub>
     </td>
-  </tr>
-  <tr>
     <td align="center" width="410">
       <a href="https://api.diehao.top/r/sp/ylcove?src=readme" target="_blank" rel="noopener noreferrer"><img src="https://api.diehao.top/sponsors/ylcove-readme-en.jpg?v=20261229" alt="Ylcove 依鹿云" width="360" /></a><br />
       <a href="https://api.diehao.top/r/sp/ylcove?src=readme" target="_blank" rel="noopener noreferrer"><strong>Ylcove 依鹿云</strong></a> <code>9折 ¥18/月起</code> · <a href="https://api.diehao.top/r/sp/ylcove?src=readme" target="_blank" rel="noopener noreferrer">Visit ↗</a><br /><sub>Let ideas grow. Cloud VPS and global deployment resources for AI Agents, websites, sync servers, and automation projects. From ¥20/mo — 10% off for Diehao users (¥18/mo) with code 96YQ4594.</sub>
     </td>
-    <td width="410"></td>
   </tr>
 </table>
 <!-- SPONSORS:END -->
